@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT_DIR="${1:-$ROOT/dist/linux}"
+BIN_NAME="lx-music-gtk"
+
+cd "$ROOT"
+
+if ! command -v pkg-config >/dev/null 2>&1; then
+  echo "pkg-config not found" >&2
+  exit 1
+fi
+if ! pkg-config --exists gtk4; then
+  echo "gtk4 >= 4.10 not found. Ubuntu 24.04+ / Debian 13 / Mint 22:" >&2
+  echo "  sudo apt-get install -y build-essential pkg-config libgtk-4-dev libglib2.0-dev libpango1.0-dev libcairo2-dev libgraphene-1.0-dev libgdk-pixbuf-2.0-dev libasound2-dev libxdo-dev" >&2
+  echo "Fedora:" >&2
+  echo "  sudo dnf install -y gtk4-devel glib2-devel pango-devel cairo-devel graphene-devel gdk-pixbuf2-devel gcc" >&2
+  exit 1
+fi
+
+echo "==> cargo build --release"
+cargo build --release
+
+BUILT="$ROOT/target/release/$BIN_NAME"
+if [[ ! -x "$BUILT" ]]; then
+  echo "missing $BUILT" >&2
+  exit 1
+fi
+
+rm -rf "$OUT_DIR"
+mkdir -p "$OUT_DIR"
+cp "$BUILT" "$OUT_DIR/$BIN_NAME"
+chmod +x "$OUT_DIR/$BIN_NAME"
+
+cat > "$OUT_DIR/lx-music-gtk.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=LX Music GTK
+Comment=LX Music desktop remake
+Exec=lx-music-gtk
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+EOF
+
+cat > "$OUT_DIR/README.txt" <<EOF
+LX Music GTK (Linux)
+Run: ./lx-music-gtk
+Needs GTK4 runtime libraries on the target system.
+Portable data: create a portable/ folder next to the binary.
+EOF
+
+mkdir -p "$OUT_DIR/portable"
+mkdir -p "$ROOT/dist"
+ARCHIVE="$ROOT/dist/lx-music-gtk-linux-x64.tar.gz"
+tar -C "$OUT_DIR" -czf "$ARCHIVE" .
+echo "Linux package: $ARCHIVE"
+echo "Folder: $OUT_DIR"

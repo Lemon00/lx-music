@@ -1,0 +1,2 @@
+[O(lx-music-gtk:54580): Gtk-WARNING **: 15:40:15.228: Theme parser error: <data>:314:3-12: No property named "max-width"
+

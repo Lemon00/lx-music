@@ -1,0 +1,8 @@
+Apache License 2.0
+
+This project is a technical remake of LX Music desktop (Apache-2.0).
+It does not ship official-platform play-url scrapers. Online playback
+uses user-configured custom sources or local files only.
+
+Copyright data that appears while using this software is not owned by
+this project. Users must respect copyright and local law.

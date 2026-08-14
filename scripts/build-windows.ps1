@@ -1,0 +1,342 @@
+#Requires -Version 7
+param(
+    [switch]$SkipBuild,
+    [string]$OutDir = ""
+)
+
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $PSScriptRoot
+if (-not $OutDir) { $OutDir = Join-Path $Root "dist\windows" }
+$ExeName = "lx-music-gtk.exe"
+
+function Find-MsysRoot {
+    foreach ($p in @(
+        $env:MSYS2_ROOT,
+        $env:MSYSTEM_PREFIX,
+        "C:\msys64",
+        "D:\msys64",
+        "C:\tools\msys64"
+    )) {
+        if (-not $p) { continue }
+        if (Test-Path -LiteralPath (Join-Path $p "ucrt64")) { return $p }
+        if (Test-Path -LiteralPath (Join-Path $p "mingw64")) { return $p }
+        $leaf = Split-Path -Leaf $p
+        if ($leaf -in @("ucrt64", "mingw64", "clang64") -and (Test-Path -LiteralPath $p)) {
+            return (Split-Path -Parent $p)
+        }
+    }
+    return $null
+}
+
+function Resolve-PkgConfig([string]$BinDir) {
+    foreach ($name in @("pkg-config.exe", "pkgconf.exe")) {
+        $p = Join-Path $BinDir $name
+        if (Test-Path -LiteralPath $p) { return $p }
+    }
+    return $null
+}
+
+function Use-GnuEnv([string]$MsysRoot) {
+    $candidates = @(
+        (Join-Path $MsysRoot "ucrt64"),
+        (Join-Path $MsysRoot "mingw64"),
+        (Join-Path $MsysRoot "clang64")
+    )
+    $prefix = $null
+    foreach ($c in $candidates) {
+        $pc = Join-Path $c "lib\pkgconfig\gtk4.pc"
+        if (Test-Path -LiteralPath $pc) {
+            $prefix = $c
+            break
+        }
+    }
+    if (-not $prefix) {
+        throw "gtk4.pc not found under $MsysRoot (checked ucrt64/mingw64/clang64)."
+    }
+
+    $bin = Join-Path $prefix "bin"
+    $pkgConfig = Resolve-PkgConfig $bin
+    if (-not $pkgConfig) {
+        throw "pkg-config/pkgconf not found in $bin"
+    }
+
+    $shimDir = Join-Path $Root "target\windows-pkg-config"
+    New-Item -ItemType Directory -Path $shimDir -Force | Out-Null
+    $shim = Join-Path $shimDir "pkg-config.exe"
+    Copy-Item -LiteralPath $pkgConfig -Destination $shim -Force
+
+    $env:Path = "$shimDir;$bin;$env:Path"
+    $env:PKG_CONFIG_PATH = Join-Path $prefix "lib\pkgconfig"
+    $env:PKG_CONFIG_ALLOW_SYSTEM_CFLAGS = "1"
+    $env:PKG_CONFIG = $shim
+    $env:MSYSTEM_PREFIX = $prefix
+    Write-Host "PKG_CONFIG=$env:PKG_CONFIG"
+    Write-Host "PKG_CONFIG_PATH=$env:PKG_CONFIG_PATH"
+    # Capture stdout so it does not pollute this function's return value.
+    $gtkVer = & $shim --modversion gtk4
+    if ($LASTEXITCODE -ne 0) {
+        throw "pkg-config cannot query gtk4"
+    }
+    Write-Host "gtk4 version: $gtkVer"
+    return $prefix
+}
+
+Write-Host "==> LX Music GTK Windows pack"
+Set-Location -LiteralPath $Root
+
+$msys = Find-MsysRoot
+if (-not $msys) {
+    throw @"
+GTK4 toolchain not found.
+Install MSYS2, then:
+  pacman -S --needed mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-pkgconf
+Or set MSYS2_ROOT.
+"@
+}
+
+$prefix = Use-GnuEnv $msys | Select-Object -Last 1
+if (-not $prefix -or -not (Test-Path -LiteralPath $prefix)) {
+    throw "Failed to resolve MSYS2 GTK prefix (got: $prefix)"
+}
+Write-Host "MSYS2 prefix: $prefix"
+
+if (-not $SkipBuild) {
+    rustup target add x86_64-pc-windows-gnu | Out-Null
+    cargo build --release --target x86_64-pc-windows-gnu
+}
+
+$built = Join-Path $Root "target\x86_64-pc-windows-gnu\release\$ExeName"
+if (-not (Test-Path -LiteralPath $built)) {
+    $fallback = Join-Path $Root "target\release\$ExeName"
+    if (Test-Path -LiteralPath $fallback) { $built = $fallback }
+}
+if (-not (Test-Path -LiteralPath $built)) {
+    throw "Build output not found: $built"
+}
+
+if (Test-Path -LiteralPath $OutDir) {
+    # `portable\` is the database and settings of a build run in place; only the
+    # shipped runtime is replaced.
+    Get-ChildItem -LiteralPath $OutDir -Force |
+        Where-Object { $_.Name -ne "portable" } |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+} else {
+    New-Item -ItemType Directory -Path $OutDir | Out-Null
+}
+Copy-Item -LiteralPath $built -Destination (Join-Path $OutDir $ExeName)
+
+$binDir = Join-Path $prefix "bin"
+if (-not (Test-Path -LiteralPath $binDir)) {
+    throw "GTK bin dir not found: $binDir"
+}
+
+# Seed list: GTK stack + GStreamer (GTK4 Windows D3D12/media pulls these at runtime)
+# + recursive PE imports so transitive deps are packed.
+$dllPatterns = @(
+    "libgtk-4-*.dll", "gtk-4-*.dll",
+    "libgdk-4-*.dll", "gdk-4-*.dll",
+    "libgsk-4-*.dll", "gsk-4-*.dll",
+    "libglib-2.0-*.dll", "glib-2.0-*.dll",
+    "libgobject-2.0-*.dll", "gobject-2.0-*.dll",
+    "libgio-2.0-*.dll", "gio-2.0-*.dll",
+    "libgmodule-2.0-*.dll", "gmodule-2.0-*.dll",
+    "libgthread-2.0-*.dll", "gthread-2.0-*.dll",
+    "libgdk_pixbuf-2.0-*.dll", "gdk_pixbuf-2.0-*.dll",
+    "libcairo-*.dll", "cairo-*.dll",
+    "libpangocairo-1.0-*.dll", "pangocairo-1.0-*.dll",
+    "libpango-1.0-*.dll", "pango-1.0-*.dll",
+    "libpangoft2-1.0-*.dll", "pangoft2-1.0-*.dll",
+    "libpangowin32-1.0-*.dll", "pangowin32-1.0-*.dll",
+    "libharfbuzz-*.dll", "harfbuzz-*.dll",
+    "libgraphene-1.0-*.dll", "graphene-1.0-*.dll",
+    "libepoxy-0.dll", "epoxy-0.dll",
+    "libffi-*.dll", "ffi-*.dll",
+    "libintl-*.dll", "intl-*.dll",
+    "libpcre2-8-*.dll", "pcre2-8-*.dll",
+    "libiconv-*.dll", "iconv-*.dll",
+    "libpng16-*.dll", "libpng16-16.dll",
+    "zlib1.dll", "libz.dll",
+    "libpixman-1-*.dll", "pixman-1-*.dll",
+    "libfreetype-*.dll", "freetype-*.dll",
+    "libfontconfig-*.dll", "fontconfig-*.dll",
+    "libexpat-*.dll", "expat-*.dll",
+    "libfribidi-*.dll", "fribidi-*.dll",
+    "libtiff-*.dll", "tiff-*.dll",
+    "libjpeg-*.dll", "jpeg-*.dll",
+    "liblzo2-*.dll", "lzo2-*.dll",
+    "libbz2-*.dll", "bzip2.dll", "libbzip2-*.dll",
+    "libbrotlicommon*.dll", "brotlicommon*.dll",
+    "libbrotlidec*.dll", "brotlidec*.dll",
+    "libbrotlienc*.dll", "brotlienc*.dll",
+    "libstdc++-*.dll", "libgcc_s_seh-*.dll", "libwinpthread-*.dll",
+    "libvulkan-1.dll", "vulkan-1.dll",
+    "libxml2-*.dll", "liblcms2-*.dll", "librsvg-*.dll",
+    "libcroco-*.dll", "libdav1d-*.dll", "libwebp-*.dll", "libwebpmux-*.dll",
+    "libsharpyuv-*.dll", "libdeflate*.dll",
+    # GTK4 from MSYS2 is linked against GStreamer; omitting these makes the
+    # process fail at startup with STATUS_DLL_NOT_FOUND (0xC0000135).
+    "libgst*.dll", "libgstreamer-*.dll", "liborc-*.dll", "orc-*.dll"
+)
+
+function Get-PeDllImports([string]$PePath, [string]$Objdump) {
+    if (-not (Test-Path -LiteralPath $Objdump)) { return @() }
+    if (-not (Test-Path -LiteralPath $PePath)) { return @() }
+    $names = [System.Collections.Generic.List[string]]::new()
+    & $Objdump -p -- $PePath 2>$null | ForEach-Object {
+        if ($_ -match 'DLL Name:\s+(\S+\.dll)\s*$') {
+            $names.Add($Matches[1])
+        }
+    }
+    return $names
+}
+
+function Copy-DllIfPresent(
+    [string]$Name,
+    [string]$SearchDir,
+    [string]$DestDir,
+    [System.Collections.Generic.HashSet[string]]$Copied,
+    [System.Collections.Generic.Queue[string]]$Queue
+) {
+    $src = Join-Path $SearchDir $Name
+    if (-not (Test-Path -LiteralPath $src)) { return }
+    if (-not $Copied.Add($Name)) { return }
+    Copy-Item -LiteralPath $src -Destination (Join-Path $DestDir $Name) -Force
+    $Queue.Enqueue($src)
+}
+
+function Expand-PeDependencyQueue(
+    [System.Collections.Generic.Queue[string]]$Queue,
+    [string]$SearchDir,
+    [string]$DestDir,
+    [System.Collections.Generic.HashSet[string]]$Copied,
+    [string]$Objdump
+) {
+    while ($Queue.Count -gt 0) {
+        $pe = $Queue.Dequeue()
+        foreach ($dep in (Get-PeDllImports $pe $Objdump)) {
+            Copy-DllIfPresent $dep $SearchDir $DestDir $Copied $Queue
+        }
+    }
+}
+
+$copiedNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$queue = [System.Collections.Generic.Queue[string]]::new()
+$objdump = Join-Path $binDir "objdump.exe"
+
+foreach ($pat in $dllPatterns) {
+    Get-ChildItem -LiteralPath $binDir -Filter $pat -File -ErrorAction SilentlyContinue | ForEach-Object {
+        Copy-DllIfPresent $_.Name $binDir $OutDir $copiedNames $queue
+    }
+}
+
+# Walk imports of the shipped exe + every seeded DLL.
+$queue.Enqueue((Join-Path $OutDir $ExeName))
+Expand-PeDependencyQueue $queue $binDir $OutDir $copiedNames $objdump
+
+$requiredHints = @("libgtk-4", "gtk-4", "libglib-2.0", "glib-2.0")
+$hasGtk = $copiedNames | Where-Object { $_ -like "libgtk-4*.dll" -or $_ -like "gtk-4*.dll" }
+$hasGlib = $copiedNames | Where-Object { $_ -like "libglib-2.0*.dll" -or $_ -like "glib-2.0*.dll" }
+if (-not $hasGtk -or -not $hasGlib) {
+    $sample = Get-ChildItem -LiteralPath $binDir -Filter "*.dll" -File -ErrorAction SilentlyContinue |
+        Select-Object -First 40 -ExpandProperty Name
+    throw @"
+Required GTK DLLs missing under $binDir
+Copied: $($copiedNames.Count) files
+Has GTK: $($null -ne $hasGtk); Has GLib: $($null -ne $hasGlib)
+Sample DLLs: $($sample -join ', ')
+Hints: $($requiredHints -join ', ')
+"@
+}
+Write-Host "Copied $($copiedNames.Count) runtime DLLs from $binDir"
+
+foreach ($rel in @("lib\gdk-pixbuf-2.0", "share\glib-2.0\schemas", "share\icons\Adwaita")) {
+    $src = Join-Path $prefix $rel
+    if (Test-Path -LiteralPath $src) {
+        $dest = Join-Path $OutDir $rel
+        New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force | Out-Null
+        Copy-Item -LiteralPath $src -Destination $dest -Recurse -Force
+    }
+}
+
+# Pixbuf loaders are loaded via g_module; walk their PE deps too.
+$loaderRoot = Join-Path $OutDir "lib\gdk-pixbuf-2.0"
+if (Test-Path -LiteralPath $loaderRoot) {
+    Get-ChildItem -LiteralPath $loaderRoot -Filter "*.dll" -File -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+        $queue.Enqueue($_.FullName)
+    }
+    Expand-PeDependencyQueue $queue $binDir $OutDir $copiedNames $objdump
+    Write-Host "After pixbuf loaders: $($copiedNames.Count) runtime DLLs"
+}
+
+$compile = Join-Path $prefix "bin\glib-compile-schemas.exe"
+$schemaDir = Join-Path $OutDir "share\glib-2.0\schemas"
+if ((Test-Path -LiteralPath $compile) -and (Test-Path -LiteralPath $schemaDir)) {
+    & $compile $schemaDir
+}
+
+$loaderDir = Join-Path $OutDir "lib\gdk-pixbuf-2.0\2.10.0\loaders"
+$cacheFile = Join-Path $OutDir "lib\gdk-pixbuf-2.0\2.10.0\loaders.cache"
+$queryLoaders = Join-Path $binDir "gdk-pixbuf-query-loaders.exe"
+if ((Test-Path -LiteralPath $queryLoaders) -and (Test-Path -LiteralPath $loaderDir)) {
+    $oldPath = $env:Path
+    $env:Path = "$OutDir;$binDir;$oldPath"
+    try {
+        $loaderDlls = Get-ChildItem -LiteralPath $loaderDir -Filter "*.dll" -File | ForEach-Object { $_.FullName }
+        if ($loaderDlls.Count -gt 0) {
+            $raw = & $queryLoaders @loaderDlls 2>$null
+            if ($LASTEXITCODE -eq 0 -and $raw) {
+                $rewritten = foreach ($line in $raw) {
+                    if ($line -match '^".+\\loaders\\([^"]+)"') {
+                        '"' + ($Matches[1]) + '"'
+                    } else {
+                        $line
+                    }
+                }
+                Set-Content -LiteralPath $cacheFile -Value $rewritten -Encoding utf8
+                Write-Host "Wrote gdk-pixbuf loaders.cache"
+            }
+        }
+    } finally {
+        $env:Path = $oldPath
+    }
+}
+
+New-Item -ItemType Directory -Path (Join-Path $OutDir "portable") -Force | Out-Null
+@"
+GTK_EXE_PREFIX=.
+GSETTINGS_SCHEMA_DIR=share/glib-2.0/schemas
+GDK_PIXBUF_MODULEDIR=lib/gdk-pixbuf-2.0/2.10.0/loaders
+GSK_RENDERER=cairo
+GTK_MEDIA=none
+"@ | Set-Content -LiteralPath (Join-Path $OutDir "env.txt") -Encoding utf8
+
+@"
+@echo off
+setlocal
+cd /d "%~dp0"
+set GTK_EXE_PREFIX=%~dp0
+set GTK_DATA_PREFIX=%~dp0
+set GSETTINGS_SCHEMA_DIR=%~dp0share\glib-2.0\schemas
+set GDK_PIXBUF_MODULEDIR=%~dp0lib\gdk-pixbuf-2.0\2.10.0\loaders
+if exist "%~dp0lib\gdk-pixbuf-2.0\2.10.0\loaders.cache" set GDK_PIXBUF_MODULE_FILE=%~dp0lib\gdk-pixbuf-2.0\2.10.0\loaders.cache
+if not defined GSK_RENDERER set GSK_RENDERER=cairo
+if not defined GTK_MEDIA set GTK_MEDIA=none
+"%~dp0lx-music-gtk.exe" %*
+endlocal
+"@ | Set-Content -LiteralPath (Join-Path $OutDir "run.cmd") -Encoding ascii
+
+$zip = Join-Path $Root "dist\lx-music-gtk-windows-x64.zip"
+New-Item -ItemType Directory -Path (Split-Path $zip -Parent) -Force | Out-Null
+if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+
+# Ship the runtime plus an empty `portable\`, never a local database.
+$stage = Join-Path $Root "target\windows-zip-stage"
+if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+New-Item -ItemType Directory -Path (Join-Path $stage "portable") -Force | Out-Null
+Get-ChildItem -LiteralPath $OutDir -Force |
+    Where-Object { $_.Name -ne "portable" } |
+    ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $stage -Recurse -Force }
+Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
+Remove-Item -LiteralPath $stage -Recurse -Force
+Write-Host "Windows package: $zip"
+Write-Host "Folder: $OutDir"

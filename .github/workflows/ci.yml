@@ -1,0 +1,58 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master, v0.0.1]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install GTK4
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config \
+            libgtk-4-dev libglib2.0-dev libpango1.0-dev libcairo2-dev \
+            libgraphene-1.0-dev libgdk-pixbuf-2.0-dev libasound2-dev
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test custom source runtime shim
+        run: node scripts/test-bootstrap.mjs
+      - run: cargo test
+      - run: cargo build --release
+      - run: chmod +x scripts/build-linux.sh && ./scripts/build-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: dist/lx-music-gtk-linux-x64.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          update: true
+          path-type: inherit
+          install: >-
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-pkgconf
+      - name: Pack Windows
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        shell: pwsh
+        run: ./scripts/build-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/lx-music-gtk-windows-x64.zip
