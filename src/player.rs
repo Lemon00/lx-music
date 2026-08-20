@@ -1,12 +1,13 @@
 use crate::db::Db;
 use crate::lyric::active_lines;
-use crate::models::{LyricInfo, LyricLine, MusicInfo, PlayMode, Source as MusicSource, LIST_DEFAULT};
+use crate::models::{LyricInfo, LyricLine, MusicInfo, PlayMode, Source as MusicSource, LIST_DEFAULT, LIST_TEMP};
 use crate::paths::cache_dir;
 use crate::sound_effect::{apply_fx, SharedFx};
 use crate::source::SourceHub;
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use rodio::{Decoder, OutputStream, Sink, Source as RodioSource};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
@@ -86,7 +87,13 @@ pub struct Player {
     spectrum: Arc<Mutex<[f32; 16]>>,
     /// Live EQ / reverb parameters shared with the audio thread.
     fx: Arc<SharedFx>,
+    list_add_to_top: AtomicBool,
+    /// SDK payloads keyed by music id; queue rows stay slim.
+    meta_cache: Mutex<HashMap<String, serde_json::Value>>,
 }
+
+const META_CACHE_MAX: usize = 256;
+const MAX_PLAYED: usize = 512;
 
 impl Player {
     pub fn new(db: Arc<Db>, sources: Arc<SourceHub>) -> Arc<Self> {
@@ -125,6 +132,8 @@ impl Player {
             last_emitted_id: Mutex::new(None),
             spectrum,
             fx,
+            list_add_to_top: AtomicBool::new(true),
+            meta_cache: Mutex::new(HashMap::new()),
         });
         player
     }
@@ -357,22 +366,29 @@ impl Player {
     }
 
     pub fn play_list(&self, list_id: &str, musics: Arc<[MusicInfo]>, index: usize) {
+        for m in musics.iter() {
+            self.cache_meta(m);
+        }
+        let slim: Arc<[MusicInfo]> = musics.iter().map(|m| m.slim_for_queue()).collect();
         *self.queue_list_id.lock() = list_id.to_string();
-        *self.queue.lock() = musics;
+        *self.queue.lock() = slim;
         self.played.lock().clear();
         self.emit(PlayerEvent::QueueChange);
         self.play_index(index);
     }
 
     pub fn play_music(&self, music: MusicInfo) {
+        self.cache_meta(&music);
+        let slim = music.slim_for_queue();
         let mut q = self.queue.lock();
-        if let Some(i) = q.iter().position(|m| m.id == music.id) {
+        if let Some(i) = q.iter().position(|m| m.id == slim.id) {
             drop(q);
             self.play_index(i);
             return;
         }
-        let mut next = q.to_vec();
-        next.push(music);
+        let mut next = Vec::with_capacity(q.len() + 1);
+        next.extend(q.iter().cloned());
+        next.push(slim);
         let i = next.len() - 1;
         *q = Arc::from(next);
         drop(q);
@@ -391,16 +407,68 @@ impl Player {
             .enumerate()
             .skip(index)
             .find(|(_, music)| !self.db.is_disliked(music))
-            .map(|(index, music)| (index, music.clone()))
+            .map(|(index, music)| (index, self.enrich_meta(music.clone())))
         else {
             self.set_status("列表中的歌曲均被标记为不喜欢");
             return;
         };
         drop(queue);
         *self.queue_index.lock() = index;
-        self.played.lock().push(index);
+        {
+            let mut played = self.played.lock();
+            played.push(index);
+            if played.len() > MAX_PLAYED {
+                let extra = played.len() - MAX_PLAYED;
+                played.drain(0..extra);
+            }
+        }
         self.emit(PlayerEvent::QueueChange);
+        let to_top = self.list_add_to_top.load(Ordering::Relaxed);
+        if !self.db.has_in_list(LIST_TEMP, &music.id) {
+            let _ = self.db.add_musics(LIST_TEMP, std::slice::from_ref(&music), to_top);
+        }
         self.load(music);
+    }
+
+    fn cache_meta(&self, music: &MusicInfo) {
+        let Some(meta) = music.meta.as_ref() else {
+            return;
+        };
+        let mut cache = self.meta_cache.lock();
+        if cache.len() >= META_CACHE_MAX && !cache.contains_key(&music.id) {
+            cache.clear();
+        }
+        cache.insert(music.id.clone(), meta.clone());
+    }
+
+    /// Keep SDK payloads out of list views while preserving them for playback.
+    pub fn stash_and_slim(&self, musics: &[MusicInfo]) -> Arc<[MusicInfo]> {
+        for music in musics {
+            self.cache_meta(music);
+        }
+        musics.iter().map(|m| m.slim_for_queue()).collect::<Arc<_>>()
+    }
+
+    fn enrich_meta(&self, mut music: MusicInfo) -> MusicInfo {
+        if music.meta.is_some() {
+            return music;
+        }
+        if let Some(meta) = self.meta_cache.lock().get(&music.id).cloned() {
+            music.meta = Some(meta);
+            return music;
+        }
+        if let Some(meta) = self.db.get_music_meta(&music.id) {
+            self.cache_meta(&MusicInfo {
+                meta: Some(meta.clone()),
+                ..music.clone()
+            });
+            music.meta = Some(meta);
+        }
+        music
+    }
+
+    pub fn set_list_add_to_top(&self, to_top: bool) {
+        self.list_add_to_top.store(to_top, Ordering::Relaxed);
     }
 
     pub fn toggle(&self) {
@@ -490,6 +558,7 @@ impl Player {
 
     fn load(&self, music: MusicInfo) {
         self.stop();
+        let music = self.enrich_meta(music);
         *self.current.lock() = Some(Arc::new(music.clone()));
         self.emit_track_change();
         self.set_status("正在获取播放地址…");

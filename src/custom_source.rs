@@ -1,5 +1,5 @@
 use crate::db::Db;
-use crate::models::{Board, LyricInfo, MusicInfo, OnlineSongList, Quality, Source};
+use crate::models::{LyricInfo, MusicInfo, OnlineSongList, Source};
 use crate::settings::Settings;
 use reqwest::blocking::{Client, ClientBuilder};
 use serde_json::Value;
@@ -9,6 +9,8 @@ use std::time::Duration;
 
 const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Optional HTTP proxy for extended APIs (songlist search, lyric, pic).
+/// Discovery and playback no longer fall back here by default.
 pub struct CustomSource {
     db: Arc<Db>,
 }
@@ -86,23 +88,6 @@ impl CustomSource {
         Ok(parse_songlists(&json, Source::from_id(source)))
     }
 
-    pub fn get_music_url(&self, music: &MusicInfo, quality: Quality) -> anyhow::Result<String> {
-        let base = self.endpoint();
-        if base.is_empty() {
-            return Ok(String::new());
-        }
-        let id = music.song_id.as_deref().unwrap_or(&music.id);
-        let url = format!(
-            "{}/music_url?id={}&source={}&quality={}",
-            base,
-            urlencoding::encode(id),
-            music.source.id(),
-            quality.as_str()
-        );
-        let json = self.get_json(&url)?;
-        Ok(json_str(&json, &["url", "data.url"]).unwrap_or_default())
-    }
-
     pub fn get_lyric(&self, music: &MusicInfo) -> anyhow::Result<LyricInfo> {
         let base = self.endpoint();
         if base.is_empty() {
@@ -145,55 +130,6 @@ impl CustomSource {
         Ok(json_str(&json, &["url", "pic", "pic_url", "data.url"]))
     }
 
-    pub fn song_lists(&self, source: Source, sort: &str) -> anyhow::Result<Vec<OnlineSongList>> {
-        let base = self.endpoint();
-        if base.is_empty() {
-            return Ok(Vec::new());
-        }
-        let url = format!("{}/songlist?source={}&sort={}", base, source.id(), sort);
-        let json = self.get_json(&url)?;
-        Ok(parse_songlists(&json, source))
-    }
-
-    pub fn song_list_detail(&self, list: &OnlineSongList) -> anyhow::Result<Vec<MusicInfo>> {
-        let base = self.endpoint();
-        if base.is_empty() {
-            return Ok(Vec::new());
-        }
-        let url = format!(
-            "{}/songlist/detail?id={}&source={}",
-            base,
-            urlencoding::encode(&list.id),
-            list.source.id()
-        );
-        let json = self.get_json(&url)?;
-        Ok(parse_music_list(&json))
-    }
-
-    pub fn boards(&self, source: Source) -> anyhow::Result<Vec<Board>> {
-        let base = self.endpoint();
-        if base.is_empty() {
-            return Ok(Vec::new());
-        }
-        let url = format!("{}/leaderboard?source={}", base, source.id());
-        let json = self.get_json(&url)?;
-        Ok(parse_boards(&json, source))
-    }
-
-    pub fn board_songs(&self, board: &Board) -> anyhow::Result<Vec<MusicInfo>> {
-        let base = self.endpoint();
-        if base.is_empty() {
-            return Ok(Vec::new());
-        }
-        let url = format!(
-            "{}/leaderboard/detail?id={}&source={}",
-            base,
-            urlencoding::encode(&board.id),
-            board.source.id()
-        );
-        let json = self.get_json(&url)?;
-        Ok(parse_music_list(&json))
-    }
 
     pub fn hot_words(&self) -> anyhow::Result<Vec<String>> {
         let base = self.endpoint();
@@ -386,24 +322,6 @@ fn parse_songlists(json: &Value, fallback: Source) -> Vec<OnlineSongList> {
                 play_count: json_str(&item, &["play_count", "playCount", "listennum"])
                     .unwrap_or_else(|| "0".into()),
                 total: item.get("total").and_then(Value::as_u64).unwrap_or(0) as u32,
-            })
-        })
-        .collect()
-}
-
-fn parse_boards(json: &Value, fallback: Source) -> Vec<Board> {
-    array_of(json)
-        .into_iter()
-        .filter_map(|item| {
-            let id = json_str(&item, &["id", "bangid"])?;
-            Some(Board {
-                id,
-                name: json_str(&item, &["name"]).unwrap_or_default(),
-                source: item
-                    .get("source")
-                    .and_then(Value::as_str)
-                    .map(Source::from_id)
-                    .unwrap_or(fallback),
             })
         })
         .collect()

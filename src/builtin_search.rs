@@ -20,6 +20,9 @@ pub fn search(keyword: &str, source: &str, page: u32) -> Result<SearchResult> {
     match source {
         "kw" => search_kw(keyword, page),
         "kg" => search_kg(keyword, page),
+        "tx" => search_tx(keyword, page),
+        "wy" => search_wy(keyword, page),
+        "mg" => search_mg(keyword, page),
         _ => bail!("内置搜索暂不支持该平台"),
     }
 }
@@ -43,12 +46,55 @@ pub(crate) fn http_client() -> Result<Client> {
 }
 
 pub(crate) fn http_get_json(url: &str) -> Result<Value> {
-    let resp = client()?
-        .get(url)
-        .send()
-        .context("HTTP 请求失败")?
-        .error_for_status()
-        .context("HTTP 服务返回错误")?;
+    http_get_json_with_headers(url, &[])
+}
+
+pub(crate) fn http_get_json_with_headers(
+    url: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<Value> {
+    let body = http_get_bytes_with_headers(url, extra_headers)?;
+    serde_json::from_slice(&body).context("JSON 格式无效")
+}
+
+pub(crate) fn http_get_bytes_with_headers(
+    url: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<Vec<u8>> {
+    let mut req = client()?.get(url);
+    for (key, value) in extra_headers {
+        req = req.header(*key, *value);
+    }
+    let resp = req.send().context("HTTP 请求失败")?;
+    if !resp.status().is_success() {
+        bail!("HTTP 服务返回错误: {}", resp.status());
+    }
+    if resp
+        .content_length()
+        .is_some_and(|size| size > MAX_JSON_BYTES)
+    {
+        bail!("搜索响应过大");
+    }
+    let mut body = Vec::new();
+    let mut limited = resp.take(MAX_JSON_BYTES + 1);
+    limited
+        .read_to_end(&mut body)
+        .context("读取搜索响应失败")?;
+    if body.len() as u64 > MAX_JSON_BYTES {
+        bail!("搜索响应过大");
+    }
+    Ok(body)
+}
+
+pub(crate) fn http_post_json(url: &str, payload: &Value, extra_headers: &[(&str, &str)]) -> Result<Value> {
+    let mut req = client()?.post(url).json(payload);
+    for (key, value) in extra_headers {
+        req = req.header(*key, *value);
+    }
+    let resp = req.send().context("HTTP 请求失败")?;
+    if !resp.status().is_success() {
+        bail!("HTTP 服务返回错误: {}", resp.status());
+    }
     if resp
         .content_length()
         .is_some_and(|size| size > MAX_JSON_BYTES)
@@ -65,6 +111,27 @@ pub(crate) fn http_get_json(url: &str) -> Result<Value> {
     }
     serde_json::from_slice(&body).context("JSON 格式无效")
 }
+
+pub(crate) fn strip_jsonp(text: &str) -> Result<&str> {
+    let trimmed = text.trim();
+    if let Some(inner) = trimmed.strip_prefix("callback(").and_then(|s| s.strip_suffix(')')) {
+        return Ok(inner);
+    }
+    if let Some(start) = trimmed.find('(') {
+        if trimmed.ends_with(')') {
+            return Ok(&trimmed[start + 1..trimmed.len() - 1]);
+        }
+    }
+    Ok(trimmed)
+}
+
+pub(crate) const TX_HEADERS: &[(&str, &str)] = &[("Referer", "https://y.qq.com/")];
+pub(crate) const WY_HEADERS: &[(&str, &str)] = &[("Referer", "https://music.163.com/")];
+pub(crate) const MG_HEADERS: &[(&str, &str)] = &[
+    ("Referer", "https://music.migu.cn/"),
+    ("channel", "0146921"),
+];
+pub(crate) const MG_UA: &str = "Mozilla/5.0 (Linux; Android 10; Mobile) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36";
 
 pub(crate) fn string(value: &Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| {
@@ -185,8 +252,30 @@ pub(crate) fn parse_kw_item(item: &Value) -> Option<MusicInfo> {
 }
 
 pub(crate) fn parse_kg_item(item: &Value) -> Option<MusicInfo> {
-    let song_id = string(item, &["Audioid", "EMixSongID", "SongId", "audio_id"])?;
     let hash = string(item, &["FileHash", "Hash", "hash"]).unwrap_or_default();
+    let song_id = string(
+        item,
+        &[
+            "Audioid",
+            "EMixSongID",
+            "SongId",
+            "audio_id",
+            "album_audio_id",
+            "albumAudioId",
+        ],
+    )
+    .or_else(|| (!hash.is_empty()).then(|| hash.clone()))?;
+    let filename = string(item, &["filename", "FileName"]).unwrap_or_default();
+    let (file_singer, file_name) = split_kg_filename(&filename);
+    let name = string(item, &["SongName", "songname", "name"]).unwrap_or(file_name);
+    let singer = {
+        let from_authors = singers(item);
+        if from_authors.is_empty() {
+            file_singer
+        } else {
+            from_authors
+        }
+    };
     let qualitys = [
         ("FileSize", "filesize", "128k"),
         ("HQFileSize", "320filesize", "320k"),
@@ -206,28 +295,28 @@ pub(crate) fn parse_kg_item(item: &Value) -> Option<MusicInfo> {
         .unwrap_or_default();
     let meta = serde_json::json!({
         "id": format!("kg_{song_id}"),
-        "name": string(item, &["SongName", "songname"]).unwrap_or_default(),
-        "singer": singers(item),
+        "name": name,
+        "singer": singer,
         "source": "kg",
         "interval": format_interval(seconds * 1000),
         "songmid": song_id,
         "hash": hash,
         "albumId": string(item, &["AlbumID", "album_id"]).unwrap_or_default(),
-        "albumName": string(item, &["AlbumName", "remark"]).unwrap_or_default(),
+        "albumName": string(item, &["AlbumName", "remark", "album_name"]).unwrap_or_default(),
         "img": Value::Null,
         "meta": {
             "songId": song_id,
             "hash": hash,
             "albumId": string(item, &["AlbumID", "album_id"]).unwrap_or_default(),
-            "albumName": string(item, &["AlbumName", "remark"]).unwrap_or_default(),
+            "albumName": string(item, &["AlbumName", "remark", "album_name"]).unwrap_or_default(),
             "qualitys": qualitys.iter().map(|q| serde_json::json!({"type": q, "size": null})).collect::<Vec<_>>(),
         }
     });
     Some(MusicInfo {
         id: format!("kg_{song_id}"),
-        name: string(item, &["SongName", "songname"]).unwrap_or_default(),
-        singer: singers(item),
-        album: string(item, &["AlbumName", "remark"]).unwrap_or_default(),
+        name,
+        singer,
+        album: string(item, &["AlbumName", "remark", "album_name"]).unwrap_or_default(),
         source: Source::Kg,
         interval: Some(format_interval(seconds * 1000)),
         duration_ms: seconds * 1000,
@@ -237,6 +326,13 @@ pub(crate) fn parse_kg_item(item: &Value) -> Option<MusicInfo> {
         qualitys,
         meta: Some(meta),
     })
+}
+
+fn split_kg_filename(filename: &str) -> (String, String) {
+    filename
+        .split_once(" - ")
+        .map(|(singer, name)| (format_singer(singer), name.to_string()))
+        .unwrap_or_else(|| (String::new(), filename.to_string()))
 }
 
 fn search_kw(keyword: &str, page: u32) -> Result<SearchResult> {
@@ -297,6 +393,341 @@ fn parse_kg_group(item: &Value) -> Vec<MusicInfo> {
         .chain(item.get("Grp").and_then(Value::as_array).into_iter().flatten())
         .filter_map(parse_kg_item)
         .collect()
+}
+
+pub(crate) fn parse_tx_item(item: &Value) -> Option<MusicInfo> {
+    let song_id = string(item, &["songmid", "mid"])?;
+    let name = string(item, &["songname", "title", "name"]).unwrap_or_default();
+    let singer = item
+        .get("singer")
+        .and_then(Value::as_array)
+        .map(|singers| {
+            singers
+                .iter()
+                .filter_map(|s| s.get("name").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("、")
+        })
+        .filter(|text| !text.is_empty())
+        .unwrap_or_default();
+    let album = string(item, &["albumname", "album"]).unwrap_or_default();
+    let seconds = item.get("interval").and_then(value_u64).unwrap_or_default();
+    let qualitys = [
+        ("size128", "128k"),
+        ("size320", "320k"),
+        ("sizeflac", "flac"),
+    ]
+    .into_iter()
+    .filter_map(|(field, quality)| {
+        (item.get(field).and_then(value_u64).unwrap_or(0) > 0).then_some(quality.into())
+    })
+    .collect::<Vec<String>>();
+    let qualitys = if qualitys.is_empty() {
+        vec!["128k".into()]
+    } else {
+        qualitys
+    };
+    let album_id = string(item, &["albumid", "albumId"]).unwrap_or_default();
+    let albummid = string(item, &["albummid"]).unwrap_or_default();
+    let pic_url = if albummid.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "https://y.qq.com/music/photo_new/T002R300x300M000{albummid}.jpg"
+        ))
+    };
+    let meta = serde_json::json!({
+        "id": format!("tx_{song_id}"),
+        "name": name,
+        "singer": singer,
+        "source": "tx",
+        "interval": format_interval(seconds * 1000),
+        "songmid": song_id,
+        "albumId": album_id,
+        "albumName": album,
+        "strMediaMid": string(item, &["strMediaMid", "media_mid"]).unwrap_or_default(),
+        "meta": {
+            "songId": song_id,
+            "albumId": album_id,
+            "albumName": album,
+            "strMediaMid": string(item, &["strMediaMid", "media_mid"]).unwrap_or_default(),
+            "qualitys": qualitys.iter().map(|q| serde_json::json!({"type": q, "size": null})).collect::<Vec<_>>(),
+        }
+    });
+    Some(MusicInfo {
+        id: format!("tx_{song_id}"),
+        name,
+        singer: format_singer(&singer),
+        album,
+        source: Source::Tx,
+        interval: Some(format_interval(seconds * 1000)),
+        duration_ms: seconds * 1000,
+        pic_url,
+        file_path: None,
+        song_id: Some(song_id),
+        qualitys,
+        meta: Some(meta),
+    })
+}
+
+pub(crate) fn parse_tx_board_item(item: &Value) -> Option<MusicInfo> {
+    let data = item.get("data").unwrap_or(item);
+    parse_tx_item(data)
+}
+
+pub(crate) fn parse_wy_item(item: &Value) -> Option<MusicInfo> {
+    let song_id = string(item, &["id"])?;
+    let name = string(item, &["name"]).unwrap_or_default();
+    let singer = item
+        .get("artists")
+        .or_else(|| item.get("ar"))
+        .and_then(Value::as_array)
+        .map(|singers| {
+            singers
+                .iter()
+                .filter_map(|s| s.get("name").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("、")
+        })
+        .unwrap_or_default();
+    let album_obj = item.get("album").or_else(|| item.get("al"));
+    let album = album_obj
+        .and_then(|a| a.get("name").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string();
+    let album_id = album_obj
+        .and_then(|a| string(a, &["id"]))
+        .unwrap_or_default();
+    let duration_ms = item.get("duration").and_then(value_u64).unwrap_or_default();
+    let pic_url = album_obj.and_then(|a| string(a, &["picUrl", "picUrl_str"]));
+    let meta = serde_json::json!({
+        "id": format!("wy_{song_id}"),
+        "name": name,
+        "singer": singer,
+        "source": "wy",
+        "interval": format_interval(duration_ms),
+        "songmid": song_id,
+        "albumId": album_id,
+        "albumName": album,
+        "meta": {
+            "songId": song_id,
+            "albumId": album_id,
+            "albumName": album,
+            "qualitys": [{"type": "128k", "size": null}, {"type": "320k", "size": null}, {"type": "flac", "size": null}],
+        }
+    });
+    Some(MusicInfo {
+        id: format!("wy_{song_id}"),
+        name,
+        singer: format_singer(&singer),
+        album,
+        source: Source::Wy,
+        interval: Some(format_interval(duration_ms)),
+        duration_ms,
+        pic_url,
+        file_path: None,
+        song_id: Some(song_id),
+        qualitys: vec!["128k".into(), "320k".into(), "flac".into()],
+        meta: Some(meta),
+    })
+}
+
+pub(crate) fn parse_mg_item(item: &Value) -> Option<MusicInfo> {
+    let song_id = string(item, &["copyrightId", "songId", "contentId"])?;
+    let name = string(item, &["songName", "txt"]).unwrap_or_default();
+    let singer = item
+        .get("singerList")
+        .and_then(Value::as_array)
+        .map(|singers| {
+            singers
+                .iter()
+                .filter_map(|s| s.get("name").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("、")
+        })
+        .or_else(|| string(item, &["txt2", "singerName"]))
+        .unwrap_or_default();
+    let album = string(item, &["album"]).unwrap_or_default();
+    let album_id = string(item, &["albumId"]).unwrap_or_default();
+    let seconds = item.get("duration").and_then(value_u64).unwrap_or_default();
+    let duration_ms = if seconds > 10_000 {
+        seconds
+    } else {
+        seconds * 1000
+    };
+    let pic_url = string(item, &["img1", "img", "img2"]);
+    let meta = serde_json::json!({
+        "id": format!("mg_{song_id}"),
+        "name": name,
+        "singer": singer,
+        "source": "mg",
+        "interval": format_interval(duration_ms),
+        "songmid": song_id,
+        "albumId": album_id,
+        "albumName": album,
+        "meta": {
+            "songId": song_id,
+            "albumId": album_id,
+            "albumName": album,
+            "copyrightId": song_id,
+            "qualitys": [{"type": "128k", "size": null}, {"type": "320k", "size": null}, {"type": "flac", "size": null}],
+        }
+    });
+    Some(MusicInfo {
+        id: format!("mg_{song_id}"),
+        name,
+        singer: format_singer(&singer),
+        album,
+        source: Source::Mg,
+        interval: Some(format_interval(duration_ms)),
+        duration_ms,
+        pic_url,
+        file_path: None,
+        song_id: Some(song_id),
+        qualitys: vec!["128k".into(), "320k".into(), "flac".into()],
+        meta: Some(meta),
+    })
+}
+
+pub(crate) fn parse_mg_rank_item(item: &Value) -> Option<MusicInfo> {
+    if let Some(song_data) = item.get("songData").and_then(Value::as_str) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(song_data) {
+            if let Some(music) = parse_mg_item(&parsed) {
+                return Some(music);
+            }
+        }
+    }
+    let mut merged = item.clone();
+    if let Some(obj) = merged.as_object_mut() {
+        if !obj.contains_key("songName") {
+            if let Some(txt) = obj.get("txt").cloned() {
+                obj.insert("songName".into(), txt);
+            }
+        }
+        if !obj.contains_key("copyrightId") {
+            if let Some(id) = obj.get("copyrightId").or_else(|| obj.get("resId")).cloned() {
+                obj.insert("copyrightId".into(), id);
+            }
+        }
+    }
+    parse_mg_item(&merged)
+}
+
+fn search_tx(keyword: &str, page: u32) -> Result<SearchResult> {
+    let page = page.max(1);
+    let query = urlencoding::encode(keyword);
+    let url = format!(
+        "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?aggr=1&cr=1&flag_qc=0&p={page}&n={LIMIT}&w={query}&format=json"
+    );
+    let body = http_get_bytes_with_headers(&url, TX_HEADERS)?;
+    let text = std::str::from_utf8(&body).context("QQ 搜索响应无效")?;
+    let value: Value = serde_json::from_str(strip_jsonp(text)?).context("QQ 搜索 JSON 无效")?;
+    if value.get("code").and_then(value_u32) != Some(0) {
+        bail!(
+            "QQ 搜索失败: {}",
+            value
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("未知错误")
+        );
+    }
+    let song = value.pointer("/data/song").unwrap_or(&Value::Null);
+    let total = song.get("totalnum").and_then(value_u32).unwrap_or_default();
+    let list = song
+        .get("list")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(parse_tx_item).collect())
+        .unwrap_or_default();
+    Ok(result(list, total, page, Source::Tx))
+}
+
+fn search_wy(keyword: &str, page: u32) -> Result<SearchResult> {
+    let page = page.max(1);
+    let query = urlencoding::encode(keyword);
+    let offset = (page - 1) * LIMIT;
+    let url = format!(
+        "https://music.163.com/api/search/get/web?s={query}&type=1&offset={offset}&limit={LIMIT}"
+    );
+    let value = http_get_json_with_headers(&url, WY_HEADERS).context("网易搜索失败")?;
+    if value.get("code").and_then(value_u32) != Some(200) {
+        bail!(
+            "网易搜索失败: {}",
+            value.get("msg").and_then(Value::as_str).unwrap_or("未知错误")
+        );
+    }
+    let result_obj = value.get("result").unwrap_or(&Value::Null);
+    let total = result_obj.get("songCount").and_then(value_u32).unwrap_or_default();
+    let list = result_obj
+        .get("songs")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(parse_wy_item).collect())
+        .unwrap_or_default();
+    Ok(result(list, total, page, Source::Wy))
+}
+
+fn search_mg(keyword: &str, page: u32) -> Result<SearchResult> {
+    let page = page.max(1);
+    let query = urlencoding::encode(keyword);
+    let url = format!(
+        "http://app.c.nf.migu.cn/bmw/search/song/v1.0?pageNo={page}&text={query}"
+    );
+    let mut req = client()?.get(&url).header("User-Agent", MG_UA);
+    for (key, value) in MG_HEADERS {
+        req = req.header(*key, *value);
+    }
+    let value: Value = req.send().context("咪咕搜索失败")?.json().context("咪咕搜索 JSON 无效")?;
+    if value.get("code").and_then(Value::as_str) != Some("000000") {
+        bail!(
+            "咪咕搜索失败: {}",
+            value.get("info").and_then(Value::as_str).unwrap_or("未知错误")
+        );
+    }
+    let items = value
+        .pointer("/data/items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let list: Vec<MusicInfo> = items
+        .iter()
+        .filter_map(|item| item.get("song"))
+        .filter_map(parse_mg_item)
+        .collect();
+    let total = if value
+        .pointer("/data/hasNext")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        page * LIMIT + 1
+    } else {
+        (page - 1) * LIMIT + list.len() as u32
+    };
+    Ok(result(list, total, page, Source::Mg))
+}
+
+pub(crate) fn wy_fetch_songs_by_ids(ids: &[u64]) -> Result<Vec<MusicInfo>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let idstr = ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let url = format!("https://music.163.com/api/song/detail/?ids=[{idstr}]");
+    let value = http_get_json_with_headers(&url, WY_HEADERS)?;
+    Ok(value
+        .get("songs")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(parse_wy_item).collect())
+        .unwrap_or_default())
+}
+
+pub(crate) fn qq_musicu(payload: &Value) -> Result<Value> {
+    http_post_json(
+        "https://u.y.qq.com/cgi-bin/musicu.fcg",
+        payload,
+        TX_HEADERS,
+    )
 }
 
 #[cfg(test)]

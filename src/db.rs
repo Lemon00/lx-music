@@ -259,15 +259,35 @@ impl Db {
     }
 
     pub fn is_loved(&self, music_id: &str) -> bool {
+        self.has_in_list(LIST_LOVE, music_id)
+    }
+
+    pub fn has_in_list(&self, list_id: &str, music_id: &str) -> bool {
         self.conn
             .lock()
             .unwrap()
             .query_row(
                 "SELECT 1 FROM my_list_music_info WHERE list_id = ?1 AND id = ?2",
-                params![LIST_LOVE, music_id],
+                params![list_id, music_id],
                 |_| Ok(()),
             )
             .is_ok()
+    }
+
+    pub fn get_music_meta(&self, id: &str) -> Option<serde_json::Value> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT meta FROM my_list_music_info WHERE id = ?1 AND meta IS NOT NULL AND meta != '' LIMIT 1",
+                params![id],
+                |row| {
+                    let raw: Option<String> = row.get(0)?;
+                    Ok(raw.and_then(|r| serde_json::from_str(&r).ok()))
+                },
+            )
+            .ok()
+            .flatten()
     }
 
     pub fn save_lyric(&self, id: &str, lyric: &LyricInfo) -> anyhow::Result<()> {

@@ -57,13 +57,6 @@ fn main() -> anyhow::Result<()> {
 
     let state = state::AppState::new()?;
     scheme::apply_startup_args(&state);
-    if !state.sources.active_api_id().is_empty() {
-        let sources = state.sources.clone();
-        let _ = std::thread::Builder::new()
-            .name("lx-user-api-init".into())
-            .stack_size(crate::mem::JS_THREAD_STACK)
-            .spawn(move || sources.init_user_api());
-    }
     state.start_download_worker_if_needed();
     let settings = state.settings.lock().clone();
     let _openapi = if settings.open_api_enable {
@@ -110,10 +103,7 @@ fn main() -> anyhow::Result<()> {
         let _tray = tray::TrayController::try_create(state_ui.clone(), window.clone());
         #[cfg(target_os = "windows")]
         if state_ui.settings.lock().show_task_progress {
-            let _taskbar = taskbar::TaskbarProgress::spawn(
-                state_ui.clone(),
-                state_ui.player.subscribe(),
-            );
+            let _taskbar = taskbar::TaskbarProgress::spawn(state_ui.clone());
             std::mem::forget(_taskbar);
         }
         std::mem::forget(_tray);

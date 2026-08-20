@@ -228,7 +228,7 @@ impl Default for Settings {
             list_is_show_source: true,
             list_save_scroll: true,
             list_add_location: "top".into(),
-            list_action_buttons: false,
+            list_action_buttons: true,
 
             download_enable: true,
             download_save_path: download,

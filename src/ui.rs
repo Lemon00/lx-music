@@ -15,7 +15,7 @@ use gtk::{
 };
 use pango::EllipsizeMode;
 use parking_lot::Mutex as SyncMutex;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -28,7 +28,7 @@ struct MainUi {
     toast: Label,
     lyric: Rc<RefCell<Option<Window>>>,
     search_refresh: RefCell<Option<Rc<dyn Fn()>>>,
-    page_refresh: RefCell<Vec<Rc<dyn Fn()>>>,
+    page_refresh: RefCell<Vec<(&'static [Page], Rc<dyn Fn()>)>>,
 }
 
 thread_local! {
@@ -70,7 +70,14 @@ impl MainUi {
     }
 
     fn refresh_visible(&self) {
-        let ticks: Vec<Rc<dyn Fn()>> = self.page_refresh.borrow().clone();
+        let current = *self.state.page.lock();
+        let ticks: Vec<Rc<dyn Fn()>> = self
+            .page_refresh
+            .borrow()
+            .iter()
+            .filter(|(pages, _)| pages.contains(&current))
+            .map(|(_, tick)| tick.clone())
+            .collect();
         for tick in ticks {
             tick();
         }
@@ -102,65 +109,25 @@ impl MainUi {
     }
 }
 
-/// Run `tick` while `widget` is on screen. Hidden GtkStack pages stay in the
-/// tree but are unmapped; polling them would keep waking the UI thread.
-pub(crate) fn bind_mapped_timer(
-    widget: &impl IsA<gtk::Widget>,
-    interval: std::time::Duration,
-    tick: impl Fn() + 'static,
-) {
-    let widget = widget.clone().upcast::<gtk::Widget>();
-    let running = Rc::new(Cell::new(false));
-    let primed = Rc::new(Cell::new(false));
-    let tick = Rc::new(tick);
-    let start = Rc::new({
-        let running = running.clone();
-        let primed = primed.clone();
-        let tick = tick.clone();
-        let widget = widget.clone();
-        move || {
-            if running.get() {
-                return;
-            }
-            running.set(true);
-            if !primed.get() {
-                tick();
-                primed.set(true);
-            }
-            let running = running.clone();
-            let tick = tick.clone();
-            let widget = widget.clone();
-            glib::timeout_add_local(interval, move || {
-                if !widget.is_mapped() {
-                    running.set(false);
-                    return glib::ControlFlow::Break;
-                }
-                tick();
-                glib::ControlFlow::Continue
-            });
-        }
-    });
-    let start_on_map = start.clone();
-    widget.connect_map(move |_| start_on_map());
-    if widget.is_mapped() {
-        start();
-    }
-}
-
-const PAGE_FALLBACK: std::time::Duration = std::time::Duration::from_millis(2000);
-
-pub(crate) fn register_page_refresh(tick: Rc<dyn Fn()>) {
+pub(crate) fn register_page_refresh(pages: &'static [Page], tick: Rc<dyn Fn()>) {
     MAIN_UI.with(|slot| {
         if let Some(ui) = slot.borrow().as_ref() {
-            ui.page_refresh.borrow_mut().push(tick);
+            ui.page_refresh.borrow_mut().push((pages, tick));
         }
     });
 }
 
-pub(crate) fn bind_page_refresh(widget: &impl IsA<gtk::Widget>, tick: impl Fn() + 'static) {
+/// Run `tick` when the widget is mapped and whenever `ui_bus` refreshes the page.
+/// No periodic polling — async work completes via `spawn_fetch` → `ui_bus::emit`.
+pub(crate) fn bind_page_refresh(
+    widget: &impl IsA<gtk::Widget>,
+    pages: &'static [Page],
+    tick: impl Fn() + 'static,
+) {
     let tick = Rc::new(tick) as Rc<dyn Fn()>;
-    register_page_refresh(tick.clone());
-    bind_mapped_timer(widget, PAGE_FALLBACK, move || tick());
+    register_page_refresh(pages, tick.clone());
+    let widget = widget.clone().upcast::<gtk::Widget>();
+    widget.connect_map(move |_| tick());
 }
 
 fn take_if_current<T>(
@@ -321,6 +288,13 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
         }
         if !state_start.settings.lock().is_agree_pact {
             show_pact(&window_start, &state_start);
+        }
+        if !state_start.sources.active_api_id().is_empty() {
+            let sources = state_start.sources.clone();
+            let _ = std::thread::Builder::new()
+                .name("lx-user-api-init".into())
+                .stack_size(crate::mem::JS_THREAD_STACK)
+                .spawn(move || sources.init_user_api());
         }
         crate::mem::trim_rss();
     });
@@ -635,8 +609,6 @@ enum SearchPayload {
     Music {
         list: Vec<MusicInfo>,
         err: Option<String>,
-        configured: bool,
-        endpoint: String,
         source: String,
     },
     SongLists(Vec<OnlineSongList>),
@@ -663,7 +635,9 @@ fn refresh_search_view(
                     results.set_visible_child_name("songlists");
                 }
                 if lists.is_empty() {
-                    status.set_text("没有歌单结果。请确认自定义源支持 type=songlist。");
+                    status.set_text(
+                        "没有歌单结果。歌单搜索需配置可选 HTTP 源（GET /search?type=songlist）。",
+                    );
                 } else {
                     status.set_text(&format!("歌单结果 {} 条", lists.len()));
                 }
@@ -672,8 +646,6 @@ fn refresh_search_view(
             SearchPayload::Music {
                 list,
                 err,
-                configured,
-                endpoint,
                 source,
             } => {
                 if results.visible_child_name().as_deref() != Some("music") {
@@ -681,23 +653,19 @@ fn refresh_search_view(
                 }
                 if list.is_empty() {
                     *state.search_results.lock() = Arc::from([]);
-                    set_virtual_music_list(store, songs, list_id, Arc::from([]), LIST_DEFAULT);
-                    let tip = if !configured {
-                        "没有结果。在线播放需要在设置里填写自定义源地址。".to_string()
-                    } else if let Some(err) = err {
-                        format!("自定义源请求失败\n{endpoint}\n{err}")
+                    set_virtual_music_list(&state, store, songs, list_id, Arc::from([]), LIST_DEFAULT);
+                    let tip = if let Some(err) = err {
+                        format!("搜索失败（{source}）：{err}")
                     } else {
-                        format!(
-                            "自定义源无结果（当前源 {source} · {endpoint}）。\n请确认接口：GET /search?q=&source=&page=&type=music\n返回：{{\"list\":[{{\"id\",\"name\",\"singer\"}}]}}"
-                        )
+                        format!("没有搜索结果（{source}）")
                     };
                     status.set_text(&tip);
                 } else {
                     let count = list.len();
-                    let next: Arc<[MusicInfo]> = Arc::from(list);
+                    let next = state.player.stash_and_slim(&list);
                     *state.search_results.lock() = next.clone();
                     status.set_text(&format!("{count} 条结果"));
-                    set_virtual_music_list(store, songs, list_id, next, LIST_DEFAULT);
+                    set_virtual_music_list(&state, store, songs, list_id, next, LIST_DEFAULT);
                 }
             }
         }
@@ -710,16 +678,12 @@ fn refresh_search_view(
         let _ = gen.fetch_add(1, Ordering::Relaxed);
         let _ = pending.lock().take();
         *state.search_results.lock() = Arc::from([]);
-        set_virtual_music_list(store, songs, list_id, Arc::from([]), LIST_DEFAULT);
+        set_virtual_music_list(&state, store, songs, list_id, Arc::from([]), LIST_DEFAULT);
         set_online_songlists(songlist_store, songlist_items, Arc::from([]));
         if results.visible_child_name().as_deref() != Some("music") {
             results.set_visible_child_name("music");
         }
-        status.set_text(if state.sources.configured() {
-            "输入关键词开始搜索。"
-        } else {
-            "输入关键词开始搜索。内置支持酷我、酷狗搜索；其他平台可配置 HTTP 自定义源。"
-        });
+        status.set_text("输入关键词开始搜索。发现层内置酷我、酷狗、企鹅、网易、咪咕；播放需在设置中启用 JS 音源。");
         return;
     }
     let source = state.search_source.lock().clone();
@@ -749,8 +713,6 @@ fn refresh_search_view(
                 SearchPayload::Music {
                     list: result.list,
                     err: state_w.sources.take_last_search_error(),
-                    configured: state_w.sources.configured(),
-                    endpoint: state_w.sources.endpoint(),
                     source,
                 }
             }
@@ -780,12 +742,14 @@ fn virtual_music_view(
     let state_setup = state.clone();
     let songs_setup = songs.clone();
     let list_id_setup = list_id.clone();
+    let store_setup = store.clone();
     factory.connect_setup(move |_, obj| {
         let list_item = obj.downcast_ref::<ListItem>().expect("ListItem").clone();
         let row = setup_music_row(
             &state_setup,
             songs_setup.clone(),
             list_id_setup.clone(),
+            store_setup.clone(),
             list_item.clone(),
         );
         list_item.set_child(Some(&row));
@@ -805,6 +769,21 @@ fn virtual_music_view(
         bind_music_row(&row, &state_bind, index, music);
     });
     view.set_factory(Some(&factory));
+
+    let store_activate = store.clone();
+    let state_activate = state.clone();
+    let songs_activate = songs.clone();
+    let list_id_activate = list_id.clone();
+    view.connect_activate(move |_, pos| {
+        let index = pos as usize;
+        let list = songs_activate.borrow().clone();
+        if index >= list.len() {
+            return;
+        }
+        state_activate.play_from_list(&list_id_activate.borrow(), list, index);
+        refresh_music_list_store(&store_activate);
+    });
+
     (view, store, songs, list_id)
 }
 
@@ -833,7 +812,15 @@ fn resize_index_store(store: &gio::ListStore, new_n: u32) {
     }
 }
 
+fn refresh_music_list_store(store: &gio::ListStore) {
+    let n = store.n_items();
+    if n > 0 {
+        store.items_changed(0, n, n);
+    }
+}
+
 fn set_virtual_music_list(
+    state: &Arc<AppState>,
     store: &gio::ListStore,
     songs: &Rc<RefCell<Arc<[MusicInfo]>>>,
     list_id: &Rc<RefCell<String>>,
@@ -842,9 +829,16 @@ fn set_virtual_music_list(
 ) {
     let new_n = next.len() as u32;
     *list_id.borrow_mut() = next_list_id.to_string();
-    *songs.borrow_mut() = next;
+    let stored = if next.is_empty() {
+        next
+    } else {
+        state.player.stash_and_slim(next.as_ref())
+    };
+    *songs.borrow_mut() = stored;
     resize_index_store(store, new_n);
     if new_n == 0 {
+        crate::mem::trim_rss();
+    } else if new_n >= 100 {
         crate::mem::trim_rss();
     }
 }
@@ -1014,16 +1008,16 @@ fn apply_songlist_grid(
     set_online_songlists(store, items, Arc::from(lists))
 }
 
-fn songlist_status_text(source: Source, count: usize) -> String {
+fn songlist_status_text(_source: Source, count: usize) -> String {
     if count == 0 {
-        if matches!(source, Source::Kw) {
-            "暂无歌单数据，请稍后重试或切换平台。".into()
-        } else {
-            format!("{} 暂未内置歌单，请在设置中配置自定义源。", source.short())
-        }
+        "暂无歌单数据，请稍后重试或切换平台。".into()
     } else {
         format!("共 {count} 个歌单")
     }
+}
+
+fn discovery_sources(_state: &Arc<AppState>) -> Vec<Source> {
+    Source::all_online().to_vec()
 }
 
 fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
@@ -1031,7 +1025,7 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     let bar = GtkBox::new(Orientation::Horizontal, 6);
     bar.add_css_class("lx-chip-bar");
     let mut source_leader: Option<ToggleButton> = None;
-    for src in Source::all_online() {
+    for src in discovery_sources(state) {
         let btn = ToggleButton::with_label(src.short());
         btn.add_css_class("lx-tab");
         if let Some(ref leader) = source_leader {
@@ -1075,52 +1069,79 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     }
     page.append(&bar);
 
-    let list_status = Label::new(Some("加载中…"));
+    let list_header = GtkBox::new(Orientation::Horizontal, 8);
+    let list_status = Label::new(Some("点击刷新加载歌单"));
     list_status.add_css_class("lx-status");
     list_status.set_halign(Align::Start);
+    list_status.set_hexpand(true);
+    list_header.append(&list_status);
+    let refresh_grid = Button::with_label("刷新");
+    list_header.append(&refresh_grid);
 
     let (grid, grid_store, grid_items) = virtual_songlist_grid(state);
     let state_g = state.clone();
     let grid_store_c = grid_store.clone();
     let grid_items_c = grid_items.clone();
     let list_status_c = list_status.clone();
-    let last_songlist = Rc::new(RefCell::new(None::<(String, String, u64)>));
-    let last_songlist_c = last_songlist.clone();
+    let fetched_songlist = Rc::new(RefCell::new(None::<(String, String, u64)>));
+    let fetched_songlist_c = fetched_songlist.clone();
     let grid_gen = Arc::new(AtomicU64::new(0));
     let grid_pending: Arc<SyncMutex<Option<(u64, (Source, Vec<OnlineSongList>))>>> =
         Arc::new(SyncMutex::new(None));
-    bind_page_refresh(&page, move || {
+    let fetch_songlists: Rc<dyn Fn()> = Rc::new({
+        let state_g = state_g.clone();
+        let grid_gen = grid_gen.clone();
+        let grid_pending = grid_pending.clone();
+        let list_status_c = list_status_c.clone();
+        move || {
+            list_status_c.set_text("加载中…");
+            let current = (
+                state_g.songlist_source.lock().clone(),
+                state_g.songlist_sort.lock().clone(),
+                state_g.source_epoch.load(Ordering::Relaxed),
+            );
+            let my_gen = grid_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            let state_w = state_g.clone();
+            spawn_fetch(
+                "lx-songlists",
+                &grid_gen,
+                my_gen,
+                &grid_pending,
+                UiWake::Data,
+                move || {
+                    let source = Source::from_id(&current.0);
+                    let lists = state_w.sources.song_lists(source, &current.1);
+                    (source, lists)
+                },
+            );
+        }
+    });
+    refresh_grid.connect_clicked({
+        let fetch = fetch_songlists.clone();
+        move |_| fetch()
+    });
+    bind_page_refresh(&page, &[Page::SongList, Page::SongListDetail], move || {
         if !matches!(*state_g.page.lock(), Page::SongList | Page::SongListDetail) {
             return;
-        }
-        if let Some((source, lists)) = take_if_current(&grid_pending, &grid_gen) {
-            let count = apply_songlist_grid(&grid_store_c, &grid_items_c, lists);
-            list_status_c.set_text(&songlist_status_text(source, count));
         }
         let current = (
             state_g.songlist_source.lock().clone(),
             state_g.songlist_sort.lock().clone(),
             state_g.source_epoch.load(Ordering::Relaxed),
         );
-        if *last_songlist_c.borrow() == Some(current.clone()) {
-            return;
+        if let Some((source, lists)) = take_if_current(&grid_pending, &grid_gen) {
+            let count = apply_songlist_grid(&grid_store_c, &grid_items_c, lists);
+            list_status_c.set_text(&songlist_status_text(source, count));
+            *fetched_songlist_c.borrow_mut() = Some(current.clone());
         }
-        *last_songlist_c.borrow_mut() = Some(current.clone());
-        list_status_c.set_text("加载中…");
-        let my_gen = grid_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let state_w = state_g.clone();
-        spawn_fetch(
-            "lx-songlists",
-            &grid_gen,
-            my_gen,
-            &grid_pending,
-            UiWake::Data,
-            move || {
-                let source = Source::from_id(&current.0);
-                let lists = state_w.sources.song_lists(source, &current.1);
-                (source, lists)
-            },
-        );
+        if *fetched_songlist_c.borrow() != Some(current) {
+            apply_songlist_grid(&grid_store_c, &grid_items_c, Vec::new());
+            list_status_c.set_text(if fetched_songlist_c.borrow().is_none() {
+                "点击刷新加载歌单"
+            } else {
+                "已切换筛选，点击刷新"
+            });
+        }
     });
     let scroll = ScrolledWindow::builder()
         .vexpand(true)
@@ -1154,7 +1175,7 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     body.set_vexpand(true);
     body.set_hexpand(true);
     let list_box = GtkBox::new(Orientation::Vertical, 8);
-    list_box.append(&list_status);
+    list_box.append(&list_header);
     list_box.append(&scroll);
     body.add_named(&list_box, Some("list"));
     let detail_box = GtkBox::new(Orientation::Vertical, 8);
@@ -1173,7 +1194,7 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     let detail_gen = Arc::new(AtomicU64::new(0));
     let detail_pending: Arc<SyncMutex<Option<(u64, (String, String, Vec<MusicInfo>))>>> =
         Arc::new(SyncMutex::new(None));
-    bind_page_refresh(&page, move || {
+    bind_page_refresh(&page, &[Page::SongList, Page::SongListDetail], move || {
         if !matches!(*state_d.page.lock(), Page::SongList | Page::SongListDetail) {
             return;
         }
@@ -1190,6 +1211,7 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                 detail_status_c.set_text(&format!("{} · {} · {} 首", name, author, songs.len()));
             }
             set_virtual_music_list(
+                &state_d,
                 &detail_store_c,
                 &detail_songs_c,
                 &detail_list_id_c,
@@ -1226,6 +1248,7 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
         } else {
             detail_status_c.set_text("请选择一个歌单");
             set_virtual_music_list(
+                &state_d,
                 &detail_store_c,
                 &detail_songs_c,
                 &detail_list_id_c,
@@ -1238,52 +1261,120 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
 }
 
 fn build_board_page(state: &Arc<AppState>) -> GtkBox {
-    let page = page_frame();
-    // Force an explicit click before building the song list.
+    let page = page_shell();
     state.selected_board_id.lock().clear();
+
+    let bar = GtkBox::new(Orientation::Horizontal, 6);
+    bar.add_css_class("lx-chip-bar");
+    let mut source_leader: Option<ToggleButton> = None;
+    let source_buttons = Rc::new(RefCell::new(Vec::new()));
+    let cached_boards: Rc<RefCell<Vec<Board>>> = Rc::new(RefCell::new(Vec::new()));
+    for src in discovery_sources(state) {
+        let btn = ToggleButton::with_label(src.short());
+        btn.add_css_class("lx-tab");
+        if let Some(ref leader) = source_leader {
+            btn.set_group(Some(leader));
+        } else {
+            source_leader = Some(btn.clone());
+        }
+        if state.board_source.lock().as_str() == src.id() {
+            btn.set_active(true);
+        }
+        let state = state.clone();
+        let cached_boards = cached_boards.clone();
+        let id = src.id().to_string();
+        btn.connect_toggled(move |b| {
+            if b.is_active() {
+                *state.board_source.lock() = id.clone();
+                state.selected_board_id.lock().clear();
+                cached_boards.borrow_mut().clear();
+                ui_bus::emit(UiWake::Data);
+            }
+        });
+        bar.append(&btn);
+        source_buttons.borrow_mut().push((src.id().to_string(), btn));
+    }
+    let refresh_boards = Button::with_label("刷新");
+    refresh_boards.set_halign(Align::End);
+    bar.append(&refresh_boards);
+    page.append(&bar);
+
     let split = GtkBox::new(Orientation::Horizontal, 0);
     split.set_vexpand(true);
     split.set_hexpand(true);
 
-    let left = GtkBox::new(Orientation::Vertical, 6);
+    let left = GtkBox::new(Orientation::Vertical, 8);
     left.add_css_class("lx-subnav");
-    left.set_width_request(180);
-    let src_title = Label::new(Some("音乐平台"));
-    src_title.add_css_class("lx-section-title");
-    left.append(&src_title);
-    let source_buttons = Rc::new(RefCell::new(Vec::new()));
-    for src in Source::all_online() {
-        let btn = Button::with_label(src.alias());
-        btn.set_halign(Align::Fill);
-        if state.board_source.lock().as_str() == src.id() {
-            btn.add_css_class("active");
-        }
-        let state = state.clone();
-        let id = src.id().to_string();
-        btn.connect_clicked(move |_| {
-            *state.board_source.lock() = id.clone();
-            // Changing platform should not auto-open a board; wait for a click.
-            state.selected_board_id.lock().clear();
-            ui_bus::emit(UiWake::Data);
-        });
-        left.append(&btn);
-        source_buttons.borrow_mut().push((src.id().to_string(), btn));
-    }
+    left.add_css_class("lx-board-nav");
+    left.set_width_request(240);
+    left.set_vexpand(true);
+    left.set_hexpand(false);
+    let board_hint = Label::new(Some("点击刷新加载榜单"));
+    board_hint.add_css_class("lx-status");
+    board_hint.set_halign(Align::Start);
+    board_hint.set_wrap(true);
+    board_hint.set_xalign(0.0);
+    left.append(&board_hint);
+
     let boards = ListBox::new();
     boards.add_css_class("lx-list");
+    boards.add_css_class("lx-board-list");
+    boards.set_selection_mode(gtk::SelectionMode::None);
+    let board_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .vexpand(true)
+        .hexpand(false)
+        .child(&boards)
+        .build();
+    board_scroll.add_css_class("lx-board-scroll");
+    board_scroll.set_has_frame(false);
+
     let state_b = state.clone();
     let boards_c = boards.clone();
     let source_buttons_c = source_buttons.clone();
-    let last_board_panel: Rc<RefCell<Option<(String, u64)>>> = Rc::new(RefCell::new(None));
-    let last_board_panel_c = last_board_panel.clone();
+    let fetched_boards = Rc::new(RefCell::new(None::<(String, u64)>));
+    let fetched_boards_c = fetched_boards.clone();
+    let cached_boards_fetch = cached_boards.clone();
+    let cached_boards_songs = cached_boards.clone();
     let board_gen = Arc::new(AtomicU64::new(0));
     let board_pending: Arc<SyncMutex<Option<(u64, (String, Vec<Board>))>>> =
         Arc::new(SyncMutex::new(None));
-    bind_page_refresh(&page, move || {
+    let board_hint_c = board_hint.clone();
+    let fetch_boards: Rc<dyn Fn()> = Rc::new({
+        let state_b = state_b.clone();
+        let board_gen = board_gen.clone();
+        let board_pending = board_pending.clone();
+        let board_hint_c = board_hint_c.clone();
+        move || {
+            board_hint_c.set_text("加载中…");
+            let source_id = state_b.board_source.lock().clone();
+            let my_gen = board_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            let state_w = state_b.clone();
+            spawn_fetch(
+                "lx-boards",
+                &board_gen,
+                my_gen,
+                &board_pending,
+                UiWake::Data,
+                move || {
+                    let source = Source::from_id(&source_id);
+                    (source_id, state_w.sources.boards(source))
+                },
+            );
+        }
+    });
+    refresh_boards.connect_clicked({
+        let fetch = fetch_boards.clone();
+        move |_| fetch()
+    });
+    bind_page_refresh(&page, &[Page::Leaderboard], move || {
         if *state_b.page.lock() != Page::Leaderboard {
             return;
         }
         let source_id = state_b.board_source.lock().clone();
+        let epoch = state_b.source_epoch.load(Ordering::Relaxed);
+        let current = (source_id.clone(), epoch);
         if let Some((_src, board_items)) = take_if_current(&board_pending, &board_gen) {
             let selected = state_b.selected_board_id.lock().clone();
             if !selected.is_empty() && !board_items.iter().any(|b| b.id == selected) {
@@ -1293,66 +1384,72 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
             while let Some(c) = boards_c.first_child() {
                 boards_c.remove(&c);
             }
-            for board in board_items {
+            let count = board_items.len();
+            *cached_boards_fetch.borrow_mut() = board_items.clone();
+            for (index, board) in board_items.into_iter().enumerate() {
                 let row = ListBoxRow::new();
-                let btn = Button::with_label(&board.name);
-                btn.set_halign(Align::Fill);
-                btn.set_widget_name(&board.id);
+                row.add_css_class("lx-board-row");
+                row.set_widget_name(&board.id);
                 if selected_id == board.id {
-                    btn.add_css_class("active");
+                    row.add_css_class("active");
                 }
+                let line = GtkBox::new(Orientation::Horizontal, 8);
+                let idx = Label::new(Some(&format!("{:02}", index + 1)));
+                idx.add_css_class("lx-board-index");
+                idx.set_halign(Align::Start);
+                idx.set_valign(Align::Center);
+                let name = Label::new(Some(&board.name));
+                name.add_css_class("lx-board-name");
+                name.set_halign(Align::Start);
+                name.set_hexpand(true);
+                name.set_xalign(0.0);
+                name.set_ellipsize(EllipsizeMode::End);
+                name.set_single_line_mode(true);
+                name.set_tooltip_text(Some(&board.name));
+                line.append(&idx);
+                line.append(&name);
+                row.set_child(Some(&line));
                 let state = state_b.clone();
                 let id = board.id.clone();
-                btn.connect_clicked(move |_| {
+                let click = gtk::GestureClick::new();
+                click.connect_released(move |_, _, _, _| {
                     *state.selected_board_id.lock() = id.clone();
                     ui_bus::emit(UiWake::Data);
                 });
-                row.set_child(Some(&btn));
+                row.add_controller(click);
                 boards_c.append(&row);
             }
+            board_hint_c.set_text(&format!("共 {count} 个榜单，点选查看"));
+            *fetched_boards_c.borrow_mut() = Some(current.clone());
         }
         for (id, btn) in source_buttons_c.borrow().iter() {
-            if id == &source_id {
-                btn.add_css_class("active");
-            } else {
-                btn.remove_css_class("active");
-            }
+            btn.set_active(id == &source_id);
         }
         let selected_id = state_b.selected_board_id.lock().clone();
         let mut child = boards_c.first_child();
         while let Some(row) = child {
             if let Some(list_row) = row.downcast_ref::<ListBoxRow>() {
-                if let Some(btn) = list_row.child().and_downcast::<Button>() {
-                    if btn.widget_name().as_str() == selected_id {
-                        btn.add_css_class("active");
-                    } else {
-                        btn.remove_css_class("active");
-                    }
+                if list_row.widget_name().as_str() == selected_id {
+                    list_row.add_css_class("active");
+                } else {
+                    list_row.remove_css_class("active");
                 }
             }
             child = row.next_sibling();
         }
-        let epoch = state_b.source_epoch.load(Ordering::Relaxed);
-        let current = (source_id.clone(), epoch);
-        if *last_board_panel_c.borrow() == Some(current.clone()) {
-            return;
+        if *fetched_boards_c.borrow() != Some(current) {
+            while let Some(c) = boards_c.first_child() {
+                boards_c.remove(&c);
+            }
+            state_b.selected_board_id.lock().clear();
+            board_hint_c.set_text(if fetched_boards_c.borrow().is_none() {
+                "点击刷新加载榜单"
+            } else {
+                "已切换平台，点击刷新"
+            });
         }
-        *last_board_panel_c.borrow_mut() = Some(current);
-        let my_gen = board_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let state_w = state_b.clone();
-        spawn_fetch(
-            "lx-boards",
-            &board_gen,
-            my_gen,
-            &board_pending,
-            UiWake::Data,
-            move || {
-                let source = Source::from_id(&source_id);
-                (source_id, state_w.sources.boards(source))
-            },
-        );
     });
-    left.append(&boards);
+    left.append(&board_scroll);
     split.append(&left);
 
     // Songs appear only after the user clicks a board on the left.
@@ -1372,7 +1469,7 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
     let songs_gen = Arc::new(AtomicU64::new(0));
     let songs_pending: Arc<SyncMutex<Option<(u64, (String, Vec<MusicInfo>))>>> =
         Arc::new(SyncMutex::new(None));
-    bind_page_refresh(&page, move || {
+    bind_page_refresh(&page, &[Page::Leaderboard], move || {
         if *state_r.page.lock() != Page::Leaderboard {
             return;
         }
@@ -1384,6 +1481,7 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
                 right_status_c.set_text(&format!("{} · {} 首", name, songs.len()));
             }
             set_virtual_music_list(
+                &state_r,
                 &right_store_c,
                 &right_songs_c,
                 &right_list_id_c,
@@ -1403,6 +1501,7 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
         if current.1.is_empty() {
             right_status_c.set_text("请选择左侧榜单");
             set_virtual_music_list(
+                &state_r,
                 &right_store_c,
                 &right_songs_c,
                 &right_list_id_c,
@@ -1414,6 +1513,11 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
         right_status_c.set_text("加载中…");
         let my_gen = songs_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let state_w = state_r.clone();
+        let board = cached_boards_songs
+            .borrow()
+            .iter()
+            .find(|b| b.id == current.1)
+            .cloned();
         spawn_fetch(
             "lx-board-songs",
             &songs_gen,
@@ -1421,9 +1525,7 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
             &songs_pending,
             UiWake::Data,
             move || {
-                let source = Source::from_id(&current.0);
-                let id = current.1;
-                if let Some(board) = state_w.sources.boards(source).into_iter().find(|b| b.id == id) {
+                if let Some(board) = board {
                     let name = board.name.clone();
                     let songs = state_w.sources.board_songs(&board);
                     (name, songs)
@@ -1475,6 +1577,7 @@ fn build_list_page(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox 
     });
     left.append(&add);
 
+    let state_l = state.clone();
     let lists = ListBox::new();
     lists.add_css_class("lx-list");
     left.append(&lists);
@@ -1494,7 +1597,7 @@ fn build_list_page(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox 
     actions.append(&import);
     right.append(&actions);
 
-    let (songs, song_store, visible_songs, visible_list_id) = virtual_music_view(state);
+    let (songs, song_store, visible_songs, visible_list_id) = virtual_music_view(&state_l);
     let scroll = ScrolledWindow::builder()
         .hexpand(true)
         .vexpand(true)
@@ -1502,89 +1605,111 @@ fn build_list_page(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox 
         .build();
     right.append(&scroll);
 
-    let state_l = state.clone();
     let lists_c = lists.clone();
     let song_store_c = song_store.clone();
     let visible_songs_c = visible_songs.clone();
     let visible_list_id_c = visible_list_id.clone();
     let last_list_page = Rc::new(RefCell::new((String::new(), 0u64)));
+    let last_sidebar_lists = Rc::new(RefCell::new(Vec::<Playlist>::new()));
     let list_gen = Arc::new(AtomicU64::new(0));
     let list_pending: Arc<SyncMutex<Option<(u64, (Vec<Playlist>, String, Vec<MusicInfo>, u64))>>> =
         Arc::new(SyncMutex::new(None));
-    bind_page_refresh(&page, move || {
+    let last_sidebar_lists_c = last_sidebar_lists.clone();
+    bind_page_refresh(&page, &[Page::List], move || {
         if *state_l.page.lock() != Page::List {
             return;
         }
         if let Some((all, current_list_id, musics, revision)) =
             take_if_current(&list_pending, &list_gen)
         {
-            while let Some(c) = lists_c.first_child() {
-                lists_c.remove(&c);
-            }
-            for list in all {
-                let row = ListBoxRow::new();
-                let box_ = GtkBox::new(Orientation::Horizontal, 6);
-                let name = if matches!(list.id.as_str(), LIST_DEFAULT | LIST_LOVE) {
-                    list_label(&list.id).to_string()
-                } else {
-                    list.name.clone()
-                };
-                let btn = Button::with_label(&name);
-                btn.set_halign(Align::Fill);
-                btn.set_widget_name(&list.id);
-                if list.id == current_list_id {
-                    btn.add_css_class("active");
+            let sidebar_changed = *last_sidebar_lists_c.borrow() != all;
+            if sidebar_changed {
+                while let Some(c) = lists_c.first_child() {
+                    lists_c.remove(&c);
                 }
-                let state = state_l.clone();
-                let id = list.id.clone();
-                btn.connect_clicked(move |_| {
-                    *state.current_list_id.lock() = id.clone();
-                    ui_bus::emit(UiWake::Data);
-                    if state.settings.lock().list_is_click_play_list {
-                        let state_p = state.clone();
-                        let id_p = id.clone();
-                        let _ = std::thread::Builder::new()
-                            .name("lx-list-play".into())
-                            .stack_size(crate::mem::WORKER_STACK)
-                            .spawn(move || {
-                                let musics = state_p.db.list_musics(&id_p).unwrap_or_default();
-                                if musics.is_empty() {
-                                    return;
-                                }
-                                let _ = glib::idle_add_once(move || {
-                                    state_p.play_from_list(&id_p, Arc::from(musics), 0);
-                                });
-                            });
+                for list in &all {
+                    let row = ListBoxRow::new();
+                    let box_ = GtkBox::new(Orientation::Horizontal, 6);
+                    let name = if matches!(list.id.as_str(), LIST_DEFAULT | LIST_LOVE) {
+                        list_label(&list.id).to_string()
+                    } else {
+                        list.name.clone()
+                    };
+                    let btn = Button::with_label(&name);
+                    btn.set_halign(Align::Fill);
+                    btn.set_widget_name(&list.id);
+                    if list.id == current_list_id {
+                        btn.add_css_class("active");
                     }
-                });
-                box_.append(&btn);
-                if !matches!(
-                    list.id.as_str(),
-                    LIST_DEFAULT | LIST_LOVE | crate::models::LIST_TEMP | crate::models::LIST_DOWNLOAD
-                ) {
-                    let ren = Button::with_label("改");
-                    let state_r = state_l.clone();
-                    let id_r = list.id.clone();
-                    let name_r = list.name.clone();
-                    ren.connect_clicked(move |_| {
-                        let next = format!("{name_r}+");
-                        let _ = state_r.db.rename_list(&id_r, &next);
-                        state_r.toast(format!("已重命名为 {next}"));
-                    });
-                    box_.append(&ren);
-                    let del = Button::with_label("删");
                     let state = state_l.clone();
                     let id = list.id.clone();
-                    del.connect_clicked(move |_| {
-                        let _ = state.db.remove_list(&id);
-                        *state.current_list_id.lock() = LIST_DEFAULT.into();
+                    btn.connect_clicked(move |_| {
+                        *state.current_list_id.lock() = id.clone();
+                        ui_bus::emit(UiWake::Data);
+                        if state.settings.lock().list_is_click_play_list {
+                            let state_p = state.clone();
+                            let id_p = id.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("lx-list-play".into())
+                                .stack_size(crate::mem::WORKER_STACK)
+                                .spawn(move || {
+                                    let musics = state_p.db.list_musics(&id_p).unwrap_or_default();
+                                    if musics.is_empty() {
+                                        return;
+                                    }
+                                    let _ = glib::idle_add_once(move || {
+                                        state_p.play_from_list(&id_p, Arc::from(musics), 0);
+                                    });
+                                });
+                        }
                     });
-                    box_.append(&del);
+                    box_.append(&btn);
+                    if !matches!(
+                        list.id.as_str(),
+                        LIST_DEFAULT | LIST_LOVE | crate::models::LIST_TEMP | crate::models::LIST_DOWNLOAD
+                    ) {
+                        let ren = Button::with_label("改");
+                        let state_r = state_l.clone();
+                        let id_r = list.id.clone();
+                        let name_r = list.name.clone();
+                        ren.connect_clicked(move |_| {
+                            let next = format!("{name_r}+");
+                            let _ = state_r.db.rename_list(&id_r, &next);
+                            state_r.toast(format!("已重命名为 {next}"));
+                        });
+                        box_.append(&ren);
+                        let del = Button::with_label("删");
+                        let state = state_l.clone();
+                        let id = list.id.clone();
+                        del.connect_clicked(move |_| {
+                            let _ = state.db.remove_list(&id);
+                            *state.current_list_id.lock() = LIST_DEFAULT.into();
+                        });
+                        box_.append(&del);
+                    }
+                    row.set_child(Some(&box_));
+                    lists_c.append(&row);
                 }
-                row.set_child(Some(&box_));
-                lists_c.append(&row);
+                *last_sidebar_lists_c.borrow_mut() = all;
+            } else {
+                let mut child = lists_c.first_child();
+                while let Some(row) = child {
+                    if let Some(list_row) = row.downcast_ref::<ListBoxRow>() {
+                        if let Some(box_) = list_row.child().and_downcast::<GtkBox>() {
+                            if let Some(btn) = box_.first_child().and_downcast::<Button>() {
+                                if btn.widget_name().as_str() == current_list_id {
+                                    btn.add_css_class("active");
+                                } else {
+                                    btn.remove_css_class("active");
+                                }
+                            }
+                        }
+                    }
+                    child = row.next_sibling();
+                }
             }
             set_virtual_music_list(
+                &state_l,
                 &song_store_c,
                 &visible_songs_c,
                 &visible_list_id_c,
@@ -1674,7 +1799,7 @@ fn build_download_page(state: &Arc<AppState>) -> GtkBox {
     let dl_gen = Arc::new(AtomicU64::new(0));
     let dl_pending: Arc<SyncMutex<Option<(u64, (String, u64, Vec<DownloadTask>))>>> =
         Arc::new(SyncMutex::new(None));
-    bind_page_refresh(&page, move || {
+    bind_page_refresh(&page, &[Page::Download], move || {
         if *state_l.page.lock() != Page::Download {
             return;
         }
@@ -2088,11 +2213,17 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
         .name("lx-ui-events".into())
         .stack_size(crate::mem::WORKER_STACK)
         .spawn(move || {
-            while let Ok(ev) = events.recv() {
+            while let Ok(first) = events.recv() {
+                let mut batch = vec![first];
+                while let Ok(more) = events.try_recv() {
+                    batch.push(more);
+                }
                 let _ = glib::idle_add_once(move || {
                     PLAYBAR_HOOK.with(|slot| {
                         if let Some(hook) = slot.borrow().clone() {
-                            hook(ev);
+                            for ev in batch {
+                                hook(ev);
+                            }
                         }
                     });
                 });
@@ -2123,6 +2254,7 @@ fn setup_music_row(
     state: &Arc<AppState>,
     songs: Rc<RefCell<Arc<[MusicInfo]>>>,
     list_id: Rc<RefCell<String>>,
+    store: gio::ListStore,
     list_item: ListItem,
 ) -> GtkBox {
     let row = GtkBox::new(Orientation::Horizontal, 12);
@@ -2178,11 +2310,13 @@ fn setup_music_row(
         let songs = songs.clone();
         let list_id = list_id.clone();
         let list_item = list_item.clone();
+        let store = store.clone();
         play.connect_clicked(move |_| {
             let index = list_item.position() as usize;
             let list = songs.borrow().clone();
             if index < list.len() {
                 state.play_from_list(&list_id.borrow(), list, index);
+                refresh_music_list_store(&store);
             }
         });
     }
@@ -2266,6 +2400,7 @@ fn bind_music_row(row: &GtkBox, state: &Arc<AppState>, index: usize, music: &Mus
         });
     }
     if let Some(actions) = named_widget::<GtkBox>(row, "actions") {
+        // Play is always visible; love / download / remove follow list_action_buttons.
         let show = state.settings.lock().list_action_buttons;
         let mut child = actions.first_child().and_then(|play| play.next_sibling());
         while let Some(cur) = child {

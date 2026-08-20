@@ -7,7 +7,7 @@ use gtk::prelude::*;
 use gtk::glib;
 use gtk::{
     Align, ApplicationWindow, Box as GtkBox, Button, DropDown, Entry, EventControllerFocus,
-    FileDialog, FlowBox, Grid, Label, Orientation, PolicyType, ScrolledWindow, SelectionMode,
+    FileDialog, FlowBox, Label, Orientation, PolicyType, ScrolledWindow, SelectionMode,
     Switch,
 };
 use pango::EllipsizeMode;
@@ -101,10 +101,10 @@ pub fn build(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
 
     let content = GtkBox::new(Orientation::Vertical, 0);
     content.add_css_class("lx-setting-panel");
-    content.set_hexpand(false);
-    content.set_halign(Align::Center);
+    content.set_hexpand(true);
+    content.set_halign(Align::Fill);
     content.set_valign(Align::Start);
-    content.set_size_request(540, -1);
+    content.set_size_request(640, -1);
     fill_settings(&content, state, window);
 
     let state_c = state.clone();
@@ -118,7 +118,7 @@ pub fn build(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
             .load(std::sync::atomic::Ordering::Relaxed),
     )));
     let last_setting_c = last_setting.clone();
-    crate::ui::bind_page_refresh(&page, move || {
+    crate::ui::bind_page_refresh(&page, &[Page::Setting], move || {
         if *state_c.page.lock() != Page::Setting {
             return;
         }
@@ -360,14 +360,23 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
         |s, v| s.play_bar_progress_style = v,
     );
 
-    let source = setting_card(box_, "自定义源");
+    let source = setting_card(box_, "音源");
     setting_hint(
         &source,
-        "支持桌面版 .js 脚本（播放链接 / 歌词 / 封面），也支持 HTTP 源（搜索）。",
+        "JS 脚本（与桌面版 userApi 相同）：负责播放链接解析，同一时间启用一个。",
+    );
+    setting_hint(
+        &source,
+        "发现（搜索/歌单/排行榜）：内置五平台直连，不依赖 JS 脚本。",
+    );
+    setting_hint(
+        &source,
+        "HTTP 端点（可选）：扩展歌单搜索、歌词、封面等 REST 接口。",
     );
     let api = Entry::new();
     api.set_placeholder_text(Some("HTTP 地址，例如 http://127.0.0.1:8787"));
     api.set_hexpand(true);
+    api.set_halign(Align::Fill);
     api.set_text(&state.settings.lock().custom_source_endpoint);
     let save = Button::with_label("保存");
     let save_endpoint = Rc::new({
@@ -389,30 +398,48 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     save.connect_clicked(move |_| save_click());
     let save_act = save_endpoint.clone();
     api.connect_activate(move |_| save_act());
-    let api_row = GtkBox::new(Orientation::Horizontal, 8);
-    api_row.add_css_class("lx-setting-row");
-    api_row.append(&api);
-    api_row.append(&save);
-    source.append(&api_row);
+    let clear = Button::with_label("清除");
+    let state_clr = state.clone();
+    let api_clr = api.clone();
+    clear.connect_clicked(move |_| {
+        match state_clr.set_custom_source("") {
+            Ok(_) => {
+                api_clr.set_text("");
+                state_clr.toast("已清空 HTTP 源");
+            }
+            Err(e) => state_clr.toast(format!("清除失败: {e}")),
+        }
+    });
+    let api_row = setting_row(&source, "HTTP 地址");
+    api_row.controls.append(&api);
+    api_row.controls.append(&save);
+    api_row.controls.append(&clear);
 
-    let status = if state.sources.configured() {
-        format!("HTTP 源已配置 · {}", state.sources.endpoint())
+    let status = if state.sources.http_configured() {
+        format!("HTTP 扩展已配置 · {}", state.sources.endpoint())
     } else if !state.settings.lock().custom_source_endpoint.is_empty() {
         format!(
             "已写入设置 · {}",
             state.settings.lock().custom_source_endpoint
         )
     } else {
-        "HTTP 源未配置".into()
+        "HTTP 扩展未配置".into()
     };
     setting_hint(&source, &status);
 
     let js_status = state.sources.js_status();
+    let js_playback = if state.sources.playback_ready() {
+        "可播放"
+    } else if js_status.loading {
+        "加载中"
+    } else {
+        "未启用"
+    };
     let js_line = if js_status.loading {
-        format!("JS 源：正在加载 {}", js_status.name)
+        format!("JS 音源：正在加载 {}（{js_playback}）", js_status.name)
     } else if js_status.ready {
         format!(
-            "JS 源：{} {} 已就绪{}",
+            "JS 音源：{} {} 已就绪（{js_playback}）{}",
             js_status.name,
             if js_status.version.is_empty() {
                 String::new()
@@ -426,9 +453,9 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
             }
         )
     } else if !js_status.message.is_empty() {
-        format!("JS 源：{} 加载失败 · {}", js_status.name, js_status.message)
+        format!("JS 音源：{} 加载失败 · {}（{js_playback}）", js_status.name, js_status.message)
     } else {
-        "JS 源未启用".into()
+        format!("JS 音源未启用（{js_playback}）")
     };
     setting_hint(&source, &js_line);
     for line in &js_status.sources {
@@ -442,6 +469,7 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
 
     let source_json = Entry::new();
     source_json.set_hexpand(true);
+    source_json.set_halign(Align::Fill);
     source_json.set_placeholder_text(Some("粘贴 HTTP 地址或 user_api JSON"));
     let import_api = Button::with_label("导入粘贴");
     let state_i = state.clone();
@@ -460,19 +488,20 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     import_file.connect_clicked(move |_| {
         crate::ui::pick_custom_source_file(&win_f, state_f.clone());
     });
-    let import_row = GtkBox::new(Orientation::Horizontal, 8);
-    import_row.add_css_class("lx-setting-row");
-    import_row.append(&source_json);
-    import_row.append(&import_api);
-    import_row.append(&import_file);
-    source.append(&import_row);
+    let import_row = setting_row(&source, "导入源");
+    import_row.controls.append(&source_json);
+    import_row.controls.append(&import_api);
+    import_row.controls.append(&import_file);
 
     let active_api = state.sources.active_api_id();
     for info in crate::source::SourceHub::load_user_apis() {
         let row = GtkBox::new(Orientation::Horizontal, 8);
         row.add_css_class("lx-setting-row");
+        row.add_css_class("lx-setting-source-row");
         let col = GtkBox::new(Orientation::Vertical, 2);
         col.set_hexpand(true);
+        col.set_halign(Align::Fill);
+        col.set_valign(Align::Center);
         let target = if info.is_js() {
             info.description.clone()
         } else {
@@ -488,14 +517,20 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
         name.set_halign(Align::Start);
         name.set_xalign(0.0);
         name.set_ellipsize(EllipsizeMode::End);
+        name.set_single_line_mode(true);
         let meta = Label::new(Some(&target));
         meta.add_css_class("lx-setting-hint");
         meta.set_halign(Align::Start);
         meta.set_xalign(0.0);
         meta.set_ellipsize(EllipsizeMode::End);
+        meta.set_single_line_mode(true);
         col.append(&name);
         col.append(&meta);
         row.append(&col);
+        let actions = GtkBox::new(Orientation::Horizontal, 6);
+        actions.set_valign(Align::Center);
+        actions.set_halign(Align::End);
+        actions.set_hexpand(false);
         let use_btn = Button::with_label(if info.id == active_api {
             "使用中"
         } else {
@@ -523,12 +558,12 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
         let state_d = state.clone();
         let id = info.id.clone();
         del.connect_clicked(move |_| {
-            state_d.sources.remove_user_api(&id);
-            state_d.bump_settings_ui();
+            state_d.remove_user_api(&id);
             state_d.toast("已删除源");
         });
-        row.append(&use_btn);
-        row.append(&del);
+        actions.append(&use_btn);
+        actions.append(&del);
+        row.append(&actions);
         source.append(&row);
     }
 }
@@ -592,8 +627,8 @@ fn fill_play(box_: &GtkBox, state: &Arc<AppState>) {
         state_r.persist();
         state_r.toast(format!("播放速度已设为 {speed:.1}x"));
     });
-    let row = setting_row(&play, "播放速度");
-    row.append(&rate);
+    let speed_row = setting_row(&play, "播放速度");
+    speed_row.controls.append(&rate);
     settings_text(
         &play,
         state,
@@ -736,13 +771,7 @@ fn fill_download(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindo
         |s, v| s.download_max_num = v.parse().unwrap_or(3).clamp(1, 8),
     );
 
-    let path_row = GtkBox::new(Orientation::Horizontal, 8);
-    path_row.add_css_class("lx-setting-row");
-    let path_label = Label::new(Some("保存目录"));
-    path_label.add_css_class("lx-setting-label");
-    path_label.set_halign(Align::Start);
     let path_entry = Entry::new();
-    path_entry.set_hexpand(true);
     path_entry.set_text(&state.settings.lock().download_save_path);
     let state_path = state.clone();
     path_entry.connect_activate(move |entry| {
@@ -771,10 +800,11 @@ fn fill_download(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindo
             }
         });
     });
-    path_row.append(&path_label);
-    path_row.append(&path_entry);
-    path_row.append(&pick);
-    basic.append(&path_row);
+    let path_row = setting_row(&basic, "保存目录");
+    path_entry.set_hexpand(true);
+    path_entry.set_halign(Align::Fill);
+    path_row.controls.append(&path_entry);
+    path_row.controls.append(&pick);
 
     let lrc = setting_card(box_, "歌词文件");
     setting_toggle(&lrc, state, "下载歌词 sidecar", |s| &mut s.download_lrc);
@@ -1160,17 +1190,19 @@ fn setting_actions(parent: &GtkBox) -> GtkBox {
 }
 
 fn setting_action_grid(parent: &GtkBox, buttons: Vec<Button>) {
-    let grid = Grid::new();
-    grid.add_css_class("lx-setting-actions");
-    grid.set_column_spacing(8);
-    grid.set_row_spacing(8);
-    grid.set_column_homogeneous(true);
-    grid.set_hexpand(true);
-    for (i, btn) in buttons.into_iter().enumerate() {
+    let col = GtkBox::new(Orientation::Vertical, 8);
+    col.add_css_class("lx-setting-actions");
+    col.set_hexpand(true);
+    for btn in buttons {
         btn.set_hexpand(true);
-        grid.attach(&btn, (i % 2) as i32, (i / 2) as i32, 1, 1);
+        btn.set_halign(Align::Fill);
+        if let Some(label) = btn.child().and_downcast::<Label>() {
+            label.set_ellipsize(EllipsizeMode::End);
+            label.set_single_line_mode(true);
+        }
+        col.append(&btn);
     }
-    parent.append(&grid);
+    parent.append(&col);
 }
 
 fn action_btn(label: &str, on_click: impl Fn() + 'static) -> Button {
@@ -1179,20 +1211,38 @@ fn action_btn(label: &str, on_click: impl Fn() + 'static) -> Button {
     btn
 }
 
-fn setting_row(parent: &GtkBox, label: &str) -> GtkBox {
+struct SettingRow {
+    controls: GtkBox,
+}
+
+fn setting_row(parent: &GtkBox, label: &str) -> SettingRow {
     let row = GtkBox::new(Orientation::Horizontal, 12);
     row.add_css_class("lx-setting-row");
     row.set_hexpand(true);
+
     let label_w = Label::new(Some(label));
     label_w.add_css_class("lx-setting-label");
-    label_w.set_hexpand(true);
     label_w.set_halign(Align::Start);
     label_w.set_xalign(0.0);
-    label_w.set_wrap(true);
-    label_w.set_wrap_mode(pango::WrapMode::WordChar);
+    label_w.set_valign(Align::Center);
+    label_w.set_ellipsize(EllipsizeMode::End);
+    label_w.set_single_line_mode(true);
+    label_w.set_width_chars(14);
+    label_w.set_max_width_chars(20);
+    label_w.set_tooltip_text(Some(label));
+
+    let controls = GtkBox::new(Orientation::Horizontal, 8);
+    controls.add_css_class("lx-setting-controls");
+    controls.set_hexpand(true);
+    controls.set_halign(Align::End);
+    controls.set_valign(Align::Center);
+    controls.set_homogeneous(false);
+
     row.append(&label_w);
+    row.append(&controls);
     parent.append(&row);
-    row
+
+    SettingRow { controls }
 }
 
 fn setting_toggle(
@@ -1213,7 +1263,7 @@ fn setting_toggle(
         crate::ui_bus::emit(crate::ui_bus::UiWake::Lyric);
         glib::Propagation::Proceed
     });
-    row.append(&toggle);
+    row.controls.append(&toggle);
 }
 
 fn setting_choice(
@@ -1248,7 +1298,7 @@ fn setting_choice(
         set(&mut state_c.settings.lock(), value.clone());
         state_c.persist();
     });
-    row.append(&dropdown);
+    row.controls.append(&dropdown);
 }
 
 fn settings_text(
@@ -1260,9 +1310,9 @@ fn settings_text(
 ) {
     let row = setting_row(box_, label);
     let entry = Entry::new();
-    entry.set_width_chars(16);
-    entry.set_hexpand(false);
-    entry.set_halign(Align::End);
+    entry.set_width_chars(14);
+    entry.set_hexpand(true);
+    entry.set_halign(Align::Fill);
     entry.set_text(&get(&state.settings.lock()));
     let state_c = state.clone();
     let set = Rc::new(set);
@@ -1283,5 +1333,5 @@ fn settings_text(
         persist_f(entry_f.text().to_string());
     });
     entry.add_controller(focus);
-    row.append(&entry);
+    row.controls.append(&entry);
 }

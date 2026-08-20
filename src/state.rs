@@ -49,6 +49,7 @@ impl AppState {
         player.set_volume(settings.volume);
         player.set_playback_rate(settings.playback_rate);
         player.set_mode(settings.play_mode);
+        player.set_list_add_to_top(settings.list_add_location == "top");
         if settings.is_mute {
             player.toggle_mute();
         }
@@ -97,10 +98,24 @@ impl AppState {
         let normalized = normalize_endpoint(endpoint);
         self.sources.set_endpoint(&normalized)?;
         self.settings.lock().custom_source_endpoint = normalized.clone();
+        if !normalized.is_empty() {
+            let _ = self.sources.import_user_api(&normalized, None);
+        }
         self.persist();
         self.bump_source_epoch();
         self.bump_settings_ui();
         Ok(normalized)
+    }
+
+    pub fn remove_user_api(&self, id: &str) {
+        let active_endpoint = self.settings.lock().custom_source_endpoint.clone();
+        if let Some(api) = self.sources.remove_user_api(id) {
+            if !api.is_js() && !api.endpoint.is_empty() && api.endpoint == active_endpoint {
+                let _ = self.set_custom_source("");
+            } else {
+                self.bump_settings_ui();
+            }
+        }
     }
 
     pub fn toast(&self, msg: impl Into<String>) {
@@ -121,6 +136,7 @@ impl AppState {
         s.last_songlist_sort = self.songlist_sort.lock().clone();
         s.last_leaderboard_source = self.board_source.lock().clone();
         s.last_leaderboard_id = self.selected_board_id.lock().clone();
+        self.player.set_list_add_to_top(s.list_add_location == "top");
         s.save();
     }
 

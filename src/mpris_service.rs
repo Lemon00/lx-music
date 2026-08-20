@@ -113,6 +113,7 @@ async fn run(
 
     // Initial sync + event-driven property updates.
     sync_all(&player, &state).await?;
+    let mut last_pos = state.player.position_ms();
     loop {
         // Drain pending player events without blocking the async runtime forever.
         let mut got = false;
@@ -132,9 +133,14 @@ async fn run(
             }
         }
         if got {
+            last_pos = state.player.position_ms();
             sync_all(&player, &state).await?;
         } else if state.player.is_playing() {
-            player.set_position(Time::from_millis(state.player.position_ms() as i64));
+            let pos = state.player.position_ms();
+            if pos.abs_diff(last_pos) >= 400 {
+                last_pos = pos;
+                player.set_position(Time::from_millis(pos as i64));
+            }
             tokio::time::sleep(Duration::from_millis(500)).await;
         } else {
             tokio::time::sleep(Duration::from_secs(2)).await;

@@ -5,7 +5,7 @@ pub const LIST_LOVE: &str = "love";
 pub const LIST_TEMP: &str = "temp";
 pub const LIST_DOWNLOAD: &str = "download";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
     #[default]
@@ -146,6 +146,14 @@ impl MusicInfo {
         }
     }
 
+    /// Queue entries drop the SDK payload; meta is cached on the player instead.
+    pub fn slim_for_queue(&self) -> Self {
+        Self {
+            meta: None,
+            ..self.clone()
+        }
+    }
+
     pub fn interval_or(&self) -> String {
         self.interval.clone().unwrap_or_else(|| "-".into())
     }
@@ -170,7 +178,7 @@ impl Default for MusicInfo {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Playlist {
     pub id: String,
     pub name: String,

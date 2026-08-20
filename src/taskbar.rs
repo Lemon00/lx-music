@@ -5,7 +5,6 @@
 
 #![cfg(target_os = "windows")]
 
-use crate::player::PlayerEvent;
 use crate::state::AppState;
 use gtk::glib;
 use std::sync::Arc;
@@ -22,36 +21,24 @@ pub struct TaskbarProgress {
 }
 
 impl TaskbarProgress {
-    pub fn spawn(state: Arc<AppState>, events: crossbeam_channel::Receiver<PlayerEvent>) -> Self {
-        // Background thread only drains events so the channel doesn't fill;
-        // actual COM calls happen on the GTK main loop (STA-friendly).
-        let state_bg = state.clone();
-        std::thread::Builder::new()
-            .name("lx-taskbar-events".into())
-            .spawn(move || {
-                while events.recv().is_ok() {
-                    // Wake the UI poller indirectly — progress is polled on a
-                    // timer; events just keep the subscription alive.
-                    let _ = state_bg.player.is_playing();
-                }
-            })
-            .ok();
-
+    pub fn spawn(state: Arc<AppState>) -> Self {
         let state_ui = state;
+        let mut hwnd = None;
+        let mut taskbar = None::<ITaskbarList3>;
         glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
             if !state_ui.settings.lock().show_task_progress {
-                set_state(None, ProgressKind::None);
+                set_state(&mut taskbar, hwnd, ProgressKind::None);
                 return glib::ControlFlow::Continue;
             }
-            let hwnd = find_main_hwnd();
+            let hwnd_now = find_main_hwnd(&mut hwnd);
             if state_ui.player.is_playing() {
                 let dur = state_ui.player.duration_ms().max(1);
                 let pos = state_ui.player.position_ms().min(dur);
-                set_state(hwnd, ProgressKind::Playing { pos, dur });
+                set_state(&mut taskbar, hwnd_now, ProgressKind::Playing { pos, dur });
             } else if state_ui.player.current().is_some() {
-                set_state(hwnd, ProgressKind::Paused);
+                set_state(&mut taskbar, hwnd_now, ProgressKind::Paused);
             } else {
-                set_state(hwnd, ProgressKind::None);
+                set_state(&mut taskbar, hwnd_now, ProgressKind::None);
             }
             glib::ControlFlow::Continue
         });
@@ -60,34 +47,50 @@ impl TaskbarProgress {
     }
 }
 
+#[derive(Clone, Copy)]
 enum ProgressKind {
     None,
     Paused,
     Playing { pos: u64, dur: u64 },
 }
 
-fn find_main_hwnd() -> Option<HWND> {
-    unsafe {
+fn find_main_hwnd(cached: &mut Option<HWND>) -> Option<HWND> {
+    if let Some(hwnd) = *cached {
+        if unsafe { IsWindow(hwnd).as_bool() } {
+            return Some(hwnd);
+        }
+    }
+    let hwnd = unsafe {
         let hwnd = FindWindowW(None, w!("LX Music")).ok().unwrap_or(HWND::default());
         if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
             None
         } else {
             Some(hwnd)
         }
-    }
+    };
+    *cached = hwnd;
+    hwnd
 }
 
-fn set_state(hwnd: Option<HWND>, kind: ProgressKind) {
+fn set_state(taskbar: &mut Option<ITaskbarList3>, hwnd: Option<HWND>, kind: ProgressKind) {
     let Some(hwnd) = hwnd else {
         return;
     };
-    let Ok(taskbar) = (unsafe {
-        CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
-    }) else {
+    if taskbar.is_none() {
+        *taskbar = unsafe {
+            CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+        }
+        .ok();
+        if let Some(tb) = taskbar.as_ref() {
+            unsafe {
+                let _ = tb.HrInit();
+            }
+        }
+    }
+    let Some(taskbar) = taskbar.as_ref() else {
         return;
     };
     unsafe {
-        let _ = taskbar.HrInit();
         match kind {
             ProgressKind::None => {
                 let _ = taskbar.SetProgressState(hwnd, TBPF_NOPROGRESS);

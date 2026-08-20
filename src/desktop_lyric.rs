@@ -34,7 +34,7 @@ pub fn open(state: &Arc<AppState>) -> Window {
     let snapshot = Rc::new(RefCell::new(LyricSnapshot::default()));
     let snapshot_draw = snapshot.clone();
     area.set_draw_func(move |_area, cr, width, height| {
-        let snap = snapshot_draw.borrow().clone();
+        let snap = snapshot_draw.borrow();
         draw_frame(cr, width, height, &snap);
     });
 
@@ -83,15 +83,16 @@ pub fn open(state: &Arc<AppState>) -> Window {
     let area_tick = area.clone();
     let win_tick = win.clone();
     let last_chrome = Rc::new(RefCell::new(String::new()));
-    glib::timeout_add_local(std::time::Duration::from_millis(150), move || {
+    let last_draw = Rc::new(RefCell::new(0u64));
+    glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
         if !state_tick.settings.lock().desktop_lyric_enable {
             return glib::ControlFlow::Break;
         }
         let playing = state_tick.player.is_playing();
-        if playing {
+        let settings = state_tick.settings.lock();
+        if !playing && settings.audio_visualization {
             state_tick.player.tick_spectrum();
         }
-        let settings = state_tick.settings.lock();
         let chrome_key = format!(
             "{}|{}|{}|{}|{}",
             settings.desktop_lyric_opacity,
@@ -117,8 +118,13 @@ pub fn open(state: &Arc<AppState>) -> Window {
             area_tick.set_visible(false);
         } else {
             area_tick.set_visible(true);
-            *snapshot.borrow_mut() = build_snapshot(&state_tick, &settings);
-            area_tick.queue_draw();
+            let next = build_snapshot(&state_tick, &settings);
+            let key = next.draw_key();
+            if *last_draw.borrow() != key {
+                *snapshot.borrow_mut() = next;
+                *last_draw.borrow_mut() = key;
+                area_tick.queue_draw();
+            }
         }
         glib::ControlFlow::Continue
     });
@@ -223,7 +229,38 @@ fn build_snapshot(state: &Arc<AppState>, settings: &crate::settings::Settings) -
         },
         vertical: settings.desktop_lyric_direction == "vertical",
         show_viz: settings.audio_visualization,
-        bars: state.player.spectrum(),
+        bars: if settings.audio_visualization {
+            state.player.spectrum()
+        } else {
+            [0.0; 16]
+        },
+    }
+}
+
+impl LyricSnapshot {
+    fn draw_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.line.hash(&mut h);
+        ((self.progress * 40.0).round() as i32).hash(&mut h);
+        self.played.0.to_bits().hash(&mut h);
+        self.played.1.to_bits().hash(&mut h);
+        self.played.2.to_bits().hash(&mut h);
+        self.unplayed.0.to_bits().hash(&mut h);
+        self.unplayed.1.to_bits().hash(&mut h);
+        self.unplayed.2.to_bits().hash(&mut h);
+        self.font_size.to_bits().hash(&mut h);
+        self.font_family.hash(&mut h);
+        matches!(self.font_weight, FontWeight::Bold).hash(&mut h);
+        self.align.to_bits().hash(&mut h);
+        self.vertical.hash(&mut h);
+        self.show_viz.hash(&mut h);
+        if self.show_viz {
+            for b in self.bars {
+                ((b * 20.0).round() as i32).hash(&mut h);
+            }
+        }
+        h.finish()
     }
 }
 

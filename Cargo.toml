@@ -9,7 +9,7 @@ repository = "https://github.com/lyswhut/lx-music-desktop"
 default-run = "lx-music-gtk"
 
 [dependencies]
-gtk = { version = "0.9", package = "gtk4", features = ["v4_10"] }
+gtk = { version = "0.9", package = "gtk4", features = ["v4_12"] }
 glib = "0.20"
 gio = "0.20"
 gdk4 = "0.9"

@@ -34,6 +34,14 @@ impl SourceHub {
         self.js.ensure_active(&apis, &self.active_api_id());
     }
 
+    /// Load the JS source on first online resolve if it was deferred from startup.
+    pub fn ensure_js_loaded(&self) {
+        if self.active_api_id().is_empty() || self.js.ready() {
+            return;
+        }
+        self.init_user_api();
+    }
+
     /// Id of the user api selected by the user, empty when none.
     pub fn active_api_id(&self) -> String {
         self.db.get_kv("api_source").unwrap_or_default()
@@ -77,8 +85,14 @@ impl SourceHub {
         self.custom.endpoint()
     }
 
-    pub fn configured(&self) -> bool {
-        self.custom.configured() || self.js.ready()
+    /// JS user-api script loaded and ready (playback, same role as desktop `userApi`).
+    pub fn playback_ready(&self) -> bool {
+        self.js.ready()
+    }
+
+    /// Optional HTTP proxy for extended APIs (search songlists, lyric, pic).
+    pub fn http_configured(&self) -> bool {
+        self.custom.configured()
     }
 
     pub fn take_last_search_error(&self) -> Option<String> {
@@ -99,10 +113,37 @@ impl SourceHub {
         self.db.add_history(keyword);
         *self.last_search_error.lock() = None;
 
-        // Desktop `.js` user-api scripts only provide music URLs. Search the
-        // built-in public SDK endpoints for the platforms it can resolve;
-        // retain an HTTP source as a fallback for custom/private platforms.
-        if source != "custom" {
+        // Discovery uses built-in platform SDK (desktop `musicSdk`), not the JS user-api script.
+        if source == "custom" {
+            if self.custom.configured() {
+                match self.custom.search(keyword, source, page) {
+                    Ok(list) => {
+                        let list: Vec<_> = list
+                            .into_iter()
+                            .filter(|music| !self.db.is_disliked(music))
+                            .collect();
+                        let total = list.len() as u32;
+                        return SearchResult {
+                            list,
+                            total,
+                            page,
+                            limit: 30,
+                            source: Source::from_id(source),
+                        };
+                    }
+                    Err(e) => {
+                        *self.last_search_error.lock() = Some(e.to_string());
+                        return SearchResult {
+                            list: Vec::new(),
+                            total: 0,
+                            page,
+                            limit: 30,
+                            source: Source::from_id(source),
+                        };
+                    }
+                }
+            }
+        } else if source != "local" {
             match crate::builtin_search::search(keyword, source, page) {
                 Ok(result) => {
                     let list = result
@@ -111,29 +152,6 @@ impl SourceHub {
                         .filter(|music| !self.db.is_disliked(music))
                         .collect();
                     return SearchResult { list, ..result };
-                }
-                Err(e) if !self.custom.configured() => {
-                    *self.last_search_error.lock() = Some(e.to_string());
-                }
-                Err(_) => {}
-            }
-        }
-
-        if self.custom.configured() {
-            match self.custom.search(keyword, source, page) {
-                Ok(list) => {
-                    let list: Vec<_> = list
-                        .into_iter()
-                        .filter(|music| !self.db.is_disliked(music))
-                        .collect();
-                    let total = list.len() as u32;
-                    return SearchResult {
-                        list,
-                        total,
-                        page,
-                        limit: 30,
-                        source: Source::from_id(source),
-                    };
                 }
                 Err(e) => {
                     *self.last_search_error.lock() = Some(e.to_string());
@@ -173,22 +191,18 @@ impl SourceHub {
     }
 
     pub fn search_songlists(&self, keyword: &str, source: &str, page: u32) -> Vec<OnlineSongList> {
+        if !self.custom.configured() {
+            return Vec::new();
+        }
         self.custom
             .search_songlists(keyword, source, page)
             .unwrap_or_default()
     }
 
     pub fn music_url(&self, music: &MusicInfo) -> anyhow::Result<String> {
+        self.ensure_js_loaded();
         let quality = Settings::load().play_quality;
-        if self.js.supports(music.source.id(), "musicUrl") || self.js.ready() {
-            match self.js.music_url(music, quality) {
-                Ok(url) if !url.is_empty() => return Ok(url),
-                Ok(_) => {}
-                Err(e) if !self.custom.configured() => return Err(e),
-                Err(e) => eprintln!("user api script musicUrl failed: {e}"),
-            }
-        }
-        self.custom.get_music_url(music, quality)
+        self.js.music_url(music, quality)
     }
 
     pub fn lyric(&self, music: &MusicInfo) -> anyhow::Result<LyricInfo> {
@@ -208,18 +222,19 @@ impl SourceHub {
                 return Ok(info);
             }
         }
+        if let Ok(info) = self.custom.get_lyric(music) {
+            if !info.lyric.is_empty() {
+                self.db.save_lyric(&music.id, &info).ok();
+                return Ok(info);
+            }
+        }
+        self.ensure_js_loaded();
         if self.js.supports(music.source.id(), "lyric") {
             if let Ok(info) = self.js.lyric(music) {
                 if !info.lyric.is_empty() {
                     self.db.save_lyric(&music.id, &info).ok();
                     return Ok(info);
                 }
-            }
-        }
-        if let Ok(info) = self.custom.get_lyric(music) {
-            if !info.lyric.is_empty() {
-                self.db.save_lyric(&music.id, &info).ok();
-                return Ok(info);
             }
         }
         Ok(LyricInfo::default())
@@ -231,55 +246,41 @@ impl SourceHub {
                 return Some(pic.clone());
             }
         }
-        if self.js.supports(music.source.id(), "pic") {
-            if let Ok(url) = self.js.pic(music) {
+        if let Ok(url) = self.custom.get_pic(music) {
+            if let Some(url) = url.filter(|u| !u.is_empty()) {
                 return Some(url);
             }
         }
-        self.custom.get_pic(music).ok().flatten()
+        self.ensure_js_loaded();
+        self.js.pic(music).ok()
     }
 
     pub fn song_lists(&self, source: Source, sort: &str) -> Vec<OnlineSongList> {
-        if crate::builtin_songlist::supports(source) {
-            if let Ok(list) = crate::builtin_songlist::song_lists(source, sort, 1) {
-                if !list.is_empty() {
-                    return list;
-                }
-            }
-        }
-        self.custom.song_lists(source, sort).unwrap_or_default()
+        crate::builtin_songlist::supports(source)
+            .then(|| crate::builtin_songlist::song_lists(source, sort, 1).ok())
+            .flatten()
+            .unwrap_or_default()
     }
 
     pub fn song_list_detail(&self, list: &OnlineSongList) -> Vec<MusicInfo> {
-        if crate::builtin_songlist::supports(list.source) {
-            if let Ok(songs) = crate::builtin_songlist::song_list_detail(list, 1) {
-                if !songs.is_empty() {
-                    return songs;
-                }
-            }
-        }
-        self.custom.song_list_detail(list).unwrap_or_default()
+        crate::builtin_songlist::supports(list.source)
+            .then(|| crate::builtin_songlist::song_list_detail(list, 1).ok())
+            .flatten()
+            .unwrap_or_default()
     }
 
     pub fn boards(&self, source: Source) -> Vec<Board> {
         if crate::builtin_board::supports(source) {
-            let list = crate::builtin_board::boards(source);
-            if !list.is_empty() {
-                return list;
-            }
+            return crate::builtin_board::boards(source);
         }
-        self.custom.boards(source).unwrap_or_default()
+        Vec::new()
     }
 
     pub fn board_songs(&self, board: &Board) -> Vec<MusicInfo> {
-        if crate::builtin_board::supports(board.source) {
-            if let Ok(songs) = crate::builtin_board::board_songs(board, 1) {
-                if !songs.is_empty() {
-                    return songs;
-                }
-            }
-        }
-        self.custom.board_songs(board).unwrap_or_default()
+        crate::builtin_board::supports(board.source)
+            .then(|| crate::builtin_board::board_songs(board, 1).ok())
+            .flatten()
+            .unwrap_or_default()
     }
 
     pub fn hot_words(&self) -> Vec<String> {
@@ -333,19 +334,23 @@ impl SourceHub {
         Ok(info)
     }
 
-    pub fn remove_user_api(&self, id: &str) {
+    pub fn remove_user_api(&self, id: &str) -> Option<UserApiInfo> {
         let (removed, keep): (Vec<UserApiInfo>, Vec<UserApiInfo>) =
             Self::load_user_apis().into_iter().partition(|a| a.id == id);
         Self::save_user_apis(&keep);
-        for api in &removed {
+        let api = removed.into_iter().next();
+        if let Some(ref api) = api {
             if let Some(path) = api.script_path.as_deref() {
                 let _ = fs::remove_file(path);
             }
         }
-        if self.active_api_id() == id {
-            self.db.set_kv("api_source", "");
-            self.js.unload();
+        if let Some(ref api) = api {
+            if self.active_api_id() == api.id {
+                self.db.set_kv("api_source", "");
+                self.js.unload();
+            }
         }
+        api
     }
 }
 

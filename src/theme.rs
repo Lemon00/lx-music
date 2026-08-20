@@ -30,17 +30,18 @@ impl Theme {
     }
 
     pub fn app_bg_hex(&self) -> String {
+        // MD3-style surfaces (Harmonoid-like); shared across themes for a cohesive chrome.
         let (r, g, b) = if self.is_dark {
-            (18, 18, 20)
+            (28, 27, 31) // #1C1B1F
         } else {
-            lighten(self.primary, 0.94)
+            (247, 242, 250) // #F7F2FA
         };
         format!("#{:02x}{:02x}{:02x}", r, g, b)
     }
 
     pub fn main_bg_css(&self) -> String {
         if self.is_dark {
-            "rgba(24,24,26,0.98)".into()
+            "rgba(43,41,48,0.98)".into() // #2B2930
         } else {
             format!(
                 "rgba({},{},{},{:.2})",
@@ -71,18 +72,39 @@ impl Theme {
         let app = self.app_bg_hex();
         let main = self.main_bg_css();
         let hover = self.hover();
-        let sidebar = if self.is_dark { "#141416" } else { "#f8faf9" };
-        let playbar = if self.is_dark { "#1a1a1c" } else { "#ffffff" };
-        let panel = if self.is_dark { "#222224" } else { "#ffffff" };
-        let border = if self.is_dark { "rgba(255,255,255,0.08)" } else { "rgba(0,0,0,0.08)" };
-        let muted = if self.is_dark { "#a8a8ad" } else { "#6b7280" };
-        let subtle = if self.is_dark { "#6b6b70" } else { "#9ca3af" };
+        let sidebar = if self.is_dark { "#141218" } else { "#F3EDF7" };
+        let playbar = if self.is_dark { "#2B2930" } else { "#FFFBFE" };
+        let panel = if self.is_dark { "#2B2930" } else { "#FFFBFE" };
+        let border = if self.is_dark {
+            "rgba(230,225,229,0.12)"
+        } else {
+            "rgba(28,27,31,0.08)"
+        };
+        let muted = if self.is_dark { "#CAC4D0" } else { "#49454F" };
+        let subtle = if self.is_dark { "#938F99" } else { "#79747E" };
         let badge2 = self.badge_secondary;
         let badge3 = self.badge_tertiary;
-        let active_bg = if self.is_dark {
-            format!("rgba({},{},{},0.22)", self.primary.0, self.primary.1, self.primary.2)
+        let selected_bg = if self.is_dark {
+            format!(
+                "rgba({},{},{},0.16)",
+                self.primary.0, self.primary.1, self.primary.2
+            )
         } else {
-            self.primary_light(0.88)
+            format!(
+                "rgba({},{},{},0.10)",
+                self.primary.0, self.primary.1, self.primary.2
+            )
+        };
+        let active_bg = if self.is_dark {
+            format!(
+                "rgba({},{},{},0.26)",
+                self.primary.0, self.primary.1, self.primary.2
+            )
+        } else {
+            format!(
+                "rgba({},{},{},0.16)",
+                self.primary.0, self.primary.1, self.primary.2
+            )
         };
         format!(
             r#"
@@ -266,6 +288,50 @@ headerbar .title {{
   border-radius: 8px;
   padding: 8px 10px;
 }}
+.lx-board-nav {{
+  min-width: 220px;
+  max-width: 260px;
+  padding: 10px 8px 12px;
+}}
+.lx-board-scroll {{
+  min-height: 0;
+}}
+.lx-board-list {{
+  background: transparent;
+}}
+.lx-board-list row {{
+  padding: 0;
+  margin: 1px 0;
+  border: none;
+  border-radius: 8px;
+}}
+.lx-board-row {{
+  min-height: 34px;
+}}
+.lx-board-row > box {{
+  padding: 7px 10px;
+}}
+.lx-board-row:hover {{
+  background: {hover};
+}}
+.lx-board-row.active {{
+  background: {active_bg};
+}}
+.lx-board-index {{
+  color: {muted};
+  font-size: 11px;
+  font-weight: 600;
+  min-width: 22px;
+}}
+.lx-board-row.active .lx-board-index,
+.lx-board-row.active .lx-board-name {{
+  color: {p};
+  font-weight: 700;
+}}
+.lx-board-name {{
+  color: {font};
+  font-size: 13px;
+}}
 .lx-cover {{
   background: linear-gradient(135deg, {p}, {active_bg});
   color: white;
@@ -341,6 +407,15 @@ headerbar .title {{
   border-color: {p};
   box-shadow: inset 3px 0 0 {p};
 }}
+.lx-row.active .lx-row-title {{
+  color: {p};
+  font-weight: 700;
+}}
+.lx-row.active .lx-sub,
+.lx-row.active .lx-row-index,
+.lx-row.active .lx-row-dur {{
+  color: {muted};
+}}
 .lx-row-index {{
   color: {subtle};
   font-size: 12px;
@@ -350,9 +425,6 @@ headerbar .title {{
   font-weight: 600;
   font-size: 14px;
   color: {font};
-}}
-.lx-row.active .lx-row-title {{
-  color: {p};
 }}
 .lx-row-dur {{
   color: {subtle};
@@ -431,7 +503,8 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
   background: {main};
 }}
 .lx-setting-panel {{
-  padding: 22px 8px 40px;
+  padding: 22px 24px 40px;
+  max-width: 720px;
 }}
 .lx-setting-heading {{
   font-size: 26px;
@@ -472,10 +545,10 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
   border-radius: 8px;
 }}
 .lx-setting-row {{
-  padding: 7px 0;
+  padding: 8px 0;
   margin: 0 16px;
   border-bottom: 1px solid {border};
-  min-height: 36px;
+  min-height: 40px;
 }}
 .lx-setting-card .lx-setting-row:last-child {{
   border-bottom: none;
@@ -484,12 +557,20 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
   color: {font};
   font-size: 13px;
   font-weight: 400;
+  min-width: 168px;
+  max-width: 220px;
+}}
+.lx-setting-controls {{
+  min-width: 0;
+}}
+.lx-setting-controls entry {{
+  min-width: 120px;
 }}
 .lx-setting-row dropdown {{
-  min-width: 128px;
+  min-width: 140px;
 }}
-.lx-setting-row entry {{
-  min-width: 148px;
+.lx-setting-source-row button {{
+  min-width: 64px;
 }}
 .lx-setting-theme {{
   padding: 10px 12px 12px;
@@ -537,6 +618,31 @@ listview row {{
 }}
 listview row:selected {{
   background: transparent;
+  color: {font};
+}}
+listview row:selected .lx-row {{
+  background: {selected_bg};
+  border-color: {p};
+  box-shadow: inset 3px 0 0 {p};
+}}
+listview row:selected .lx-row.active {{
+  background: {active_bg};
+}}
+listview row:selected .lx-row .lx-row-title {{
+  color: {font};
+  font-weight: 700;
+}}
+listview row:selected .lx-row.active .lx-row-title {{
+  color: {p};
+}}
+listview row:selected .lx-row .lx-sub,
+listview row:selected .lx-row .lx-row-index,
+listview row:selected .lx-row .lx-row-dur {{
+  color: {muted};
+}}
+listview row:selected .lx-row button {{
+  color: {font};
+  background-color: {panel};
 }}
 listview .lx-row {{
   margin: 0 2px;
@@ -576,7 +682,7 @@ pub fn apply(id: &str) {
     };
     let theme = Theme::by_id(id);
     let provider = CssProvider::new();
-    provider.load_from_data(&theme.css());
+    provider.load_from_string(&theme.css());
     gtk::style_context_add_provider_for_display(
         &display,
         &provider,
@@ -599,7 +705,7 @@ fn lighten(c: (u8, u8, u8), amount: f32) -> (u8, u8, u8) {
 }
 
 const THEMES: [Theme; 12] = [
-    Theme { id: "green", name: "绿意盎然", is_dark: false, primary: (7, 197, 86), font: (31, 41, 55), main_bg: (255, 255, 255, 255), badge_secondary: "#0ea5e9", badge_tertiary: "#f59e0b" },
+    Theme { id: "green", name: "Harmonoid 浅色", is_dark: false, primary: (103, 80, 164), font: (28, 27, 31), main_bg: (255, 251, 254, 255), badge_secondary: "#958DA5", badge_tertiary: "#7D5260" },
     Theme { id: "blue", name: "蓝田生玉", is_dark: false, primary: (52, 152, 219), font: (31, 41, 55), main_bg: (255, 255, 255, 255), badge_secondary: "#5cbf9b", badge_tertiary: "#5cbf9b" },
     Theme { id: "blue_plus", name: "蛋雅深蓝", is_dark: false, primary: (77, 131, 175), font: (31, 41, 55), main_bg: (255, 255, 255, 255), badge_secondary: "#4296ab", badge_tertiary: "#36c4e7" },
     Theme { id: "orange", name: "橙黄橘绿", is_dark: false, primary: (245, 159, 80), font: (31, 41, 55), main_bg: (255, 255, 255, 255), badge_secondary: "#e7aa36", badge_tertiary: "#4baed5" },
@@ -609,6 +715,6 @@ const THEMES: [Theme; 12] = [
     Theme { id: "grey", name: "灰常美丽", is_dark: false, primary: (107, 114, 128), font: (31, 41, 55), main_bg: (255, 255, 255, 255), badge_secondary: "#4baed5", badge_tertiary: "#e7aa36" },
     Theme { id: "ming", name: "青出于黑", is_dark: false, primary: (51, 110, 123), font: (31, 41, 55), main_bg: (255, 255, 255, 255), badge_secondary: "#6376a2", badge_tertiary: "#6376a2" },
     Theme { id: "blue2", name: "清热板蓝", is_dark: false, primary: (79, 98, 208), font: (31, 41, 55), main_bg: (255, 255, 255, 255), badge_secondary: "#b080db", badge_tertiary: "#b080db" },
-    Theme { id: "black", name: "黑灯瞎火", is_dark: true, primary: (7, 197, 86), font: (229, 231, 235), main_bg: (19, 19, 19, 230), badge_secondary: "#969696", badge_tertiary: "#6e6e6e" },
+    Theme { id: "black", name: "Harmonoid 深色", is_dark: true, primary: (208, 188, 255), font: (230, 225, 229), main_bg: (28, 27, 31, 250), badge_secondary: "#CCC2DC", badge_tertiary: "#EFB8C8" },
     Theme { id: "mid_autumn", name: "月里嫦娥", is_dark: false, primary: (74, 55, 82), font: (31, 41, 55), main_bg: (255, 255, 255, 255), badge_secondary: "#6376a2", badge_tertiary: "#e7aa36" },
 ];
