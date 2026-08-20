@@ -30,18 +30,17 @@ impl Theme {
     }
 
     pub fn app_bg_hex(&self) -> String {
-        // MD3-style surfaces (Harmonoid-like); shared across themes for a cohesive chrome.
         let (r, g, b) = if self.is_dark {
-            (28, 27, 31) // #1C1B1F
+            (18, 18, 20)
         } else {
-            (247, 242, 250) // #F7F2FA
+            lighten(self.primary, 0.94)
         };
         format!("#{:02x}{:02x}{:02x}", r, g, b)
     }
 
     pub fn main_bg_css(&self) -> String {
         if self.is_dark {
-            "rgba(43,41,48,0.98)".into() // #2B2930
+            "rgba(24,24,26,0.98)".into()
         } else {
             format!(
                 "rgba({},{},{},{:.2})",
@@ -72,16 +71,12 @@ impl Theme {
         let app = self.app_bg_hex();
         let main = self.main_bg_css();
         let hover = self.hover();
-        let sidebar = if self.is_dark { "#141218" } else { "#F3EDF7" };
-        let playbar = if self.is_dark { "#2B2930" } else { "#FFFBFE" };
-        let panel = if self.is_dark { "#2B2930" } else { "#FFFBFE" };
-        let border = if self.is_dark {
-            "rgba(230,225,229,0.12)"
-        } else {
-            "rgba(28,27,31,0.08)"
-        };
-        let muted = if self.is_dark { "#CAC4D0" } else { "#49454F" };
-        let subtle = if self.is_dark { "#938F99" } else { "#79747E" };
+        let sidebar = if self.is_dark { "#141416" } else { "#f8faf9" };
+        let playbar = if self.is_dark { "#1a1a1c" } else { "#ffffff" };
+        let panel = if self.is_dark { "#222224" } else { "#ffffff" };
+        let border = if self.is_dark { "rgba(255,255,255,0.08)" } else { "rgba(0,0,0,0.08)" };
+        let muted = if self.is_dark { "#a8a8ad" } else { "#6b7280" };
+        let subtle = if self.is_dark { "#6b6b70" } else { "#9ca3af" };
         let badge2 = self.badge_secondary;
         let badge3 = self.badge_tertiary;
         let selected_bg = if self.is_dark {
@@ -290,7 +285,6 @@ headerbar .title {{
 }}
 .lx-board-nav {{
   min-width: 220px;
-  max-width: 260px;
   padding: 10px 8px 12px;
 }}
 .lx-board-scroll {{
@@ -504,7 +498,6 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
 }}
 .lx-setting-panel {{
   padding: 22px 24px 40px;
-  max-width: 720px;
 }}
 .lx-setting-heading {{
   font-size: 26px;
@@ -558,7 +551,6 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
   font-size: 13px;
   font-weight: 400;
   min-width: 168px;
-  max-width: 220px;
 }}
 .lx-setting-controls {{
   min-width: 0;
@@ -705,7 +697,7 @@ fn lighten(c: (u8, u8, u8), amount: f32) -> (u8, u8, u8) {
 }
 
 const THEMES: [Theme; 12] = [
-    Theme { id: "green", name: "Harmonoid 浅色", is_dark: false, primary: (103, 80, 164), font: (28, 27, 31), main_bg: (255, 251, 254, 255), badge_secondary: "#958DA5", badge_tertiary: "#7D5260" },
+    Theme { id: "green", name: "Harmonoid 浅色", is_dark: false, primary: (103, 80, 164), font: (28, 27, 31), main_bg: (255, 255, 255, 255), badge_secondary: "#958DA5", badge_tertiary: "#7D5260" },
     Theme { id: "blue", name: "蓝田生玉", is_dark: false, primary: (52, 152, 219), font: (31, 41, 55), main_bg: (255, 255, 255, 255), badge_secondary: "#5cbf9b", badge_tertiary: "#5cbf9b" },
     Theme { id: "blue_plus", name: "蛋雅深蓝", is_dark: false, primary: (77, 131, 175), font: (31, 41, 55), main_bg: (255, 255, 255, 255), badge_secondary: "#4296ab", badge_tertiary: "#36c4e7" },
     Theme { id: "orange", name: "橙黄橘绿", is_dark: false, primary: (245, 159, 80), font: (31, 41, 55), main_bg: (255, 255, 255, 255), badge_secondary: "#e7aa36", badge_tertiary: "#4baed5" },
@@ -715,6 +707,6 @@ const THEMES: [Theme; 12] = [
     Theme { id: "grey", name: "灰常美丽", is_dark: false, primary: (107, 114, 128), font: (31, 41, 55), main_bg: (255, 255, 255, 255), badge_secondary: "#4baed5", badge_tertiary: "#e7aa36" },
     Theme { id: "ming", name: "青出于黑", is_dark: false, primary: (51, 110, 123), font: (31, 41, 55), main_bg: (255, 255, 255, 255), badge_secondary: "#6376a2", badge_tertiary: "#6376a2" },
     Theme { id: "blue2", name: "清热板蓝", is_dark: false, primary: (79, 98, 208), font: (31, 41, 55), main_bg: (255, 255, 255, 255), badge_secondary: "#b080db", badge_tertiary: "#b080db" },
-    Theme { id: "black", name: "Harmonoid 深色", is_dark: true, primary: (208, 188, 255), font: (230, 225, 229), main_bg: (28, 27, 31, 250), badge_secondary: "#CCC2DC", badge_tertiary: "#EFB8C8" },
+    Theme { id: "black", name: "Harmonoid 深色", is_dark: true, primary: (208, 188, 255), font: (230, 225, 229), main_bg: (19, 19, 19, 230), badge_secondary: "#CCC2DC", badge_tertiary: "#EFB8C8" },
     Theme { id: "mid_autumn", name: "月里嫦娥", is_dark: false, primary: (74, 55, 82), font: (31, 41, 55), main_bg: (255, 255, 255, 255), badge_secondary: "#6376a2", badge_tertiary: "#e7aa36" },
 ];
