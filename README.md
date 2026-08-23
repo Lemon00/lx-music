@@ -6,19 +6,13 @@ Rust + GTK4 remake of LX Music desktop. Layout, lists, player bar, desktop lyric
 
 ```
 src/
-  main.rs           entry
-  ui.rs             GTK4 shell and pages
-  player.rs         rodio playback
-  source.rs         search / boards / songlists
-  custom_source.rs  HTTP custom source
-  db.rs             sqlite lists / lyrics / downloads
-  settings.rs       config_v2.json
-  openapi.rs        local HTTP control API
-  lyric.rs          LRC parser
-  theme.rs          original theme colors
-  state.rs          shared app state
-  paths.rs          data directory
-  models.rs         music / list / page types
+  main.rs                 entry
+  core/                   models, state, settings, db, paths
+  source/                 SourceHub, builtin/custom sources, JS engine, lyrics
+  player/                 rodio playback, sound effects, downloads
+  ui/                     GTK4 shell, settings page, theme, tray, hotkeys, desktop lyric
+  services/               OpenAPI, sync, MPRIS, power management
+resources/icons/          app icon (LX Music brand) for window / tray / .desktop
 ```
 
 ## Run

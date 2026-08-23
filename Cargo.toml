@@ -58,6 +58,7 @@ global-hotkey = "0.5"
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 tray-icon = "0.14"
+png = "0.17"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mpris-server = { version = "0.10", features = ["tokio"] }
@@ -71,6 +72,9 @@ windows = { version = "0.58", features = [
     "Win32_System_Com",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
 
 [profile.release]
 lto = true

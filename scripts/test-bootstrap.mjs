@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const bootstrap = readFileSync(path.join(here, '..', 'src', 'bootstrap.js'), 'utf8')
+const bootstrap = readFileSync(path.join(here, '..', 'src', 'source', 'bootstrap.js'), 'utf8')
 
 /* Local echo server so the http bridge is exercised without leaving the machine. */
 const server = createServer((req, res) => {

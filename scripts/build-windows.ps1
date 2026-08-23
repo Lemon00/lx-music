@@ -302,6 +302,18 @@ if ((Test-Path -LiteralPath $queryLoaders) -and (Test-Path -LiteralPath $loaderD
 }
 
 New-Item -ItemType Directory -Path (Join-Path $OutDir "portable") -Force | Out-Null
+
+$iconsSrc = Join-Path $Root "resources\icons"
+$iconsDst = Join-Path $OutDir "share\icons"
+if (Test-Path -LiteralPath $iconsSrc) {
+    New-Item -ItemType Directory -Path $iconsDst -Force | Out-Null
+    # Do not use -LiteralPath with "*": PowerShell treats the asterisk as a
+    # literal filename and fails with "Cannot find path ...\*".
+    Get-ChildItem -LiteralPath $iconsSrc -Force |
+        ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $iconsDst -Recurse -Force
+        }
+}
 @"
 GTK_EXE_PREFIX=.
 GSETTINGS_SCHEMA_DIR=share/glib-2.0/schemas

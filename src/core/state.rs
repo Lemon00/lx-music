@@ -1,0 +1,254 @@
+use crate::core::db::Db;
+use crate::player::download::DownloadWorker;
+use crate::core::models::{DownloadTask, MusicInfo, OnlineSongList, Page, SettingTab};
+use crate::player::Player;
+use crate::core::settings::Settings;
+use crate::source::SourceHub;
+use crate::ui::bus::UiWake;
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+pub struct AppState {
+    pub db: Arc<Db>,
+    pub player: Arc<Player>,
+    pub settings: Arc<Mutex<Settings>>,
+    pub sources: Arc<SourceHub>,
+    pub page: Mutex<Page>,
+    pub setting_tab: Mutex<SettingTab>,
+    pub current_list_id: Mutex<String>,
+    pub search_source: Mutex<String>,
+    pub search_type: Mutex<String>,
+    pub search_text: Mutex<String>,
+    /// Latest music search hits backing the virtualized ListView.
+    /// Shared via `Arc` so list rows do not each clone the full result set.
+    pub search_results: Mutex<Arc<[MusicInfo]>>,
+    pub songlist_source: Mutex<String>,
+    pub songlist_sort: Mutex<String>,
+    pub selected_songlist: Mutex<Option<OnlineSongList>>,
+    pub board_source: Mutex<String>,
+    pub selected_board_id: Mutex<String>,
+    pub download_tab: Mutex<String>,
+    pub toast: Mutex<String>,
+    /// Bumped when custom source / online backend config changes.
+    pub source_epoch: AtomicU64,
+    /// Bumped when settings UI should rebuild in place.
+    pub settings_ui_epoch: AtomicU64,
+    download_worker: Mutex<Option<DownloadWorker>>,
+}
+
+impl AppState {
+    pub fn new() -> anyhow::Result<Arc<Self>> {
+        let settings = Settings::load();
+        let db = Arc::new(Db::open(crate::core::paths::db_path())?);
+        let sources = Arc::new(SourceHub::new(db.clone()));
+        if !settings.custom_source_endpoint.is_empty() {
+            let _ = sources.set_endpoint(&settings.custom_source_endpoint);
+        }
+        let player = Player::new(db.clone(), sources.clone());
+        player.set_volume(settings.volume);
+        player.set_playback_rate(settings.playback_rate);
+        player.set_mode(settings.play_mode);
+        player.set_list_add_to_top(settings.list_add_location == "top");
+        if settings.is_mute {
+            player.toggle_mute();
+        }
+        Ok(Arc::new(Self {
+            current_list_id: Mutex::new(settings.last_list_id.clone()),
+            search_source: Mutex::new(settings.last_search_source.clone()),
+            search_type: Mutex::new(settings.last_search_type.clone()),
+            songlist_source: Mutex::new(settings.last_songlist_source.clone()),
+            songlist_sort: Mutex::new(settings.last_songlist_sort.clone()),
+            board_source: Mutex::new(settings.last_leaderboard_source.clone()),
+            selected_board_id: Mutex::new(settings.last_leaderboard_id.clone()),
+            db,
+            player,
+            sources,
+            settings: Arc::new(Mutex::new(settings)),
+            page: Mutex::new(Page::Search),
+            setting_tab: Mutex::new(SettingTab::Basic),
+            search_text: Mutex::new(String::new()),
+            search_results: Mutex::new(Arc::from([])),
+            selected_songlist: Mutex::new(None),
+            download_tab: Mutex::new("all".into()),
+            toast: Mutex::new(String::new()),
+            source_epoch: AtomicU64::new(0),
+            settings_ui_epoch: AtomicU64::new(0),
+            download_worker: Mutex::new(None),
+        }))
+    }
+
+    pub fn goto_page(&self, page: Page) {
+        *self.page.lock() = page;
+        crate::ui::bus::emit(UiWake::Page);
+    }
+
+    pub fn bump_source_epoch(&self) {
+        self.source_epoch.fetch_add(1, Ordering::Relaxed);
+        crate::ui::bus::emit(UiWake::Search);
+        crate::ui::bus::emit(UiWake::Data);
+    }
+
+    pub fn bump_settings_ui(&self) {
+        self.settings_ui_epoch.fetch_add(1, Ordering::Relaxed);
+        crate::ui::bus::emit(UiWake::Settings);
+    }
+
+    pub fn set_custom_source(&self, endpoint: &str) -> anyhow::Result<String> {
+        let normalized = normalize_endpoint(endpoint);
+        self.sources.set_endpoint(&normalized)?;
+        self.settings.lock().custom_source_endpoint = normalized.clone();
+        if !normalized.is_empty() {
+            let _ = self.sources.import_user_api(&normalized, None);
+        }
+        self.persist();
+        self.bump_source_epoch();
+        self.bump_settings_ui();
+        Ok(normalized)
+    }
+
+    pub fn remove_user_api(&self, id: &str) {
+        let active_endpoint = self.settings.lock().custom_source_endpoint.clone();
+        if let Some(api) = self.sources.remove_user_api(id) {
+            if !api.is_js() && !api.endpoint.is_empty() && api.endpoint == active_endpoint {
+                let _ = self.set_custom_source("");
+            } else {
+                self.bump_settings_ui();
+            }
+        }
+    }
+
+    pub fn toast(&self, msg: impl Into<String>) {
+        *self.toast.lock() = msg.into();
+        crate::ui::bus::emit(UiWake::Toast);
+    }
+
+    pub fn persist(&self) {
+        let mut s = self.settings.lock();
+        s.volume = self.player.volume();
+        s.playback_rate = self.player.playback_rate();
+        s.play_mode = self.player.mode();
+        s.is_mute = self.player.is_muted();
+        s.last_list_id = self.current_list_id.lock().clone();
+        s.last_search_source = self.search_source.lock().clone();
+        s.last_search_type = self.search_type.lock().clone();
+        s.last_songlist_source = self.songlist_source.lock().clone();
+        s.last_songlist_sort = self.songlist_sort.lock().clone();
+        s.last_leaderboard_source = self.board_source.lock().clone();
+        s.last_leaderboard_id = self.selected_board_id.lock().clone();
+        self.player.set_list_add_to_top(s.list_add_location == "top");
+        s.save();
+    }
+
+    pub fn add_to_list(&self, list_id: &str, music: &MusicInfo) {
+        let to_top = self.settings.lock().list_add_location == "top";
+        if self.db.add_musics(list_id, std::slice::from_ref(music), to_top).is_ok() {
+            self.toast(format!("已添加到 {}", list_label(list_id)));
+        }
+    }
+
+    pub fn play_from_list(&self, list_id: &str, musics: Arc<[MusicInfo]>, index: usize) {
+        *self.current_list_id.lock() = list_id.to_string();
+        self.player.play_list(list_id, musics, index);
+    }
+
+    pub fn enqueue_download(&self, music: MusicInfo) {
+        let settings = self.settings.lock().clone();
+        if !settings.download_enable {
+            self.toast("下载未启用，请先在设置里打开");
+            return;
+        }
+        let file_name = settings
+            .download_file_name
+            .replace("歌名", &music.name)
+            .replace("歌手", &music.singer);
+        let mut dir = std::path::PathBuf::from(&settings.download_save_path);
+        if settings.download_save_group {
+            dir.push(self.current_list_id.lock().as_str());
+        }
+        let ext = match settings.play_quality {
+            crate::core::models::Quality::Flac => "flac",
+            crate::core::models::Quality::Wav => "wav",
+            _ => "mp3",
+        };
+        let path = dir.join(format!("{file_name}.{ext}"));
+        if settings.download_skip_exist && path.exists() {
+            self.toast("文件已存在，已跳过");
+            return;
+        }
+        if self.db.downloads().iter().any(|t| t.save_path == path.to_string_lossy()) {
+            self.toast("已在下载队列中");
+            return;
+        }
+        let task = DownloadTask {
+            id: uuid::Uuid::new_v4().to_string(),
+            music,
+            status: crate::core::models::DownloadStatus::Waiting,
+            status_text: "等待下载".into(),
+            downloaded: 0,
+            total: 0,
+            quality: settings.play_quality,
+            save_path: path.to_string_lossy().into(),
+        };
+        let _ = self.db.save_download(&task);
+        self.ensure_download_worker();
+        self.toast("已加入下载队列，后台开始拉取");
+    }
+
+    pub fn ensure_download_worker(&self) {
+        if !self.settings.lock().download_enable {
+            return;
+        }
+        let mut slot = self.download_worker.lock();
+        if slot.is_some() {
+            return;
+        }
+        *slot = Some(DownloadWorker::spawn(
+            self.db.clone(),
+            self.sources.clone(),
+            self.settings.lock().download_max_num,
+        ));
+    }
+
+    pub fn start_download_worker_if_needed(&self) {
+        if !self.settings.lock().download_enable {
+            return;
+        }
+        let busy = self.db.downloads().iter().any(|t| {
+            matches!(
+                t.status,
+                crate::core::models::DownloadStatus::Waiting | crate::core::models::DownloadStatus::Run
+            )
+        });
+        if busy {
+            self.ensure_download_worker();
+        }
+    }
+
+    pub fn stop_download_worker(&self) {
+        if let Some(worker) = self.download_worker.lock().take() {
+            worker.stop();
+        }
+    }
+}
+
+pub fn list_label(id: &str) -> &'static str {
+    match id {
+        crate::core::models::LIST_DEFAULT => "试听列表",
+        crate::core::models::LIST_LOVE => "我的收藏",
+        crate::core::models::LIST_TEMP => "临时列表",
+        crate::core::models::LIST_DOWNLOAD => "下载",
+        _ => "自建列表",
+    }
+}
+
+pub fn normalize_endpoint(raw: &str) -> String {
+    let mut v = raw.trim().trim_end_matches('/').to_string();
+    if v.is_empty() {
+        return v;
+    }
+    if !v.starts_with("http://") && !v.starts_with("https://") {
+        v = format!("http://{v}");
+    }
+    v
+}

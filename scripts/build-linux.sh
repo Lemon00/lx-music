@@ -33,14 +33,19 @@ mkdir -p "$OUT_DIR"
 cp "$BUILT" "$OUT_DIR/$BIN_NAME"
 chmod +x "$OUT_DIR/$BIN_NAME"
 
+mkdir -p "$OUT_DIR/share/icons"
+cp -a "$ROOT/resources/icons/." "$OUT_DIR/share/icons/"
+
 cat > "$OUT_DIR/lx-music-gtk.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=LX Music GTK
 Comment=LX Music desktop remake
 Exec=lx-music-gtk
+Icon=org.lxmusic.gtk
 Terminal=false
 Categories=AudioVideo;Audio;Player;
+StartupWMClass=org.lxmusic.gtk
 EOF
 
 cat > "$OUT_DIR/README.txt" <<EOF
