@@ -200,12 +200,22 @@ impl SourceHub {
     }
 
     pub fn search_songlists(&self, keyword: &str, source: &str, page: u32) -> Vec<OnlineSongList> {
-        if !self.custom.configured() {
+        let keyword = keyword.trim();
+        if keyword.is_empty() {
             return Vec::new();
         }
-        self.custom
-            .search_songlists(keyword, source, page)
-            .unwrap_or_default()
+        let mut lists = if source == "all" || source == "custom" || source == "local" {
+            crate::source::builtin_songlist::search_all(keyword, page).unwrap_or_default()
+        } else {
+            crate::source::builtin_songlist::search(keyword, source, page).unwrap_or_default()
+        };
+        if lists.is_empty() && self.custom.configured() {
+            lists = self
+                .custom
+                .search_songlists(keyword, source, page)
+                .unwrap_or_default();
+        }
+        lists
     }
 
     pub fn music_url(&self, music: &MusicInfo) -> anyhow::Result<String> {

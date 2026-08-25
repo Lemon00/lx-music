@@ -1,4 +1,12 @@
+use crate::core::settings::Settings;
 use gtk::CssProvider;
+use std::cell::RefCell;
+
+thread_local! {
+    static APP_CSS: RefCell<Option<CssProvider>> = RefCell::new(None);
+}
+
+const BASE_FONT_PX: f32 = 16.0;
 
 #[derive(Debug, Clone)]
 pub struct Theme {
@@ -65,7 +73,7 @@ impl Theme {
         }
     }
 
-    pub fn css(&self) -> String {
+    pub fn css(&self, font_size: i32, font_family: &str) -> String {
         let p = self.primary_hex();
         let font = self.font_hex();
         let app = self.app_bg_hex();
@@ -79,6 +87,16 @@ impl Theme {
         let subtle = if self.is_dark { "#6b6b70" } else { "#9ca3af" };
         let badge2 = self.badge_secondary;
         let badge3 = self.badge_tertiary;
+        let family = css_font_family(font_family);
+        let px = |n: f32| scaled_px(n, font_size);
+        let fs11 = px(11.0);
+        let fs12 = px(12.0);
+        let fs13 = px(13.0);
+        let fs14 = px(14.0);
+        let fs15 = px(15.0);
+        let fs20 = px(20.0);
+        let fs26 = px(26.0);
+        let base = format!("{}px", font_size.clamp(12, 28));
         let selected_bg = if self.is_dark {
             format!(
                 "rgba({},{},{},0.16)",
@@ -104,11 +122,12 @@ impl Theme {
         format!(
             r#"
 * {{
-  font-family: "Microsoft YaHei UI", "Segoe UI", "Noto Sans CJK SC", sans-serif;
+  font-family: {family};
 }}
 window {{
   background: {app};
   color: {font};
+  font-size: {base};
 }}
 headerbar {{
   background: {main};
@@ -118,12 +137,12 @@ headerbar {{
 }}
 headerbar .title {{
   font-weight: 700;
-  font-size: 15px;
+  font-size: {fs15};
   color: {font};
 }}
 .lx-header-title {{
   font-weight: 700;
-  font-size: 15px;
+  font-size: {fs15};
   color: {font};
   letter-spacing: 0.5px;
 }}
@@ -145,7 +164,7 @@ headerbar .title {{
 .lx-logo {{
   color: {p};
   font-weight: 800;
-  font-size: 20px;
+  font-size: {fs20};
   letter-spacing: 6px;
   padding: 8px 0 20px;
 }}
@@ -157,7 +176,7 @@ headerbar .title {{
   min-height: 40px;
   padding: 0 14px;
   margin: 2px 0;
-  font-size: 13px;
+  font-size: {fs13};
   font-weight: 500;
 }}
 .lx-nav button:hover {{
@@ -201,17 +220,17 @@ headerbar .title {{
   background: {main};
 }}
 .lx-chip-bar {{
-  padding: 2px 0 8px;
+  padding: 0 0 4px;
 }}
 .lx-tab {{
-  min-height: 32px;
-  padding: 0 14px;
-  margin-right: 8px;
-  border-radius: 16px;
+  min-height: 30px;
+  padding: 0 12px;
+  margin-right: 6px;
+  border-radius: 15px;
   border: 1px solid {border};
   background: {panel};
   color: {muted};
-  font-size: 12px;
+  font-size: {fs12};
   font-weight: 500;
 }}
 .lx-tab:hover {{
@@ -226,14 +245,14 @@ headerbar .title {{
 }}
 .lx-section-title {{
   color: {muted};
-  font-size: 12px;
+  font-size: {fs13};
   font-weight: 600;
-  margin: 8px 0 6px;
+  margin: 4px 0 4px;
 }}
 .lx-status {{
   color: {muted};
-  font-size: 12px;
-  padding: 4px 2px 8px;
+  font-size: {fs13};
+  padding: 2px 2px 6px;
 }}
 .lx-playbar {{
   background: {playbar};
@@ -313,7 +332,7 @@ headerbar .title {{
 }}
 .lx-board-index {{
   color: {muted};
-  font-size: 11px;
+  font-size: {fs11};
   font-weight: 600;
   min-width: 22px;
 }}
@@ -324,13 +343,13 @@ headerbar .title {{
 }}
 .lx-board-name {{
   color: {font};
-  font-size: 13px;
+  font-size: {fs13};
 }}
 .lx-cover {{
   background: linear-gradient(135deg, {p}, {active_bg});
   color: white;
   font-weight: 800;
-  font-size: 13px;
+  font-size: {fs13};
   min-width: 56px;
   min-height: 56px;
   border-radius: 12px;
@@ -338,12 +357,13 @@ headerbar .title {{
 }}
 .lx-title {{
   font-weight: 700;
-  font-size: 14px;
+  font-size: {fs14};
   color: {font};
 }}
 .lx-sub {{
   color: {muted};
-  font-size: 12px;
+  font-size: {fs12};
+  font-weight: 400;
 }}
 .lx-play-main {{
   min-width: 44px;
@@ -386,9 +406,9 @@ headerbar .title {{
   box-shadow: 0 1px 4px rgba(0,0,0,0.18);
 }}
 .lx-row {{
-  min-height: 56px;
-  padding: 8px 12px;
-  margin: 2px 0;
+  min-height: 48px;
+  padding: 6px 10px;
+  margin: 1px 0;
   border-radius: 10px;
   border: 1px solid transparent;
 }}
@@ -403,7 +423,7 @@ headerbar .title {{
 }}
 .lx-row.active .lx-row-title {{
   color: {p};
-  font-weight: 700;
+  font-weight: 600;
 }}
 .lx-row.active .lx-sub,
 .lx-row.active .lx-row-index,
@@ -412,37 +432,43 @@ headerbar .title {{
 }}
 .lx-row-index {{
   color: {subtle};
-  font-size: 12px;
+  font-size: {fs12};
   min-width: 28px;
 }}
 .lx-row-title {{
-  font-weight: 600;
-  font-size: 14px;
+  font-weight: 500;
+  font-size: {fs14};
   color: {font};
 }}
 .lx-row-dur {{
   color: {subtle};
-  font-size: 12px;
+  font-size: {fs12};
   min-width: 44px;
 }}
-.lx-row-actions button {{
+.lx-row-actions button,
+.lx-row > button {{
   min-height: 28px;
+  min-width: 52px;
   padding: 0 10px;
-  font-size: 12px;
+  font-size: {fs12};
+  font-weight: 500;
   border-radius: 8px;
   background: transparent;
   border: 1px solid {border};
+  color: {muted};
 }}
-.lx-row-actions button:hover {{
+.lx-row-actions button:hover,
+.lx-row > button:hover {{
   border-color: {p};
   color: {p};
+  background: {hover};
 }}
 .lx-badge {{
   background: {badge2};
   color: white;
   border-radius: 999px;
   padding: 2px 8px;
-  font-size: 11px;
+  font-size: {fs11};
   font-weight: 600;
 }}
 .lx-badge.alt {{ background: {badge3}; }}
@@ -467,7 +493,7 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
 }}
 .lx-setting-nav-group {{
   color: {subtle};
-  font-size: 11px;
+  font-size: {fs11};
   font-weight: 600;
   padding: 12px 10px 3px;
 }}
@@ -480,7 +506,7 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
   padding: 2px 10px;
   margin: 1px 0;
   color: {font};
-  font-size: 13px;
+  font-size: {fs13};
   font-weight: 500;
 }}
 .lx-setting-nav button:hover {{
@@ -500,7 +526,7 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
   padding: 22px 24px 40px;
 }}
 .lx-setting-heading {{
-  font-size: 26px;
+  font-size: {fs26};
   font-weight: 700;
   color: {font};
   letter-spacing: -0.4px;
@@ -515,14 +541,14 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
   box-shadow: none;
 }}
 .lx-setting-card-title {{
-  font-size: 12px;
+  font-size: {fs12};
   font-weight: 500;
   color: {muted};
   padding: 14px 4px 6px;
 }}
 .lx-setting-hint {{
   color: {muted};
-  font-size: 12px;
+  font-size: {fs12};
   line-height: 1.4;
   padding: 0 4px 10px;
 }}
@@ -548,7 +574,7 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
 }}
 .lx-setting-label {{
   color: {font};
-  font-size: 13px;
+  font-size: {fs13};
   font-weight: 400;
   min-width: 168px;
 }}
@@ -571,10 +597,10 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
   min-height: 28px;
   padding: 0 12px;
   border-radius: 14px;
-  font-size: 12px;
+  font-size: {fs12};
 }}
 .lx-card .lx-row-title {{
-  font-size: 13px;
+  font-size: {fs14};
 }}
 .lx-card {{
   background: {panel};
@@ -590,7 +616,7 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
 }}
 .lx-toast {{
   color: {muted};
-  font-size: 12px;
+  font-size: {fs12};
   padding: 2px 18px 8px;
   min-height: 18px;
 }}
@@ -622,7 +648,7 @@ listview row:selected .lx-row.active {{
 }}
 listview row:selected .lx-row .lx-row-title {{
   color: {font};
-  font-weight: 700;
+  font-weight: 600;
 }}
 listview row:selected .lx-row.active .lx-row-title {{
   color: {p};
@@ -633,11 +659,18 @@ listview row:selected .lx-row .lx-row-dur {{
   color: {muted};
 }}
 listview row:selected .lx-row button {{
-  color: {font};
-  background-color: {panel};
+  color: {muted};
+  background-color: transparent;
 }}
 listview .lx-row {{
   margin: 0 2px;
+}}
+listview .lx-row-title {{
+  font-size: {fs14};
+  font-weight: 500;
+}}
+listview .lx-sub {{
+  font-size: {fs12};
 }}
 scrollbar slider {{
   border-radius: 999px;
@@ -667,19 +700,45 @@ button.suggested-action:hover {{
     }
 }
 
-pub fn apply(id: &str) {
+fn scaled_px(design_px: f32, font_size: i32) -> String {
+    let scale = (font_size.clamp(12, 28) as f32) / BASE_FONT_PX;
+    format!("{:.1}px", design_px * scale)
+}
+
+fn css_font_family(user: &str) -> String {
+    let user = user.trim();
+    if user.is_empty() {
+        "\"Microsoft YaHei UI\", \"Segoe UI\", \"Noto Sans CJK SC\", sans-serif".into()
+    } else {
+        let escaped = user.replace('\\', "\\\\").replace('"', "\\\"");
+        format!(
+            "\"{escaped}\", \"Microsoft YaHei UI\", \"Segoe UI\", \"Noto Sans CJK SC\", sans-serif"
+        )
+    }
+}
+
+pub fn apply_from_settings(settings: &Settings) {
     let Some(display) = gtk::gdk::Display::default() else {
         eprintln!("lx-music-gtk: no GDK display; skip theme");
         return;
     };
-    let theme = Theme::by_id(id);
-    let provider = CssProvider::new();
-    provider.load_from_string(&theme.css());
-    gtk::style_context_add_provider_for_display(
-        &display,
-        &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
+    let theme = Theme::by_id(&settings.theme_id);
+    let css = theme.css(settings.font_size, &settings.font);
+    APP_CSS.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(provider) = guard.as_ref() {
+            provider.load_from_string(&css);
+            return;
+        }
+        let provider = CssProvider::new();
+        provider.load_from_string(&css);
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        *guard = Some(provider);
+    });
 }
 
 fn lighten(c: (u8, u8, u8), amount: f32) -> (u8, u8, u8) {

@@ -503,6 +503,207 @@ fn parse_mg_recommend_songlist_item(item: &Value) -> Option<OnlineSongList> {
     })
 }
 
+const SEARCH_LIMIT: u32 = 20;
+
+pub fn search(keyword: &str, source: &str, page: u32) -> Result<Vec<OnlineSongList>> {
+    match Source::from_id(source) {
+        Source::Kw => search_kw(keyword, page),
+        Source::Kg => search_kg(keyword, page),
+        Source::Tx => search_tx(keyword, page),
+        Source::Wy => search_wy(keyword, page),
+        Source::Mg => search_mg(keyword, page),
+        _ => Ok(Vec::new()),
+    }
+}
+
+pub fn search_all(keyword: &str, page: u32) -> Result<Vec<OnlineSongList>> {
+    use std::thread;
+
+    let keyword = keyword.to_string();
+    let page = page.max(1);
+    let handles: Vec<_> = Source::all_online()
+        .iter()
+        .map(|&src| {
+            let kw = keyword.clone();
+            thread::spawn(move || search(&kw, src.id(), page).unwrap_or_default())
+        })
+        .collect();
+    let mut merged = Vec::new();
+    for handle in handles {
+        if let Ok(mut lists) = handle.join() {
+            merged.append(&mut lists);
+        }
+    }
+    Ok(merged)
+}
+
+fn search_kw(keyword: &str, page: u32) -> Result<Vec<OnlineSongList>> {
+    let page = page.max(1);
+    let query = urlencoding::encode(keyword);
+    let url = format!(
+        "http://search.kuwo.cn/r.s?all={query}&pn={}&rn={SEARCH_LIMIT}&rformat=json&encoding=utf8&ver=mbox&vipver=MUSIC_8.7.7.0_BCS37&plat=pc&devid=28156413&ft=playlist&pay=0&needliveshow=0",
+        page - 1
+    );
+    let body = http_get_bytes_with_headers(&url, &[])?;
+    let value = parse_kw_loose_json(&body)?;
+    Ok(value
+        .get("abslist")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(parse_kw_search_songlist_item).collect())
+        .unwrap_or_default())
+}
+
+fn search_kg(keyword: &str, page: u32) -> Result<Vec<OnlineSongList>> {
+    let page = page.max(1);
+    let query = urlencoding::encode(keyword);
+    let url = format!(
+        "http://msearchretry.kugou.com/api/v3/search/special?keyword={query}&page={page}&pagesize={SEARCH_LIMIT}&showtype=10&filter=0&version=7910&sver=2"
+    );
+    let body = http_get_json(&url)?;
+    if body.get("errcode").and_then(Value::as_i64).unwrap_or(-1) != 0 {
+        bail!(
+            "酷狗歌单搜索失败: {}",
+            body.get("errmsg")
+                .and_then(Value::as_str)
+                .unwrap_or("未知错误")
+        );
+    }
+    Ok(body
+        .pointer("/data/info")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(parse_kg_songlist_item).collect())
+        .unwrap_or_default())
+}
+
+fn search_tx(keyword: &str, page: u32) -> Result<Vec<OnlineSongList>> {
+    let page = page.max(1);
+    let query = urlencoding::encode(keyword);
+    let url = format!(
+        "http://c.y.qq.com/soso/fcgi-bin/client_music_search_songlist?page_no={}&num_per_page={SEARCH_LIMIT}&format=json&query={query}&remoteplace=txt.yqq.playlist&inCharset=utf8&outCharset=utf-8",
+        page - 1
+    );
+    let body = http_get_bytes_with_headers(&url, TX_HEADERS)?;
+    let text = std::str::from_utf8(&body).context("QQ 歌单搜索响应无效")?;
+    let value: Value =
+        serde_json::from_str(strip_jsonp(text)?).context("QQ 歌单搜索 JSON 无效")?;
+    if value.get("code").and_then(value_u32) != Some(0) {
+        bail!(
+            "QQ 歌单搜索失败: {}",
+            value.get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("未知错误")
+        );
+    }
+    Ok(value
+        .pointer("/data/list")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(parse_tx_songlist_item).collect())
+        .unwrap_or_default())
+}
+
+fn search_wy(keyword: &str, page: u32) -> Result<Vec<OnlineSongList>> {
+    let page = page.max(1);
+    let query = urlencoding::encode(keyword);
+    let offset = (page - 1) * SEARCH_LIMIT;
+    let url = format!(
+        "https://music.163.com/api/search/get/web?s={query}&type=1000&offset={offset}&limit={SEARCH_LIMIT}"
+    );
+    let value = http_get_json_with_headers(&url, WY_HEADERS)?;
+    if value.get("code").and_then(value_u32) != Some(200) {
+        bail!(
+            "网易歌单搜索失败: {}",
+            value.get("msg").and_then(Value::as_str).unwrap_or("未知错误")
+        );
+    }
+    Ok(value
+        .pointer("/result/playlists")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(parse_wy_songlist_item).collect())
+        .unwrap_or_default())
+}
+
+fn search_mg(keyword: &str, page: u32) -> Result<Vec<OnlineSongList>> {
+    let page = page.max(1);
+    let query = urlencoding::encode(keyword);
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().to_string())
+        .unwrap_or_else(|_| "0".into());
+    let (sign, device_id) = mg_search_signature(&time, keyword);
+    let url = format!(
+        "https://jadeite.migu.cn/music_search/v3/search/searchAll?isCorrect=1&isCopyright=1&searchSwitch=%7B%22song%22%3A0%2C%22album%22%3A0%2C%22singer%22%3A0%2C%22tagSong%22%3A0%2C%22mvSong%22%3A0%2C%22bestShow%22%3A0%2C%22songlist%22%3A1%2C%22lyricSong%22%3A0%7D&pageSize={SEARCH_LIMIT}&text={query}&pageNo={page}&sort=0&sid=USS"
+    );
+    let mut req = crate::source::builtin_search::http_client()?.get(&url).header("User-Agent", MG_UA);
+    for (key, value) in [
+        ("uiVersion", "A_music_3.6.1"),
+        ("deviceId", device_id.as_str()),
+        ("timestamp", time.as_str()),
+        ("sign", sign.as_str()),
+        ("channel", "0146921"),
+    ] {
+        req = req.header(key, value);
+    }
+    let value: Value = req.send()?.json()?;
+    Ok(value
+        .pointer("/songListResultData/result")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(parse_mg_search_songlist_item).collect())
+        .unwrap_or_default())
+}
+
+fn parse_kw_loose_json(bytes: &[u8]) -> Result<Value> {
+    if let Ok(value) = serde_json::from_slice(bytes) {
+        return Ok(value);
+    }
+    let text = std::str::from_utf8(bytes).context("酷我歌单搜索响应无效")?;
+    let fixed = regex::Regex::new(r"('(?=(,\s*')))|('(?=:))|((?<=([:,\s*]))')|((?<={)')|('(?=}))")
+        .context("正则编译失败")?
+        .replace_all(text, "\"");
+    serde_json::from_str(&fixed).context("酷我歌单搜索 JSON 无效")
+}
+
+fn parse_kw_search_songlist_item(item: &Value) -> Option<OnlineSongList> {
+    let id = string(item, &["playlistid"])?;
+    let listen = item.get("playcnt").and_then(value_u64).unwrap_or(0);
+    Some(OnlineSongList {
+        id: id.clone(),
+        name: string(item, &["name"]).unwrap_or_default(),
+        author: string(item, &["nickname"]).unwrap_or_default(),
+        desc: string(item, &["intro"]).unwrap_or_default(),
+        img: string(item, &["pic"]).unwrap_or_default(),
+        source: Source::Kw,
+        play_count: format_play_count(listen),
+        total: item.get("songnum").and_then(value_u32).unwrap_or(0),
+    })
+}
+
+fn parse_mg_search_songlist_item(item: &Value) -> Option<OnlineSongList> {
+    let id = string(item, &["id"])?;
+    let listen = item
+        .get("playNum")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .unwrap_or(0);
+    Some(OnlineSongList {
+        id: format!("mg__{id}"),
+        name: string(item, &["name"]).unwrap_or_default(),
+        author: string(item, &["userName"]).unwrap_or_default(),
+        desc: String::new(),
+        img: string(item, &["musicListPicUrl"]).unwrap_or_default(),
+        source: Source::Mg,
+        play_count: format_play_count(listen),
+        total: item.get("musicNum").and_then(value_u32).unwrap_or(0),
+    })
+}
+
+fn mg_search_signature(time: &str, text: &str) -> (String, String) {
+    use md5::{Digest, Md5};
+    const DEVICE_ID: &str = "963B7AA0D21511ED807EE5846EC87D20";
+    const SIGNATURE_MD5: &str = "6cdc72a439cef99a3418d2a78aa28c73";
+    let raw = format!("{text}{SIGNATURE_MD5}yyapp2d16148780a1dcc7408e06336b98cfd50{DEVICE_ID}{time}");
+    let sign = format!("{:x}", Md5::digest(raw.as_bytes()));
+    (sign, DEVICE_ID.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

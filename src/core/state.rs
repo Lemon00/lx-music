@@ -20,6 +20,8 @@ pub struct AppState {
     pub search_source: Mutex<String>,
     pub search_type: Mutex<String>,
     pub search_text: Mutex<String>,
+    /// Bumped when the user explicitly requests a search (toolbar, Enter, hot word).
+    pub search_nonce: AtomicU64,
     /// Latest music search hits backing the virtualized ListView.
     /// Shared via `Arc` so list rows do not each clone the full result set.
     pub search_results: Mutex<Arc<[MusicInfo]>>,
@@ -68,6 +70,7 @@ impl AppState {
             page: Mutex::new(Page::Search),
             setting_tab: Mutex::new(SettingTab::Basic),
             search_text: Mutex::new(String::new()),
+            search_nonce: AtomicU64::new(0),
             search_results: Mutex::new(Arc::from([])),
             selected_songlist: Mutex::new(None),
             download_tab: Mutex::new("all".into()),
@@ -81,6 +84,13 @@ impl AppState {
     pub fn goto_page(&self, page: Page) {
         *self.page.lock() = page;
         crate::ui::bus::emit(UiWake::Page);
+    }
+
+    /// Navigate to the search page and run a fresh query (supports re-search).
+    pub fn request_search(&self) {
+        self.search_nonce.fetch_add(1, Ordering::Relaxed);
+        self.goto_page(Page::Search);
+        crate::ui::bus::emit(UiWake::Search);
     }
 
     pub fn bump_source_epoch(&self) {

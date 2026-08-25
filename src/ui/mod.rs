@@ -37,6 +37,7 @@ struct MainUi {
     nav_buttons: Rc<RefCell<Vec<(Page, Button)>>>,
     toast: Label,
     lyric: Rc<RefCell<Option<Window>>>,
+    search_entry: Entry,
     search_refresh: RefCell<Option<Rc<dyn Fn()>>>,
     page_refresh: RefCell<Vec<(&'static [Page], Rc<dyn Fn()>)>>,
 }
@@ -44,6 +45,14 @@ struct MainUi {
 thread_local! {
     static MAIN_UI: RefCell<Option<Rc<MainUi>>> = const { RefCell::new(None) };
     static PLAYBAR_HOOK: RefCell<Option<Rc<dyn Fn(PlayerEvent)>>> = const { RefCell::new(None) };
+}
+
+fn sync_search_text_from_toolbar(state: &AppState) {
+    MAIN_UI.with(|slot| {
+        if let Some(ui) = slot.borrow().as_ref() {
+            *state.search_text.lock() = ui.search_entry.text().to_string();
+        }
+    });
 }
 
 fn wake_handler(ev: UiWake) {
@@ -174,7 +183,7 @@ fn spawn_fetch<T: Send + 'static>(
 }
 
 pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
-    theme::apply(&state.settings.lock().theme_id);
+    theme::apply_from_settings(&state.settings.lock());
     install_app_actions(app, &state);
     {
         let player = state.player.clone();
@@ -229,7 +238,7 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
     main.set_hexpand(true);
     main.set_vexpand(true);
 
-    let toolbar = build_toolbar(&state, &window);
+    let (toolbar, search_entry) = build_toolbar(&state, &window);
     let stack = Stack::new();
     stack.set_hexpand(true);
     stack.set_vexpand(true);
@@ -263,6 +272,7 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
         nav_buttons,
         toast: toast.clone(),
         lyric: lyric_win,
+        search_entry,
         search_refresh: RefCell::new(None),
         page_refresh: RefCell::new(Vec::new()),
     });
@@ -422,7 +432,7 @@ fn build_sidebar(state: &Arc<AppState>) -> (GtkBox, Rc<RefCell<Vec<(Page, Button
     (bar, buttons)
 }
 
-fn build_toolbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
+fn build_toolbar(state: &Arc<AppState>, window: &ApplicationWindow) -> (GtkBox, Entry) {
     let bar = GtkBox::new(Orientation::Horizontal, 8);
     bar.add_css_class("lx-toolbar");
     let search = Entry::new();
@@ -437,15 +447,20 @@ fn build_toolbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     let search_c = search.clone();
     go.connect_clicked(move |_| {
         *state_s.search_text.lock() = search_c.text().to_string();
-        state_s.goto_page(Page::Search);
-        state_s.toast("已更新搜索");
+        if *state_s.page.lock() == Page::SongList {
+            *state_s.search_type.lock() = "songlist".into();
+        }
+        state_s.request_search();
     });
     search.connect_activate({
         let state = state.clone();
         let search = search.clone();
         move |_| {
             *state.search_text.lock() = search.text().to_string();
-            state.goto_page(Page::Search);
+            if *state.page.lock() == Page::SongList {
+                *state.search_type.lock() = "songlist".into();
+            }
+            state.request_search();
         }
     });
 
@@ -459,7 +474,7 @@ fn build_toolbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     bar.append(&search);
     bar.append(&go);
     bar.append(&import);
-    bar
+    (bar, search)
 }
 
 fn build_search_page(state: &Arc<AppState>) -> GtkBox {
@@ -524,14 +539,16 @@ fn build_search_page(state: &Arc<AppState>) -> GtkBox {
 
     let settings = state.settings.lock().clone();
     if settings.search_show_hot || settings.search_show_history {
-        let blank = GtkBox::new(Orientation::Vertical, 8);
-        blank.set_margin_top(12);
+        let blank = GtkBox::new(Orientation::Vertical, 4);
+        blank.set_margin_top(4);
+        blank.set_margin_bottom(2);
         let title = Label::new(Some(if settings.search_show_hot {
             "热搜 / 历史"
         } else {
             "搜索历史"
         }));
         title.add_css_class("lx-section-title");
+        title.set_halign(Align::Start);
         blank.append(&title);
         let words = GtkBox::new(Orientation::Horizontal, 6);
         words.add_css_class("lx-chip-bar");
@@ -546,8 +563,7 @@ fn build_search_page(state: &Arc<AppState>) -> GtkBox {
             let state = state.clone();
             btn.connect_clicked(move |_| {
                 *state.search_text.lock() = w.clone();
-                state.goto_page(Page::Search);
-                bus::emit(UiWake::Search);
+                state.request_search();
             });
             words.append(&btn);
         }
@@ -589,7 +605,7 @@ fn build_search_page(state: &Arc<AppState>) -> GtkBox {
     let state_r = state.clone();
     let search_gen = Arc::new(AtomicU64::new(0));
     let search_pending: Arc<SyncMutex<Option<(u64, SearchPayload)>>> = Arc::new(SyncMutex::new(None));
-    let last_search = Rc::new(RefCell::new(None::<(String, String, SearchType)>));
+    let last_search = Rc::new(RefCell::new(None::<(String, String, SearchType, u64)>));
     let refresh: Rc<dyn Fn()> = Rc::new(move || {
         refresh_search_view(
             &store_c,
@@ -637,8 +653,10 @@ fn refresh_search_view(
     state: &Arc<AppState>,
     gen: &Arc<AtomicU64>,
     pending: &Arc<SyncMutex<Option<(u64, SearchPayload)>>>,
-    last_key: &Rc<RefCell<Option<(String, String, SearchType)>>>,
+    last_key: &Rc<RefCell<Option<(String, String, SearchType, u64)>>>,
 ) {
+    sync_search_text_from_toolbar(state);
+
     if let Some(payload) = take_if_current(pending, gen) {
         match payload {
             SearchPayload::SongLists(lists) => {
@@ -648,7 +666,7 @@ fn refresh_search_view(
                 }
                 if lists.is_empty() {
                     status.set_text(
-                        "没有歌单结果。歌单搜索需配置可选 HTTP 源（GET /search?type=songlist）。",
+                        "没有歌单结果。可切换平台或检查网络；也可在设置中配置 HTTP 源扩展搜索。",
                     );
                 } else {
                     status.set_text(&format!("歌单结果 {} 条", lists.len()));
@@ -695,7 +713,7 @@ fn refresh_search_view(
         if results.visible_child_name().as_deref() != Some("music") {
             results.set_visible_child_name("music");
         }
-        status.set_text("输入关键词开始搜索。发现层内置酷我、酷狗、企鹅、网易、咪咕；播放需在设置中启用 JS 音源。");
+        status.set_text("输入关键词开始搜索。发现层内置酷我、酷狗、企鹅、网易、咪咕；聚合搜索会同时查询五个平台。");
         return;
     }
     let source = state.search_source.lock().clone();
@@ -703,12 +721,21 @@ fn refresh_search_view(
         "songlist" => SearchType::SongList,
         _ => SearchType::Music,
     };
-    let key = (keyword.clone(), source.clone(), search_type);
+    let nonce = state.search_nonce.load(Ordering::Relaxed);
+    let key = (keyword.clone(), source.clone(), search_type, nonce);
     if *last_key.borrow() == Some(key.clone()) {
         return;
     }
     *last_key.borrow_mut() = Some(key);
     let my_gen = gen.fetch_add(1, Ordering::Relaxed) + 1;
+    if search_type == SearchType::SongList {
+        set_online_songlists(songlist_store, songlist_items, Arc::from([]));
+        if results.visible_child_name().as_deref() != Some("songlists") {
+            results.set_visible_child_name("songlists");
+        }
+    } else if results.visible_child_name().as_deref() != Some("music") {
+        results.set_visible_child_name("music");
+    }
     status.set_text("搜索中…");
     let state_w = state.clone();
     spawn_fetch(
@@ -799,6 +826,19 @@ fn virtual_music_view(
     (view, store, songs, list_id)
 }
 
+fn reset_index_store(store: &gio::ListStore, new_n: u32) {
+    let old_n = store.n_items();
+    if old_n > 0 {
+        store.splice(0, old_n, &[] as &[StringObject]);
+    }
+    if new_n > 0 {
+        let objects: Vec<StringObject> = (0..new_n)
+            .map(|i| StringObject::new(&i.to_string()))
+            .collect();
+        store.splice(0, 0, &objects);
+    }
+}
+
 fn resize_index_store(store: &gio::ListStore, new_n: u32) {
     let old_n = store.n_items();
     if new_n == old_n {
@@ -862,7 +902,7 @@ fn set_online_songlists(
 ) -> usize {
     let count = next.len();
     *items.borrow_mut() = next;
-    resize_index_store(store, count as u32);
+    reset_index_store(store, count as u32);
     count
 }
 
@@ -977,7 +1017,6 @@ fn virtual_songlist_rows(
             meta.append(&sub);
             row.append(&meta);
             let open = Button::with_label("打开");
-            open.add_css_class("suggested-action");
             let items_c = items.clone();
             let state_c = state.clone();
             let li = list_item.clone();

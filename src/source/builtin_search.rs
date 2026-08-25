@@ -17,6 +17,13 @@ pub(crate) const UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36";
 
 pub fn search(keyword: &str, source: &str, page: u32) -> Result<SearchResult> {
+    if source == "all" {
+        return search_all(keyword, page);
+    }
+    search_one(keyword, source, page)
+}
+
+fn search_one(keyword: &str, source: &str, page: u32) -> Result<SearchResult> {
     match source {
         "kw" => search_kw(keyword, page),
         "kg" => search_kg(keyword, page),
@@ -25,6 +32,53 @@ pub fn search(keyword: &str, source: &str, page: u32) -> Result<SearchResult> {
         "mg" => search_mg(keyword, page),
         _ => bail!("内置搜索暂不支持该平台"),
     }
+}
+
+fn search_all(keyword: &str, page: u32) -> Result<SearchResult> {
+    use std::thread;
+
+    let keyword = keyword.to_string();
+    let page = page.max(1);
+    let handles: Vec<_> = Source::all_online()
+        .iter()
+        .map(|&src| {
+            let kw = keyword.clone();
+            thread::spawn(move || {
+                search_one(&kw, src.id(), page).unwrap_or_else(|_| SearchResult {
+                    list: Vec::new(),
+                    total: 0,
+                    page,
+                    limit: LIMIT,
+                    source: src,
+                })
+            })
+        })
+        .collect();
+
+    let mut merged = Vec::new();
+    let mut total = 0u32;
+    for handle in handles {
+        if let Ok(result) = handle.join() {
+            total = total.saturating_add(result.total);
+            merged.extend(result.list);
+        }
+    }
+    merged = dedupe_music(merged);
+    let count = merged.len() as u32;
+    Ok(SearchResult {
+        list: merged,
+        total: total.max(count),
+        page,
+        limit: LIMIT,
+        source: Source::Local, // aggregate; UI shows combined results
+    })
+}
+
+fn dedupe_music(list: Vec<MusicInfo>) -> Vec<MusicInfo> {
+    let mut seen = std::collections::HashSet::new();
+    list.into_iter()
+        .filter(|music| seen.insert(music.id.clone()))
+        .collect()
 }
 
 fn client() -> Result<Client> {

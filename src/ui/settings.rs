@@ -285,7 +285,7 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
         let id = t.id.to_string();
         btn.connect_clicked(move |_| {
             state.settings.lock().theme_id = id.clone();
-            theme::apply(&id);
+            theme::apply_from_settings(&state.settings.lock());
             state.persist();
             state.bump_settings_ui();
         });
@@ -307,15 +307,23 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
             state_auto.settings.lock().theme_light_id.clone()
         };
         state_auto.settings.lock().theme_id = "auto".into();
-        theme::apply(&id);
+        theme::apply_from_settings(&state_auto.settings.lock());
         state_auto.persist();
         state_auto.toast(format!("已跟随系统主题 → {id}"));
         state_auto.bump_settings_ui();
     });
     themes.append(&auto);
     appear.append(&themes);
-    settings_text(&appear, state, "界面字体", |s| s.font.clone(), |s, v| s.font = v);
+    settings_text_theme(&appear, state, "界面字体", |s| s.font.clone(), |s, v| s.font = v);
     setting_hint(&appear, "留空则使用系统默认字体。");
+    settings_text_theme(
+        &appear,
+        state,
+        "界面字号",
+        |s| s.font_size.to_string(),
+        |s, v| s.font_size = v.parse().unwrap_or(17).clamp(12, 28),
+    );
+    setting_hint(&appear, "建议 14–22，默认 17。修改后立即生效。");
     setting_choice(
         &appear,
         state,
@@ -1299,6 +1307,42 @@ fn setting_choice(
         state_c.persist();
     });
     row.controls.append(&dropdown);
+}
+
+fn settings_text_theme(
+    box_: &GtkBox,
+    state: &Arc<AppState>,
+    label: &str,
+    get: impl Fn(&crate::core::settings::Settings) -> String + 'static,
+    set: impl Fn(&mut crate::core::settings::Settings, String) + 'static,
+) {
+    let row = setting_row(box_, label);
+    let entry = Entry::new();
+    entry.set_width_chars(14);
+    entry.set_hexpand(true);
+    entry.set_halign(Align::Fill);
+    entry.set_text(&get(&state.settings.lock()));
+    let state_c = state.clone();
+    let set = Rc::new(set);
+    let persist = {
+        let state_c = state_c.clone();
+        let set = set.clone();
+        move |text: String| {
+            set(&mut state_c.settings.lock(), text);
+            state_c.persist();
+            theme::apply_from_settings(&state_c.settings.lock());
+        }
+    };
+    let persist_a = persist.clone();
+    entry.connect_activate(move |entry| persist_a(entry.text().to_string()));
+    let persist_f = persist;
+    let entry_f = entry.clone();
+    let focus = EventControllerFocus::new();
+    focus.connect_leave(move |_| {
+        persist_f(entry_f.text().to_string());
+    });
+    entry.add_controller(focus);
+    row.controls.append(&entry);
 }
 
 fn settings_text(

@@ -1,4 +1,3 @@
-use crate::core::models::Page;
 use crate::core::state::AppState;
 use std::sync::Arc;
 
@@ -75,6 +74,6 @@ fn apply_search(state: &Arc<AppState>, keyword: &str, source: Option<&str>, kind
     if matches!(kind, Some("songlist")) {
         *state.search_type.lock() = "songlist".into();
     }
-    state.goto_page(Page::Search);
+    state.request_search();
     state.toast(format!("已通过 Scheme URL 搜索：{keyword}"));
 }

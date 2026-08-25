@@ -160,7 +160,7 @@ impl Default for Settings {
         Self {
             window_width: 980,
             window_height: 670,
-            font_size: 16,
+            font_size: 17,
             lang_id: "zh-cn".into(),
             api_source: "custom".into(),
             source_name_type: "alias".into(),
