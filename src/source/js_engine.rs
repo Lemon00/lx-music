@@ -23,10 +23,10 @@ const BOOTSTRAP: &str = include_str!("bootstrap.js");
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
-const MAX_LOGS: usize = 200;
+const MAX_LOGS: usize = 80;
 /// Ceiling for the script heap. Desktop user-api scripts stay well under this;
 /// a high ceiling just lets QuickJS defer collection and hold a large heap.
-const JS_MEMORY_LIMIT: usize = 24 * 1024 * 1024;
+const JS_MEMORY_LIMIT: usize = 12 * 1024 * 1024;
 const JS_GC_THRESHOLD: usize = 2 * 1024 * 1024;
 /// Poll interval while requests are in flight.
 const BUSY_TICK: Duration = Duration::from_millis(4);
@@ -37,9 +37,9 @@ const IDLE_GC_AFTER: Duration = Duration::from_secs(2);
 /// User API responses are copied between the HTTP worker, QuickJS and JSON
 /// strings. Keep a malformed/custom endpoint from multiplying a huge body in
 /// the process heap. Normal search, lyric and URL responses are far smaller.
-const MAX_HTTP_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_HTTP_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 /// Limit how many script HTTP workers can run at once on low-memory machines.
-const MAX_HTTP_INFLIGHT: usize = 4;
+const MAX_HTTP_INFLIGHT: usize = 2;
 
 /// Header comment metadata (`@name`, `@version`, ...) of a user script.
 #[derive(Debug, Clone, Default)]
@@ -373,8 +373,16 @@ fn run(
             }
         }
 
-        if let Err(e) = pump(&ctx, &http_rx, &host) {
-            host.log(format!("event loop error: {e}"));
+        match pump(&ctx, &http_rx, &host) {
+            Ok(heavy) => {
+                if heavy {
+                    last_active = Instant::now()
+                        .checked_sub(IDLE_GC_AFTER)
+                        .unwrap_or_else(Instant::now);
+                    gc_due = true;
+                }
+            }
+            Err(e) => host.log(format!("event loop error: {e}")),
         }
 
         let mut idx = 0;
@@ -410,7 +418,7 @@ fn run(
         if pending.is_empty() {
             if gc_due && last_active.elapsed() >= IDLE_GC_AFTER {
                 runtime.run_gc();
-                crate::core::mem::trim_rss();
+                crate::core::mem::trim_rss_now();
                 gc_due = false;
             }
             if runtime.is_job_pending() {
@@ -429,7 +437,8 @@ struct Pending {
 }
 
 /// Delivers finished requests, fires timers and drains the promise job queue.
-fn pump(ctx: &Context, http_rx: &Receiver<HttpDone>, host: &Arc<Host>) -> Result<()> {
+/// Returns true when a large HTTP body was delivered (caller should GC soon).
+fn pump(ctx: &Context, http_rx: &Receiver<HttpDone>, host: &Arc<Host>) -> Result<bool> {
     let mut done_list = Vec::new();
     while let Ok(done) = http_rx.try_recv() {
         if host.aborted.lock().remove(&done.id) {
@@ -437,8 +446,12 @@ fn pump(ctx: &Context, http_rx: &Receiver<HttpDone>, host: &Arc<Host>) -> Result
         }
         done_list.push(done);
     }
+    let mut heavy = false;
     ctx.with(|ctx| -> Result<()> {
         for done in done_list {
+            if done.body.len() >= 256 * 1024 {
+                heavy = true;
+            }
             deliver_http(&ctx, done)?;
         }
         lx_fn(&ctx, "tick")?
@@ -452,7 +465,8 @@ fn pump(ctx: &Context, http_rx: &Receiver<HttpDone>, host: &Arc<Host>) -> Result
             }
         }
         Ok(())
-    })
+    })?;
+    Ok(heavy)
 }
 
 impl Host {

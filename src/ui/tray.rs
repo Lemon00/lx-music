@@ -39,11 +39,27 @@ mod native {
     use super::*;
     use gtk::prelude::*;
     use gtk::glib;
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
     struct NativeTray {
         _tray: TrayIcon,
+    }
+
+    #[derive(Clone, Copy)]
+    enum TrayAction {
+        Show,
+        Play,
+        Next,
+        Prev,
+        Love,
+        Quit,
+    }
+
+    thread_local! {
+        static TRAY_HOOK: RefCell<Option<Rc<dyn Fn(TrayAction)>>> = const { RefCell::new(None) };
     }
 
     pub fn try_create(state: Arc<AppState>, window: ApplicationWindow) -> Option<super::TrayController> {
@@ -98,34 +114,65 @@ mod native {
             glib::Propagation::Stop
         });
 
-        let state_c = state.clone();
-        let window_c = window.clone();
-        glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
-            while let Ok(event) = MenuEvent::receiver().try_recv() {
-                let id = event.id;
-                if id == show_id {
-                    let visible = window_c.is_visible();
-                    window_c.set_visible(!visible);
+        // Keep !Send GTK widgets on the UI thread; worker only ships TrayAction.
+        let state_ui = state.clone();
+        let window_ui = window.clone();
+        let hook = Rc::new(move |action: TrayAction| {
+            match action {
+                TrayAction::Show => {
+                    let visible = window_ui.is_visible();
+                    window_ui.set_visible(!visible);
                     if !visible {
-                        window_c.present();
+                        window_ui.present();
                     }
-                } else if id == play_id {
-                    state_c.player.toggle();
-                } else if id == next_id {
-                    state_c.player.next();
-                } else if id == prev_id {
-                    state_c.player.prev();
-                } else if id == love_id {
-                    if let Some(music) = state_c.player.current() {
-                        state_c.add_to_list(crate::core::models::LIST_LOVE, &music);
+                }
+                TrayAction::Play => state_ui.player.toggle(),
+                TrayAction::Next => state_ui.player.next(),
+                TrayAction::Prev => state_ui.player.prev(),
+                TrayAction::Love => {
+                    if let Some(music) = state_ui.player.current() {
+                        state_ui.add_to_list(crate::core::models::LIST_LOVE, &music);
                     }
-                } else if id == quit_id {
-                    state_c.persist();
+                }
+                TrayAction::Quit => {
+                    state_ui.persist_now();
                     std::process::exit(0);
                 }
             }
-            glib::ControlFlow::Continue
-        });
+        }) as Rc<dyn Fn(TrayAction)>;
+        TRAY_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+
+        let _ = std::thread::Builder::new()
+            .name("lx-tray".into())
+            .stack_size(crate::core::mem::WORKER_STACK)
+            .spawn(move || {
+                let rx = MenuEvent::receiver();
+                while let Ok(event) = rx.recv() {
+                    let id = event.id;
+                    let action = if id == show_id {
+                        TrayAction::Show
+                    } else if id == play_id {
+                        TrayAction::Play
+                    } else if id == next_id {
+                        TrayAction::Next
+                    } else if id == prev_id {
+                        TrayAction::Prev
+                    } else if id == love_id {
+                        TrayAction::Love
+                    } else if id == quit_id {
+                        TrayAction::Quit
+                    } else {
+                        continue;
+                    };
+                    let _ = glib::idle_add_once(move || {
+                        TRAY_HOOK.with(|slot| {
+                            if let Some(hook) = slot.borrow().clone() {
+                                hook(action);
+                            }
+                        });
+                    });
+                }
+            });
 
         std::mem::forget(NativeTray { _tray: tray });
         Some(super::TrayController { _private: () })

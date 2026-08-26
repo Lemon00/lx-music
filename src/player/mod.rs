@@ -95,8 +95,8 @@ pub struct Player {
     meta_cache: Mutex<HashMap<String, serde_json::Value>>,
 }
 
-const META_CACHE_MAX: usize = 256;
-const MAX_PLAYED: usize = 512;
+const META_CACHE_MAX: usize = 96;
+const MAX_PLAYED: usize = 128;
 
 impl Player {
     pub fn new(db: Arc<Db>, sources: Arc<SourceHub>) -> Arc<Self> {
@@ -200,6 +200,10 @@ impl Player {
 
     pub fn queue(&self) -> Arc<[MusicInfo]> {
         self.queue.lock().clone()
+    }
+
+    pub fn queue_len(&self) -> usize {
+        self.queue.lock().len()
     }
 
     pub fn queue_list_id(&self) -> String {
@@ -383,12 +387,15 @@ impl Player {
     pub fn play_music(&self, music: MusicInfo) {
         self.cache_meta(&music);
         let slim = music.slim_for_queue();
-        let mut q = self.queue.lock();
-        if let Some(i) = q.iter().position(|m| m.id == slim.id) {
-            drop(q);
-            self.play_index(i);
-            return;
+        {
+            let q = self.queue.lock();
+            if let Some(i) = q.iter().position(|m| m.id == slim.id) {
+                drop(q);
+                self.play_index(i);
+                return;
+            }
         }
+        let mut q = self.queue.lock();
         let mut next = Vec::with_capacity(q.len() + 1);
         next.extend(q.iter().cloned());
         next.push(slim);
@@ -439,17 +446,33 @@ impl Player {
         };
         let mut cache = self.meta_cache.lock();
         if cache.len() >= META_CACHE_MAX && !cache.contains_key(&music.id) {
-            cache.clear();
+            // Evict roughly half instead of wiping (avoids rebuild spikes).
+            let drop_n = cache.len() / 2;
+            let keys: Vec<String> = cache.keys().take(drop_n).cloned().collect();
+            for key in keys {
+                cache.remove(&key);
+            }
         }
         cache.insert(music.id.clone(), meta.clone());
     }
 
     /// Keep SDK payloads out of list views while preserving them for playback.
     pub fn stash_and_slim(&self, musics: &[MusicInfo]) -> Arc<[MusicInfo]> {
+        if musics.iter().all(MusicInfo::is_display_slim) {
+            return Arc::from(musics);
+        }
         for music in musics {
             self.cache_meta(music);
         }
         musics.iter().map(|m| m.slim_for_queue()).collect::<Arc<_>>()
+    }
+
+    /// Prefer an existing Arc when the list is already slim (no second allocation).
+    pub fn stash_and_slim_arc(&self, musics: Arc<[MusicInfo]>) -> Arc<[MusicInfo]> {
+        if musics.iter().all(MusicInfo::is_display_slim) {
+            return musics;
+        }
+        self.stash_and_slim(musics.as_ref())
     }
 
     fn enrich_meta(&self, mut music: MusicInfo) -> MusicInfo {
@@ -676,14 +699,27 @@ fn cache_remote(db: &Db, id: &str, url: &str) -> std::result::Result<String, Str
         file.flush().map_err(|e| e.to_string())?;
     }
     std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+    // Hint the kernel that we don't need this file kept hot in page cache.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64) -> i32;
+        }
+        if let Ok(f) = File::open(&dest) {
+            unsafe {
+                let _ = posix_fadvise(f.as_raw_fd(), 0, 0);
+            }
+        }
+    }
     db.save_url(id, &dest.to_string_lossy()).ok();
     prune_audio_cache();
-    crate::core::mem::trim_rss();
+    crate::core::mem::trim_rss_now();
     Ok(dest.to_string_lossy().into())
 }
 
 /// Keep the on-disk audio cache from growing without bound on low-RAM machines.
-const MAX_AUDIO_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_AUDIO_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 
 fn prune_audio_cache() {
     let dir = cache_dir();

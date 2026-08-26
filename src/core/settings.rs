@@ -160,7 +160,7 @@ impl Default for Settings {
         Self {
             window_width: 980,
             window_height: 670,
-            font_size: 17,
+            font_size: 20,
             lang_id: "zh-cn".into(),
             api_source: "custom".into(),
             source_name_type: "alias".into(),
@@ -335,13 +335,22 @@ impl Settings {
 
     pub fn load() -> Self {
         let path = Self::path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(s) = serde_json::from_str::<Settings>(&raw) {
-                return s;
-            }
+        let mut s = if let Ok(raw) = fs::read_to_string(&path) {
+            serde_json::from_str::<Settings>(&raw).unwrap_or_default()
+        } else {
+            let s = Self::default();
+            s.save();
+            return s;
+        };
+        // Older defaults (16/17) were hard to read; migrate into the comfortable range.
+        let before = s.font_size;
+        if s.font_size > 0 && s.font_size < 18 {
+            s.font_size = 20;
         }
-        let s = Self::default();
-        s.save();
+        s.font_size = s.font_size.clamp(14, 32);
+        if s.font_size != before {
+            s.save();
+        }
         s
     }
 

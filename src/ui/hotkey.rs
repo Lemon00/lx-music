@@ -89,17 +89,25 @@ impl HotKeyManager {
 
         let state_c = state.clone();
         let id_map = self.global_ids.lock().clone();
-        glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
-            while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
-                if event.state != HotKeyState::Pressed {
-                    continue;
+        // Block off the GTK loop: wake the UI only when a hotkey actually fires.
+        let _ = std::thread::Builder::new()
+            .name("lx-hotkey".into())
+            .stack_size(crate::core::mem::WORKER_STACK)
+            .spawn(move || {
+                let rx = GlobalHotKeyEvent::receiver();
+                while let Ok(event) = rx.recv() {
+                    if event.state != HotKeyState::Pressed {
+                        continue;
+                    }
+                    let Some(name) = id_map.get(&event.id).cloned() else {
+                        continue;
+                    };
+                    let state = state_c.clone();
+                    let _ = glib::idle_add_once(move || {
+                        dispatch_action(&state, &name);
+                    });
                 }
-                if let Some(name) = id_map.get(&event.id) {
-                    dispatch_action(&state_c, name);
-                }
-            }
-            glib::ControlFlow::Continue
-        });
+            });
     }
 }
 

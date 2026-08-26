@@ -12,7 +12,7 @@ use crate::core::db::Db;
 use crate::source::js_engine::ScriptMeta;
 use crate::source::js_source::{JsSource, JsStatus};
 use crate::core::models::{
-    Board, LyricInfo, MusicInfo, OnlineSongList, SearchResult, Source, UserApiInfo,
+    Board, LyricInfo, MusicInfo, OnlineSongList, SearchResult, SongListTags, Source, UserApiInfo,
 };
 use crate::core::paths::{user_api_dir, user_api_path};
 use crate::core::settings::Settings;
@@ -274,9 +274,16 @@ impl SourceHub {
         self.js.pic(music).ok()
     }
 
-    pub fn song_lists(&self, source: Source, sort: &str) -> Vec<OnlineSongList> {
+    pub fn song_lists(&self, source: Source, sort: &str, tag_id: &str) -> Vec<OnlineSongList> {
         crate::source::builtin_songlist::supports(source)
-            .then(|| crate::source::builtin_songlist::song_lists(source, sort, 1).ok())
+            .then(|| crate::source::builtin_songlist::song_lists(source, sort, tag_id, 1).ok())
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub fn song_list_tags(&self, source: Source) -> SongListTags {
+        crate::source::builtin_songlist::supports(source)
+            .then(|| crate::source::builtin_songlist::song_list_tags(source).ok())
             .flatten()
             .unwrap_or_default()
     }

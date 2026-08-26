@@ -148,10 +148,28 @@ impl MusicInfo {
 
     /// Queue entries drop the SDK payload; meta is cached on the player instead.
     pub fn slim_for_queue(&self) -> Self {
-        Self {
-            meta: None,
-            ..self.clone()
+        if self.meta.is_none() {
+            // Already display-slim; still clone strings once for Arc storage.
+            return self.clone();
         }
+        Self {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            singer: self.singer.clone(),
+            album: self.album.clone(),
+            source: self.source,
+            interval: self.interval.clone(),
+            duration_ms: self.duration_ms,
+            pic_url: self.pic_url.clone(),
+            file_path: self.file_path.clone(),
+            song_id: self.song_id.clone(),
+            qualitys: self.qualitys.clone(),
+            meta: None,
+        }
+    }
+
+    pub fn is_display_slim(&self) -> bool {
+        self.meta.is_none()
     }
 
     pub fn interval_or(&self) -> String {
@@ -197,6 +215,25 @@ pub struct OnlineSongList {
     pub source: Source,
     pub play_count: String,
     pub total: u32,
+}
+
+/// One selectable songlist category / tag (desktop TagList item).
+#[derive(Debug, Clone)]
+pub struct SongListTag {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SongListTagGroup {
+    pub name: String,
+    pub tags: Vec<SongListTag>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SongListTags {
+    pub hot: Vec<SongListTag>,
+    pub groups: Vec<SongListTagGroup>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

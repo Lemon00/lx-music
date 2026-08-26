@@ -320,7 +320,7 @@ fn insert_lyrics(tag: &mut Tag, text: &str, description: &str) {
     tag.insert(item);
 }
 
-const MAX_COVER_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_COVER_BYTES: u64 = 1024 * 1024;
 
 fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     if Path::new(url).exists() {

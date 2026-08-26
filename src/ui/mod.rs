@@ -11,7 +11,7 @@ pub mod taskbar;
 
 use crate::core::models::{
     format_interval, Board, DownloadTask, MusicInfo, OnlineSongList, Page, Playlist, SearchType,
-    Source, LIST_DEFAULT, LIST_LOVE,
+    SongListTag, SongListTags, Source, LIST_DEFAULT, LIST_LOVE,
 };
 use crate::player::{import_local_dir, import_local_file, PlayerEvent};
 use crate::core::state::{list_label, AppState};
@@ -19,9 +19,9 @@ use bus::UiWake;
 use gtk::prelude::*;
 use gtk::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, Entry, FileDialog, GridView,
-    HeaderBar, Label, ListBox, ListBoxRow, ListItem, ListView, NoSelection, Orientation,
-    PolicyType, Revealer, Scale, ScrolledWindow, SignalListItemFactory, SingleSelection, Stack,
-    StringObject, ToggleButton, Window,
+    HeaderBar, Label, ListBox, ListBoxRow, ListItem, ListView, MenuButton, NoSelection, Orientation,
+    PolicyType, Popover, Revealer, Scale, ScrolledWindow, SignalListItemFactory, SingleSelection,
+    Stack, StringObject, ToggleButton, Window,
 };
 use pango::EllipsizeMode;
 use parking_lot::Mutex as SyncMutex;
@@ -255,14 +255,12 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
     root.append(&body);
 
     let playbar = build_playbar(&state, &window);
-    root.append(&playbar);
-
     let toast = Label::new(None);
     toast.add_css_class("lx-toast");
     toast.set_halign(Align::Start);
-    toast.set_margin_start(16);
-    toast.set_margin_bottom(4);
+    // Status line sits above the playbar (no overlay window / timer).
     root.append(&toast);
+    root.append(&playbar);
 
     let lyric_win: Rc<RefCell<Option<Window>>> = Rc::new(RefCell::new(None));
     let ui = Rc::new(MainUi {
@@ -388,8 +386,12 @@ fn page_frame() -> GtkBox {
 }
 
 fn sync_sidebar_nav(buttons: &Rc<RefCell<Vec<(Page, Button)>>>, page: Page) {
+    let nav_page = match page {
+        Page::SongListDetail => Page::SongList,
+        other => other,
+    };
     for (p, btn) in buttons.borrow().iter() {
-        if *p == page {
+        if *p == nav_page {
             btn.add_css_class("active");
         } else {
             btn.remove_css_class("active");
@@ -397,14 +399,18 @@ fn sync_sidebar_nav(buttons: &Rc<RefCell<Vec<(Page, Button)>>>, page: Page) {
     }
 }
 
+fn open_online_songlist(state: &Arc<AppState>, item: OnlineSongList, return_to: Page) {
+    *state.songlist_return_page.lock() = return_to;
+    *state.selected_songlist.lock() = Some(item.clone());
+    state.goto_page(Page::SongListDetail);
+    state.toast(format!("打开歌单: {}", item.name));
+}
+
 fn build_sidebar(state: &Arc<AppState>) -> (GtkBox, Rc<RefCell<Vec<(Page, Button)>>>) {
     let bar = GtkBox::new(Orientation::Vertical, 0);
     bar.add_css_class("lx-sidebar");
-    let logo = Label::new(Some("LX"));
-    logo.add_css_class("lx-logo");
-    bar.append(&logo);
 
-    let nav = GtkBox::new(Orientation::Vertical, 4);
+    let nav = GtkBox::new(Orientation::Vertical, 0);
     nav.add_css_class("lx-nav");
     let buttons = Rc::new(RefCell::new(Vec::new()));
     let items = [
@@ -465,6 +471,7 @@ fn build_toolbar(state: &Arc<AppState>, window: &ApplicationWindow) -> (GtkBox, 
     });
 
     let import = Button::with_label("导入本地");
+    import.add_css_class("lx-secondary");
     let state_i = state.clone();
     let win = window.clone();
     import.connect_clicked(move |_| {
@@ -563,6 +570,11 @@ fn build_search_page(state: &Arc<AppState>) -> GtkBox {
             let state = state.clone();
             btn.connect_clicked(move |_| {
                 *state.search_text.lock() = w.clone();
+                MAIN_UI.with(|slot| {
+                    if let Some(ui) = slot.borrow().as_ref() {
+                        ui.search_entry.set_text(&w);
+                    }
+                });
                 state.request_search();
             });
             words.append(&btn);
@@ -573,12 +585,17 @@ fn build_search_page(state: &Arc<AppState>) -> GtkBox {
 
     let (list_view, store, songs, list_id) = virtual_music_view(state);
     *list_id.borrow_mut() = LIST_DEFAULT.into();
-    let (songlist_view, songlist_store, songlist_items) = virtual_songlist_rows(state);
+    let (songlist_view, songlist_store, songlist_items) =
+        virtual_songlist_grid(state, Page::Search);
 
     let status = Label::new(None);
     status.add_css_class("lx-status");
     status.set_halign(Align::Start);
-    status.set_margin_start(4);
+    status.set_hexpand(true);
+    let status_row = GtkBox::new(Orientation::Horizontal, 8);
+    status_row.append(&status);
+    let play_all = make_play_all_button(state.clone(), songs.clone(), list_id.clone(), store.clone());
+    status_row.append(&play_all);
 
     let music_scroll = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
@@ -628,7 +645,7 @@ fn build_search_page(state: &Arc<AppState>) -> GtkBox {
     });
     refresh();
 
-    page.append(&status);
+    page.append(&status_row);
     page.append(&results);
     page
 }
@@ -660,7 +677,6 @@ fn refresh_search_view(
     if let Some(payload) = take_if_current(pending, gen) {
         match payload {
             SearchPayload::SongLists(lists) => {
-                *state.search_results.lock() = Arc::from([]);
                 if results.visible_child_name().as_deref() != Some("songlists") {
                     results.set_visible_child_name("songlists");
                 }
@@ -682,7 +698,6 @@ fn refresh_search_view(
                     results.set_visible_child_name("music");
                 }
                 if list.is_empty() {
-                    *state.search_results.lock() = Arc::from([]);
                     set_virtual_music_list(&state, store, songs, list_id, Arc::from([]), LIST_DEFAULT);
                     let tip = if let Some(err) = err {
                         format!("搜索失败（{source}）：{err}")
@@ -693,13 +708,12 @@ fn refresh_search_view(
                 } else {
                     let count = list.len();
                     let next = state.player.stash_and_slim(&list);
-                    *state.search_results.lock() = next.clone();
                     status.set_text(&format!("{count} 条结果"));
                     set_virtual_music_list(&state, store, songs, list_id, next, LIST_DEFAULT);
                 }
             }
         }
-        return;
+        // Fall through: a newer keyword/nonce may already be waiting.
     }
 
     let keyword = state.search_text.lock().clone();
@@ -707,7 +721,6 @@ fn refresh_search_view(
         *last_key.borrow_mut() = None;
         let _ = gen.fetch_add(1, Ordering::Relaxed);
         let _ = pending.lock().take();
-        *state.search_results.lock() = Arc::from([]);
         set_virtual_music_list(&state, store, songs, list_id, Arc::from([]), LIST_DEFAULT);
         set_online_songlists(songlist_store, songlist_items, Arc::from([]));
         if results.visible_child_name().as_deref() != Some("music") {
@@ -728,8 +741,10 @@ fn refresh_search_view(
     }
     *last_key.borrow_mut() = Some(key);
     let my_gen = gen.fetch_add(1, Ordering::Relaxed) + 1;
+    // Drop previous hits immediately so a same-length new search cannot leave stale rows.
+    set_virtual_music_list(&state, store, songs, list_id, Arc::from([]), LIST_DEFAULT);
+    set_online_songlists(songlist_store, songlist_items, Arc::from([]));
     if search_type == SearchType::SongList {
-        set_online_songlists(songlist_store, songlist_items, Arc::from([]));
         if results.visible_child_name().as_deref() != Some("songlists") {
             results.set_visible_child_name("songlists");
         }
@@ -784,6 +799,7 @@ fn virtual_music_view(
     let store_setup = store.clone();
     factory.connect_setup(move |_, obj| {
         let list_item = obj.downcast_ref::<ListItem>().expect("ListItem").clone();
+        list_item.set_activatable(true);
         let row = setup_music_row(
             &state_setup,
             songs_setup.clone(),
@@ -826,6 +842,35 @@ fn virtual_music_view(
     (view, store, songs, list_id)
 }
 
+fn play_all_from_virtual(
+    state: &Arc<AppState>,
+    songs: &Rc<RefCell<Arc<[MusicInfo]>>>,
+    list_id: &Rc<RefCell<String>>,
+    store: &gio::ListStore,
+) {
+    let list = songs.borrow().clone();
+    if list.is_empty() {
+        state.toast("列表为空，无法播放");
+        return;
+    }
+    state.play_from_list(&list_id.borrow(), list, 0);
+    refresh_music_list_store(store);
+}
+
+fn make_play_all_button(
+    state: Arc<AppState>,
+    songs: Rc<RefCell<Arc<[MusicInfo]>>>,
+    list_id: Rc<RefCell<String>>,
+    store: gio::ListStore,
+) -> Button {
+    let btn = Button::with_label("播放全部");
+    btn.add_css_class("suggested-action");
+    btn.connect_clicked(move |_| {
+        play_all_from_virtual(&state, &songs, &list_id, &store);
+    });
+    btn
+}
+
 fn reset_index_store(store: &gio::ListStore, new_n: u32) {
     let old_n = store.n_items();
     if old_n > 0 {
@@ -836,31 +881,6 @@ fn reset_index_store(store: &gio::ListStore, new_n: u32) {
             .map(|i| StringObject::new(&i.to_string()))
             .collect();
         store.splice(0, 0, &objects);
-    }
-}
-
-fn resize_index_store(store: &gio::ListStore, new_n: u32) {
-    let old_n = store.n_items();
-    if new_n == old_n {
-        if new_n > 0 {
-            store.items_changed(0, new_n, new_n);
-        }
-        return;
-    }
-    if new_n > old_n {
-        let extra: Vec<StringObject> = (old_n..new_n)
-            .map(|i| StringObject::new(&i.to_string()))
-            .collect();
-        store.splice(old_n, 0, &extra);
-        if old_n > 0 {
-            store.items_changed(0, old_n, old_n);
-        }
-        return;
-    }
-    let none: &[StringObject] = &[];
-    store.splice(new_n, old_n - new_n, none);
-    if new_n > 0 {
-        store.items_changed(0, new_n, new_n);
     }
 }
 
@@ -884,13 +904,14 @@ fn set_virtual_music_list(
     let stored = if next.is_empty() {
         next
     } else {
-        state.player.stash_and_slim(next.as_ref())
+        state.player.stash_and_slim_arc(next)
     };
     *songs.borrow_mut() = stored;
-    resize_index_store(store, new_n);
+    // Always rebuild index objects. Same-length searches reuse StringObject
+    // identities under resize_index_store, and GTK ListView may skip rebind —
+    // leaving the previous song titles on screen.
+    reset_index_store(store, new_n);
     if new_n == 0 {
-        crate::core::mem::trim_rss();
-    } else if new_n >= 100 {
         crate::core::mem::trim_rss();
     }
 }
@@ -917,6 +938,7 @@ fn bind_songlist_labels(root: &impl glib::object::IsA<gtk::Widget>, item: &Onlin
 
 fn virtual_songlist_grid(
     state: &Arc<AppState>,
+    return_to: Page,
 ) -> (
     GridView,
     gio::ListStore,
@@ -954,9 +976,7 @@ fn virtual_songlist_grid(
             card.connect_clicked(move |_| {
                 let index = li.position() as usize;
                 if let Some(item) = items_c.borrow().get(index).cloned() {
-                    *state_c.selected_songlist.lock() = Some(item.clone());
-                    state_c.goto_page(Page::SongListDetail);
-                    state_c.toast(format!("打开歌单: {}", item.name));
+                    open_online_songlist(&state_c, item, return_to);
                 }
             });
             list_item.set_child(Some(&card));
@@ -981,73 +1001,15 @@ fn virtual_songlist_grid(
     view.set_min_columns(2);
     view.set_vexpand(true);
     view.set_hexpand(true);
-    (view, store, items)
-}
-
-fn virtual_songlist_rows(
-    state: &Arc<AppState>,
-) -> (
-    ListView,
-    gio::ListStore,
-    Rc<RefCell<Arc<[OnlineSongList]>>>,
-) {
-    let items: Rc<RefCell<Arc<[OnlineSongList]>>> = Rc::new(RefCell::new(Arc::from([])));
-    let store = gio::ListStore::new::<StringObject>();
-    let factory = SignalListItemFactory::new();
-    factory.connect_setup({
+    {
         let items = items.clone();
         let state = state.clone();
-        move |_, obj| {
-            let list_item = obj.downcast_ref::<ListItem>().expect("ListItem").clone();
-            let row = GtkBox::new(Orientation::Horizontal, 12);
-            row.add_css_class("lx-row");
-            row.set_hexpand(true);
-            let meta = GtkBox::new(Orientation::Vertical, 2);
-            meta.set_hexpand(true);
-            let title = Label::new(None);
-            title.set_widget_name("title");
-            title.add_css_class("lx-row-title");
-            title.set_halign(Align::Start);
-            title.set_ellipsize(EllipsizeMode::End);
-            let sub = Label::new(None);
-            sub.set_widget_name("sub");
-            sub.add_css_class("lx-sub");
-            sub.set_halign(Align::Start);
-            meta.append(&title);
-            meta.append(&sub);
-            row.append(&meta);
-            let open = Button::with_label("打开");
-            let items_c = items.clone();
-            let state_c = state.clone();
-            let li = list_item.clone();
-            open.connect_clicked(move |_| {
-                let index = li.position() as usize;
-                if let Some(item) = items_c.borrow().get(index).cloned() {
-                    *state_c.selected_songlist.lock() = Some(item.clone());
-                    state_c.goto_page(Page::SongListDetail);
-                    state_c.toast(format!("打开歌单: {}", item.name));
-                }
-            });
-            row.append(&open);
-            list_item.set_child(Some(&row));
-        }
-    });
-    factory.connect_bind({
-        let items = items.clone();
-        move |_, obj| {
-            let item = obj.downcast_ref::<ListItem>().expect("ListItem");
-            let index = item.position() as usize;
-            let Some(list) = items.borrow().get(index).cloned() else {
-                return;
-            };
-            let Some(row) = item.child() else {
-                return;
-            };
-            bind_songlist_labels(&row, &list);
-        }
-    });
-    let view = ListView::new(Some(NoSelection::new(Some(store.clone()))), Some(factory));
-    view.set_vexpand(true);
+        view.connect_activate(move |_, pos| {
+            if let Some(item) = items.borrow().get(pos as usize).cloned() {
+                open_online_songlist(&state, item, return_to);
+            }
+        });
+    }
     (view, store, items)
 }
 
@@ -1073,8 +1035,8 @@ fn discovery_sources(_state: &Arc<AppState>) -> Vec<Source> {
 
 fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     let page = page_shell();
-    let bar = GtkBox::new(Orientation::Horizontal, 6);
-    bar.add_css_class("lx-chip-bar");
+    let source_bar = GtkBox::new(Orientation::Horizontal, 6);
+    source_bar.add_css_class("lx-chip-bar");
     let mut source_leader: Option<ToggleButton> = None;
     for src in discovery_sources(state) {
         let btn = ToggleButton::with_label(src.short());
@@ -1092,11 +1054,16 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
         btn.connect_toggled(move |b| {
             if b.is_active() {
                 *state.songlist_source.lock() = id.clone();
+                state.songlist_tag_id.lock().clear();
                 bus::emit(UiWake::Data);
             }
         });
-        bar.append(&btn);
+        source_bar.append(&btn);
     }
+    page.append(&source_bar);
+
+    let sort_bar = GtkBox::new(Orientation::Horizontal, 6);
+    sort_bar.add_css_class("lx-chip-bar");
     let mut sort_leader: Option<ToggleButton> = None;
     for (id, name) in [("new", "最新"), ("hot", "最热"), ("recommend", "推荐")] {
         let btn = ToggleButton::with_label(name);
@@ -1116,29 +1083,160 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                 bus::emit(UiWake::Data);
             }
         });
-        bar.append(&btn);
+        sort_bar.append(&btn);
     }
-    page.append(&bar);
+    page.append(&sort_bar);
+
+    // Hot tags + 「更多分类」popover (desktop TagList).
+    let tag_bar = GtkBox::new(Orientation::Horizontal, 6);
+    tag_bar.add_css_class("lx-chip-bar");
+    tag_bar.set_hexpand(true);
+    let tag_chips = GtkBox::new(Orientation::Horizontal, 6);
+    tag_chips.set_hexpand(true);
+    tag_bar.append(&tag_chips);
+    let more_btn = MenuButton::new();
+    more_btn.set_label("更多分类");
+    more_btn.add_css_class("lx-secondary");
+    let tag_popover = Popover::new();
+    let tag_popover_box = GtkBox::new(Orientation::Vertical, 8);
+    tag_popover_box.set_margin_top(8);
+    tag_popover_box.set_margin_bottom(8);
+    tag_popover_box.set_margin_start(10);
+    tag_popover_box.set_margin_end(10);
+    let tag_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .min_content_height(280)
+        .max_content_height(420)
+        .min_content_width(360)
+        .child(&tag_popover_box)
+        .build();
+    tag_popover.set_child(Some(&tag_scroll));
+    more_btn.set_popover(Some(&tag_popover));
+    tag_bar.append(&more_btn);
+    page.append(&tag_bar);
 
     let list_header = GtkBox::new(Orientation::Horizontal, 8);
-    let list_status = Label::new(Some("点击刷新加载歌单"));
+    let list_status = Label::new(Some("加载分类与歌单…"));
     list_status.add_css_class("lx-status");
     list_status.set_halign(Align::Start);
     list_status.set_hexpand(true);
     list_header.append(&list_status);
     let refresh_grid = Button::with_label("刷新");
+    refresh_grid.add_css_class("lx-secondary");
     list_header.append(&refresh_grid);
 
-    let (grid, grid_store, grid_items) = virtual_songlist_grid(state);
+    let (grid, grid_store, grid_items) = virtual_songlist_grid(state, Page::SongList);
     let state_g = state.clone();
     let grid_store_c = grid_store.clone();
     let grid_items_c = grid_items.clone();
     let list_status_c = list_status.clone();
-    let fetched_songlist = Rc::new(RefCell::new(None::<(String, String, u64)>));
+    let fetched_songlist = Rc::new(RefCell::new(None::<(String, String, String, u64)>));
     let fetched_songlist_c = fetched_songlist.clone();
+    let requested_songlist = Rc::new(RefCell::new(None::<(String, String, String, u64)>));
+    let cached_tags: Rc<RefCell<Option<(String, SongListTags)>>> = Rc::new(RefCell::new(None));
+    let last_tag_ui = Rc::new(RefCell::new((String::new(), String::new())));
+    let tags_requested_for = Rc::new(RefCell::new(None::<String>));
+    let tag_chips_c = tag_chips.clone();
+    let tag_popover_box_c = tag_popover_box.clone();
+    let tag_popover_c = tag_popover.clone();
     let grid_gen = Arc::new(AtomicU64::new(0));
     let grid_pending: Arc<SyncMutex<Option<(u64, (Source, Vec<OnlineSongList>))>>> =
         Arc::new(SyncMutex::new(None));
+    let tags_gen = Arc::new(AtomicU64::new(0));
+    let tags_pending: Arc<SyncMutex<Option<(u64, (String, SongListTags))>>> =
+        Arc::new(SyncMutex::new(None));
+
+    let select_tag: Rc<dyn Fn(String)> = Rc::new({
+        let state = state.clone();
+        move |id: String| {
+            *state.songlist_tag_id.lock() = id;
+            bus::emit(UiWake::Data);
+        }
+    });
+
+    let rebuild_tag_ui: Rc<dyn Fn(&SongListTags, &str)> = Rc::new({
+        let select_tag = select_tag.clone();
+        let tag_chips = tag_chips_c.clone();
+        let tag_popover_box = tag_popover_box_c.clone();
+        let tag_popover = tag_popover_c.clone();
+        move |tags: &SongListTags, selected: &str| {
+            while let Some(c) = tag_chips.first_child() {
+                tag_chips.remove(&c);
+            }
+            while let Some(c) = tag_popover_box.first_child() {
+                tag_popover_box.remove(&c);
+            }
+            let mut leader: Option<ToggleButton> = None;
+            let push_chip = |parent: &GtkBox,
+                             leader: &mut Option<ToggleButton>,
+                             tag: &SongListTag,
+                             selected: &str,
+                             select_tag: &Rc<dyn Fn(String)>| {
+                let btn = ToggleButton::with_label(&tag.name);
+                btn.add_css_class("lx-tab");
+                if let Some(ref l) = leader {
+                    btn.set_group(Some(l));
+                } else {
+                    *leader = Some(btn.clone());
+                }
+                if tag.id == selected {
+                    btn.set_active(true);
+                }
+                let select_tag = select_tag.clone();
+                let id = tag.id.clone();
+                btn.connect_toggled(move |b| {
+                    if b.is_active() {
+                        select_tag(id.clone());
+                    }
+                });
+                parent.append(&btn);
+            };
+            let default = SongListTag {
+                id: String::new(),
+                name: "默认".into(),
+            };
+            push_chip(&tag_chips, &mut leader, &default, selected, &select_tag);
+            for tag in tags.hot.iter().take(10) {
+                push_chip(&tag_chips, &mut leader, tag, selected, &select_tag);
+            }
+
+            let add_group = |title: &str, list: &[SongListTag]| {
+                if list.is_empty() {
+                    return;
+                }
+                let title_l = Label::new(Some(title));
+                title_l.add_css_class("lx-section-title");
+                title_l.set_halign(Align::Start);
+                tag_popover_box.append(&title_l);
+                let mut row = GtkBox::new(Orientation::Horizontal, 6);
+                for (i, tag) in list.iter().enumerate() {
+                    if i > 0 && i % 6 == 0 {
+                        tag_popover_box.append(&row);
+                        row = GtkBox::new(Orientation::Horizontal, 6);
+                    }
+                    let btn = Button::with_label(&tag.name);
+                    btn.add_css_class("lx-tab");
+                    let select_tag = select_tag.clone();
+                    let id = tag.id.clone();
+                    let popover = tag_popover.clone();
+                    btn.connect_clicked(move |_| {
+                        select_tag(id.clone());
+                        popover.popdown();
+                    });
+                    row.append(&btn);
+                }
+                tag_popover_box.append(&row);
+            };
+            if !tags.hot.is_empty() {
+                add_group("热门标签", &tags.hot);
+            }
+            for group in &tags.groups {
+                add_group(&group.name, &group.tags);
+            }
+        }
+    });
+
     let fetch_songlists: Rc<dyn Fn()> = Rc::new({
         let state_g = state_g.clone();
         let grid_gen = grid_gen.clone();
@@ -1149,6 +1247,7 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
             let current = (
                 state_g.songlist_source.lock().clone(),
                 state_g.songlist_sort.lock().clone(),
+                state_g.songlist_tag_id.lock().clone(),
                 state_g.source_epoch.load(Ordering::Relaxed),
             );
             let my_gen = grid_gen.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1161,37 +1260,120 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                 UiWake::Data,
                 move || {
                     let source = Source::from_id(&current.0);
-                    let lists = state_w.sources.song_lists(source, &current.1);
+                    let lists = state_w.sources.song_lists(source, &current.1, &current.2);
                     (source, lists)
+                },
+            );
+        }
+    });
+    let fetch_tags: Rc<dyn Fn()> = Rc::new({
+        let state_g = state_g.clone();
+        let tags_gen = tags_gen.clone();
+        let tags_pending = tags_pending.clone();
+        move || {
+            let source_id = state_g.songlist_source.lock().clone();
+            let my_gen = tags_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            let state_w = state_g.clone();
+            spawn_fetch(
+                "lx-songlist-tags",
+                &tags_gen,
+                my_gen,
+                &tags_pending,
+                UiWake::Data,
+                move || {
+                    let source = Source::from_id(&source_id);
+                    let tags = state_w.sources.song_list_tags(source);
+                    (source_id, tags)
                 },
             );
         }
     });
     refresh_grid.connect_clicked({
         let fetch = fetch_songlists.clone();
-        move |_| fetch()
+        let fetch_tags = fetch_tags.clone();
+        let cached_tags = cached_tags.clone();
+        let tags_requested_for = tags_requested_for.clone();
+        let requested_songlist = requested_songlist.clone();
+        let state = state.clone();
+        move |_| {
+            *cached_tags.borrow_mut() = None;
+            *tags_requested_for.borrow_mut() = None;
+            *requested_songlist.borrow_mut() = None;
+            state.songlist_tag_id.lock().clear();
+            fetch_tags();
+            fetch();
+        }
     });
-    bind_page_refresh(&page, &[Page::SongList, Page::SongListDetail], move || {
-        if !matches!(*state_g.page.lock(), Page::SongList | Page::SongListDetail) {
-            return;
-        }
-        let current = (
-            state_g.songlist_source.lock().clone(),
-            state_g.songlist_sort.lock().clone(),
-            state_g.source_epoch.load(Ordering::Relaxed),
-        );
-        if let Some((source, lists)) = take_if_current(&grid_pending, &grid_gen) {
-            let count = apply_songlist_grid(&grid_store_c, &grid_items_c, lists);
-            list_status_c.set_text(&songlist_status_text(source, count));
-            *fetched_songlist_c.borrow_mut() = Some(current.clone());
-        }
-        if *fetched_songlist_c.borrow() != Some(current) {
-            apply_songlist_grid(&grid_store_c, &grid_items_c, Vec::new());
-            list_status_c.set_text(if fetched_songlist_c.borrow().is_none() {
-                "点击刷新加载歌单"
+    bind_page_refresh(&page, &[Page::SongList, Page::SongListDetail], {
+        let fetch_songlists = fetch_songlists.clone();
+        let fetch_tags = fetch_tags.clone();
+        let rebuild_tag_ui = rebuild_tag_ui.clone();
+        let cached_tags = cached_tags.clone();
+        let last_tag_ui = last_tag_ui.clone();
+        let tags_requested_for = tags_requested_for.clone();
+        let requested_songlist = requested_songlist.clone();
+        move || {
+            if !matches!(*state_g.page.lock(), Page::SongList | Page::SongListDetail) {
+                return;
+            }
+            let source_id = state_g.songlist_source.lock().clone();
+            let selected_tag = state_g.songlist_tag_id.lock().clone();
+            if let Some((sid, tags)) = take_if_current(&tags_pending, &tags_gen) {
+                let sel = if sid == source_id {
+                    selected_tag.as_str()
+                } else {
+                    ""
+                };
+                rebuild_tag_ui(&tags, sel);
+                *last_tag_ui.borrow_mut() = (sid.clone(), sel.to_string());
+                *tags_requested_for.borrow_mut() = Some(sid.clone());
+                *cached_tags.borrow_mut() = Some((sid, tags));
             } else {
-                "已切换筛选，点击刷新"
-            });
+                let need_tags = cached_tags
+                    .borrow()
+                    .as_ref()
+                    .map(|(s, _)| s.as_str() != source_id)
+                    .unwrap_or(true);
+                if need_tags {
+                    if tags_requested_for.borrow().as_deref() != Some(source_id.as_str()) {
+                        *tags_requested_for.borrow_mut() = Some(source_id.clone());
+                        fetch_tags();
+                    }
+                } else {
+                    let want = (source_id.clone(), selected_tag.clone());
+                    if *last_tag_ui.borrow() != want {
+                        if let Some((_, tags)) = cached_tags.borrow().clone() {
+                            rebuild_tag_ui(&tags, &selected_tag);
+                            *last_tag_ui.borrow_mut() = want;
+                        }
+                    }
+                }
+            }
+            let current = (
+                state_g.songlist_source.lock().clone(),
+                state_g.songlist_sort.lock().clone(),
+                state_g.songlist_tag_id.lock().clone(),
+                state_g.source_epoch.load(Ordering::Relaxed),
+            );
+            if let Some((source, lists)) = take_if_current(&grid_pending, &grid_gen) {
+                let count = apply_songlist_grid(&grid_store_c, &grid_items_c, lists);
+                let tag_hint = if current.2.is_empty() {
+                    String::new()
+                } else {
+                    " · 已按分类筛选".into()
+                };
+                list_status_c.set_text(&format!("{}{tag_hint}", songlist_status_text(source, count)));
+                *fetched_songlist_c.borrow_mut() = Some(current.clone());
+                *requested_songlist.borrow_mut() = Some(current.clone());
+            }
+            if *fetched_songlist_c.borrow() != Some(current.clone()) {
+                apply_songlist_grid(&grid_store_c, &grid_items_c, Vec::new());
+                list_status_c.set_text("加载中…");
+                if *requested_songlist.borrow() != Some(current.clone()) {
+                    *requested_songlist.borrow_mut() = Some(current);
+                    fetch_songlists();
+                }
+            }
         }
     });
     let scroll = ScrolledWindow::builder()
@@ -1203,11 +1385,35 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     // Detail songs stay in the ListView template; coming back only rebinds labels.
     let (detail, detail_store, detail_songs, detail_list_id) = virtual_music_view(state);
     let detail_header = GtkBox::new(Orientation::Horizontal, 8);
-    let back = Button::with_label("← 返回歌单列表");
+    let back = Button::with_label("← 返回");
     let state_back = state.clone();
+    let detail_store_back = detail_store.clone();
+    let detail_songs_back = detail_songs.clone();
+    let detail_list_id_back = detail_list_id.clone();
+    let last_detail: Rc<RefCell<Option<(Option<String>, u64)>>> = Rc::new(RefCell::new(None));
+    let last_detail_back = last_detail.clone();
+    let detail_gen = Arc::new(AtomicU64::new(0));
+    let detail_gen_back = detail_gen.clone();
+    let detail_pending: Arc<SyncMutex<Option<(u64, (String, String, Vec<MusicInfo>))>>> =
+        Arc::new(SyncMutex::new(None));
+    let detail_pending_back = detail_pending.clone();
+
     back.connect_clicked(move |_| {
-        state_back.goto_page(Page::SongList);
+        // Cancel in-flight detail load and drop stale tracks so the next open is clean.
+        let _ = detail_gen_back.fetch_add(1, Ordering::Relaxed);
+        let _ = detail_pending_back.lock().take();
+        *last_detail_back.borrow_mut() = None;
+        set_virtual_music_list(
+            &state_back,
+            &detail_store_back,
+            &detail_songs_back,
+            &detail_list_id_back,
+            Arc::from([]),
+            "",
+        );
         *state_back.selected_songlist.lock() = None;
+        let return_to = *state_back.songlist_return_page.lock();
+        state_back.goto_page(return_to);
     });
     detail_header.append(&back);
     let detail_status = Label::new(None);
@@ -1215,6 +1421,12 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     detail_status.set_halign(Align::Start);
     detail_status.set_hexpand(true);
     detail_header.append(&detail_status);
+    detail_header.append(&make_play_all_button(
+        state.clone(),
+        detail_songs.clone(),
+        detail_list_id.clone(),
+        detail_store.clone(),
+    ));
 
     let detail_scroll = ScrolledWindow::builder()
         .vexpand(true)
@@ -1240,11 +1452,7 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     let detail_list_id_c = detail_list_id.clone();
     let body_c = body.clone();
     let detail_status_c = detail_status.clone();
-    let last_detail: Rc<RefCell<Option<(Option<String>, u64)>>> = Rc::new(RefCell::new(None));
     let last_detail_c = last_detail.clone();
-    let detail_gen = Arc::new(AtomicU64::new(0));
-    let detail_pending: Arc<SyncMutex<Option<(u64, (String, String, Vec<MusicInfo>))>>> =
-        Arc::new(SyncMutex::new(None));
     bind_page_refresh(&page, &[Page::SongList, Page::SongListDetail], move || {
         if !matches!(*state_d.page.lock(), Page::SongList | Page::SongListDetail) {
             return;
@@ -1281,6 +1489,15 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
             return;
         }
         *last_detail_c.borrow_mut() = Some(current);
+        // Drop previous playlist immediately so the UI never shows the last songlist.
+        set_virtual_music_list(
+            &state_d,
+            &detail_store_c,
+            &detail_songs_c,
+            &detail_list_id_c,
+            Arc::from([]),
+            "",
+        );
         if let Some(list) = state_d.selected_songlist.lock().clone() {
             detail_status_c.set_text(&format!("加载中 · {} · {}", list.name, list.author));
             let my_gen = detail_gen.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1298,14 +1515,6 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
             );
         } else {
             detail_status_c.set_text("请选择一个歌单");
-            set_virtual_music_list(
-                &state_d,
-                &detail_store_c,
-                &detail_songs_c,
-                &detail_list_id_c,
-                Arc::from([]),
-                "",
-            );
         }
     });
     page
@@ -1357,7 +1566,6 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
     let left = GtkBox::new(Orientation::Vertical, 8);
     left.add_css_class("lx-subnav");
     left.add_css_class("lx-board-nav");
-    left.set_width_request(240);
     left.set_vexpand(true);
     left.set_hexpand(false);
     let board_hint = Label::new(Some("点击刷新加载榜单"));
@@ -1505,11 +1713,18 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
 
     // Songs appear only after the user clicks a board on the left.
     let (right, right_store, right_songs, right_list_id) = virtual_music_view(state);
+    let right_header = GtkBox::new(Orientation::Horizontal, 8);
     let right_status = Label::new(Some("请选择左侧榜单"));
     right_status.add_css_class("lx-status");
     right_status.set_halign(Align::Start);
-    right_status.set_margin_start(12);
-    right_status.set_margin_top(8);
+    right_status.set_hexpand(true);
+    right_header.append(&right_status);
+    right_header.append(&make_play_all_button(
+        state.clone(),
+        right_songs.clone(),
+        right_list_id.clone(),
+        right_store.clone(),
+    ));
     let state_r = state.clone();
     let right_store_c = right_store.clone();
     let right_songs_c = right_songs.clone();
@@ -1589,7 +1804,7 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
     let right_box = GtkBox::new(Orientation::Vertical, 0);
     right_box.set_hexpand(true);
     right_box.set_vexpand(true);
-    right_box.append(&right_status);
+    right_box.append(&right_header);
     let scroll = ScrolledWindow::builder()
         .hexpand(true)
         .vexpand(true)
@@ -1609,7 +1824,6 @@ fn build_list_page(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox 
 
     let left = GtkBox::new(Orientation::Vertical, 8);
     left.add_css_class("lx-subnav");
-    left.set_width_request(200);
     let add = Button::with_label("新建列表");
     add.add_css_class("suggested-action");
     add.set_halign(Align::Fill);
@@ -1636,10 +1850,16 @@ fn build_list_page(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox 
     let right = GtkBox::new(Orientation::Vertical, 10);
     right.set_hexpand(true);
     right.set_vexpand(true);
-    right.set_margin_start(12);
+    let (songs, song_store, visible_songs, visible_list_id) = virtual_music_view(&state_l);
     let actions = GtkBox::new(Orientation::Horizontal, 6);
+    actions.append(&make_play_all_button(
+        state.clone(),
+        visible_songs.clone(),
+        visible_list_id.clone(),
+        song_store.clone(),
+    ));
     let import = Button::with_label("导入文件夹");
-    import.add_css_class("suggested-action");
+    import.add_css_class("lx-secondary");
     let state_i = state.clone();
     let win = window.clone();
     import.connect_clicked(move |_| {
@@ -1648,7 +1868,6 @@ fn build_list_page(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox 
     actions.append(&import);
     right.append(&actions);
 
-    let (songs, song_store, visible_songs, visible_list_id) = virtual_music_view(&state_l);
     let scroll = ScrolledWindow::builder()
         .hexpand(true)
         .vexpand(true)
@@ -2011,7 +2230,7 @@ pub(crate) fn show_dislike_list(window: &ApplicationWindow, state: &Arc<AppState
 }
 
 fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
-    let outer = GtkBox::new(Orientation::Vertical, 6);
+    let outer = GtkBox::new(Orientation::Vertical, 0);
     outer.add_css_class("lx-playbar");
 
     let progress = Scale::with_range(Orientation::Horizontal, 0.0, 1.0, 0.001);
@@ -2036,7 +2255,7 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     });
     outer.append(&progress);
 
-    let bar = GtkBox::new(Orientation::Horizontal, 12);
+    let bar = GtkBox::new(Orientation::Horizontal, 10);
     bar.add_css_class("lx-playbar-controls");
     bar.set_hexpand(true);
 
@@ -2127,21 +2346,23 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     let cover_c = cover.clone();
     let mode_c = mode.clone();
     let seeking_tick = seeking.clone();
-    let last_playbar = Rc::new(RefCell::new(String::new()));
+    let last_playbar_meta = Rc::new(RefCell::new(String::new()));
+    let last_play_icon = Rc::new(RefCell::new(String::new()));
     let last_music_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let cached_cover: Rc<RefCell<String>> = Rc::new(RefCell::new("LX".into()));
-    let paint = {
+    let cached_queue_len = Rc::new(RefCell::new(1usize));
+    let paint_meta = {
         let state_tick = state_tick.clone();
         let title_c = title_c.clone();
         let status_c = status_c.clone();
-        let progress_c = progress_c.clone();
         let play_c = play_c.clone();
         let cover_c = cover_c.clone();
         let mode_c = mode_c.clone();
-        let seeking_tick = seeking_tick.clone();
-        let last_playbar = last_playbar.clone();
+        let last_playbar_meta = last_playbar_meta.clone();
+        let last_play_icon = last_play_icon.clone();
         let last_music_id = last_music_id.clone();
         let cached_cover = cached_cover.clone();
+        let cached_queue_len = cached_queue_len.clone();
         Rc::new(move || {
             let playing = state_tick.player.is_playing();
             let mode_icon = state_tick.player.mode().icon();
@@ -2150,16 +2371,15 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
                 title = m.display_title();
                 let id = m.id.clone();
                 if last_music_id.borrow().as_deref() != Some(id.as_str()) {
-                    let next = if let Some(pic) = state_tick.sources.pic(&m) {
-                        let short = pic.chars().take(8).collect::<String>();
-                        format!("♪{short}")
-                    } else if let Some(p) = m.pic_url.as_deref() {
-                        if p.is_empty() { "LX".into() } else { "封面".into() }
+                    // Never call sources.pic() here — that can block the UI thread on HTTP.
+                    let next = if m.pic_url.as_deref().is_some_and(|p| !p.is_empty()) {
+                        String::from("封面")
                     } else {
-                        "LX".into()
+                        String::from("LX")
                     };
                     *cached_cover.borrow_mut() = next.clone();
                     *last_music_id.borrow_mut() = Some(id);
+                    *cached_queue_len.borrow_mut() = state_tick.player.queue_len().max(1);
                     next
                 } else {
                     cached_cover.borrow().clone()
@@ -2168,35 +2388,82 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
                 if last_music_id.borrow().is_some() {
                     *cached_cover.borrow_mut() = "LX".into();
                     *last_music_id.borrow_mut() = None;
+                    *cached_queue_len.borrow_mut() = 1;
                 }
                 cached_cover.borrow().clone()
             };
+            let qlen = *cached_queue_len.borrow();
             let status = format!(
                 "{}  {} / {}  #{}/{}",
                 state_tick.player.status(),
                 format_interval(state_tick.player.position_ms()),
                 format_interval(state_tick.player.duration_ms()),
                 state_tick.player.index() + 1,
-                state_tick.player.queue().len().max(1),
+                qlen,
             );
-            let progress = state_tick.player.progress();
             let play_icon = if playing {
                 "media-playback-pause-symbolic"
             } else {
                 "media-playback-start-symbolic"
             };
-            let signature = format!("{mode_icon}\n{title}\n{cover}\n{status}\n{progress:.4}\n{play_icon}");
-            if *last_playbar.borrow() != signature {
+            let meta = format!("{mode_icon}\n{title}\n{cover}\n{status}");
+            if *last_playbar_meta.borrow() != meta {
                 mode_c.set_icon_name(mode_icon);
                 title_c.set_text(&title);
                 cover_c.set_text(&cover);
                 status_c.set_text(&status);
-                if !*seeking_tick.borrow() {
-                    progress_c.set_value(progress);
-                }
-                play_c.set_icon_name(play_icon);
-                *last_playbar.borrow_mut() = signature;
+                *last_playbar_meta.borrow_mut() = meta;
             }
+            if *last_play_icon.borrow() != play_icon {
+                play_c.set_icon_name(play_icon);
+                *last_play_icon.borrow_mut() = play_icon.into();
+            }
+        }) as Rc<dyn Fn()>
+    };
+    let paint_progress = {
+        let state_tick = state_tick.clone();
+        let status_c = status_c.clone();
+        let progress_c = progress_c.clone();
+        let seeking_tick = seeking_tick.clone();
+        let last_playbar_meta = last_playbar_meta.clone();
+        let cached_queue_len = cached_queue_len.clone();
+        let last_music_id = last_music_id.clone();
+        Rc::new(move || {
+            let progress = state_tick.player.progress();
+            if !*seeking_tick.borrow() {
+                progress_c.set_value(progress);
+            }
+            // Refresh time text cheaply without rebuilding title/cover.
+            if last_music_id.borrow().is_some() {
+                let status = format!(
+                    "{}  {} / {}  #{}/{}",
+                    state_tick.player.status(),
+                    format_interval(state_tick.player.position_ms()),
+                    format_interval(state_tick.player.duration_ms()),
+                    state_tick.player.index() + 1,
+                    *cached_queue_len.borrow(),
+                );
+                // Keep meta cache coherent if status line is part of it.
+                let mut meta = last_playbar_meta.borrow_mut();
+                if let Some(pos) = meta.rfind('\n') {
+                    let prefix = meta[..=pos].to_string();
+                    let next = format!("{prefix}{status}");
+                    if *meta != next {
+                        status_c.set_text(&status);
+                        *meta = next;
+                    }
+                } else {
+                    status_c.set_text(&status);
+                }
+            }
+        }) as Rc<dyn Fn()>
+    };
+    let paint = {
+        let paint_meta = paint_meta.clone();
+        let paint_progress = paint_progress.clone();
+        Rc::new(move || {
+            paint_meta();
+            paint_progress();
         }) as Rc<dyn Fn()>
     };
     paint();
@@ -2211,16 +2478,18 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     };
     let start_progress = {
         let progress_src = progress_src.clone();
-        let paint = paint.clone();
+        let paint_progress = paint_progress.clone();
+        let paint_meta = paint_meta.clone();
         let state_tick = state_tick.clone();
         Rc::new(move || {
             if progress_src.borrow().is_some() {
                 return;
             }
-            let paint = paint.clone();
+            let paint_progress = paint_progress.clone();
+            let paint_meta = paint_meta.clone();
             let state_tick = state_tick.clone();
             let progress_src_c = progress_src.clone();
-            let id = glib::timeout_add_local(std::time::Duration::from_millis(400), move || {
+            let id = glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
                 state_tick.player.maybe_auto_next();
                 let timeout = state_tick.settings.lock().play_timeout_minutes;
                 if timeout > 0
@@ -2230,12 +2499,14 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
                     state_tick.player.stop();
                     state_tick.toast("播放已按超时设置停止");
                     *progress_src_c.borrow_mut() = None;
-                    paint();
+                    paint_meta();
+                    paint_progress();
                     return glib::ControlFlow::Break;
                 }
-                paint();
+                paint_progress();
                 if !state_tick.player.is_playing() {
                     *progress_src_c.borrow_mut() = None;
+                    paint_meta();
                     return glib::ControlFlow::Break;
                 }
                 glib::ControlFlow::Continue
@@ -2401,6 +2672,7 @@ fn setup_music_row(
         let state = state.clone();
         let songs = songs.clone();
         let list_id = list_id.clone();
+        let list_item = list_item.clone();
         rm.connect_clicked(move |_| {
             let index = list_item.position() as usize;
             let id = songs
@@ -2418,10 +2690,82 @@ fn setup_music_row(
     actions.append(&dl);
     actions.append(&rm);
     row.append(&actions);
+
+    // Double-click anywhere on the row (labels/meta) to play. Buttons keep their own clicks.
+    {
+        let state = state.clone();
+        let songs = songs.clone();
+        let list_id = list_id.clone();
+        let list_item = list_item.clone();
+        let store = store.clone();
+        let click = gtk::GestureClick::new();
+        click.set_button(1);
+        click.connect_pressed(move |gesture, n_press, _x, _y| {
+            if n_press != 2 {
+                return;
+            }
+            let index = list_item.position() as usize;
+            let list = songs.borrow().clone();
+            if index < list.len() {
+                state.play_from_list(&list_id.borrow(), list, index);
+                refresh_music_list_store(&store);
+            }
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+        });
+        row.add_controller(click);
+    }
+
+    unsafe {
+        row.set_data(
+            "lx-parts",
+            MusicRowParts {
+                idx,
+                title,
+                singer,
+                badge,
+                dur,
+                love,
+                actions,
+            },
+        );
+    }
     row
 }
 
 fn bind_music_row(row: &GtkBox, state: &Arc<AppState>, index: usize, music: &MusicInfo) {
+    let (show_source, show_actions) = {
+        let s = state.settings.lock();
+        (s.list_is_show_source, s.list_action_buttons)
+    };
+    if let Some(parts) = unsafe {
+        row.data::<MusicRowParts>("lx-parts")
+            .map(|ptr| ptr.as_ref())
+    } {
+        parts.idx.set_text(&format!("{:02}", index + 1));
+        parts.title.set_text(&music.name);
+        parts.singer.set_text(&music.singer);
+        parts.badge.set_text(music.source.short());
+        parts.badge.set_visible(show_source);
+        parts.dur.set_text(&music.interval_or());
+        if state.player.current_id_eq(&music.id) {
+            row.add_css_class("active");
+        } else {
+            row.remove_css_class("active");
+        }
+        parts.love.set_label(if state.db.is_loved(&music.id) {
+            "已收藏"
+        } else {
+            "收藏"
+        });
+        let mut child = parts.actions.first_child().and_then(|play| play.next_sibling());
+        while let Some(cur) = child {
+            let next = cur.next_sibling();
+            cur.set_visible(show_actions);
+            child = next;
+        }
+        return;
+    }
+    // Fallback for rows built without cached parts.
     if let Some(idx) = named_widget::<Label>(row, "idx") {
         idx.set_text(&format!("{:02}", index + 1));
     }
@@ -2433,7 +2777,7 @@ fn bind_music_row(row: &GtkBox, state: &Arc<AppState>, index: usize, music: &Mus
     }
     if let Some(badge) = named_widget::<Label>(row, "badge") {
         badge.set_text(music.source.short());
-        badge.set_visible(state.settings.lock().list_is_show_source);
+        badge.set_visible(show_source);
     }
     if let Some(dur) = named_widget::<Label>(row, "dur") {
         dur.set_text(&music.interval_or());
@@ -2451,15 +2795,24 @@ fn bind_music_row(row: &GtkBox, state: &Arc<AppState>, index: usize, music: &Mus
         });
     }
     if let Some(actions) = named_widget::<GtkBox>(row, "actions") {
-        // Play is always visible; love / download / remove follow list_action_buttons.
-        let show = state.settings.lock().list_action_buttons;
         let mut child = actions.first_child().and_then(|play| play.next_sibling());
         while let Some(cur) = child {
             let next = cur.next_sibling();
-            cur.set_visible(show);
+            cur.set_visible(show_actions);
             child = next;
         }
     }
+}
+
+#[derive(Clone)]
+struct MusicRowParts {
+    idx: Label,
+    title: Label,
+    singer: Label,
+    badge: Label,
+    dur: Label,
+    love: Button,
+    actions: GtkBox,
 }
 
 fn pick_local_files(window: &ApplicationWindow, state: Arc<AppState>) {

@@ -6,8 +6,9 @@ use crate::core::settings::Settings;
 use crate::source::SourceHub;
 use crate::ui::bus::UiWake;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 pub struct AppState {
     pub db: Arc<Db>,
@@ -22,12 +23,13 @@ pub struct AppState {
     pub search_text: Mutex<String>,
     /// Bumped when the user explicitly requests a search (toolbar, Enter, hot word).
     pub search_nonce: AtomicU64,
-    /// Latest music search hits backing the virtualized ListView.
-    /// Shared via `Arc` so list rows do not each clone the full result set.
-    pub search_results: Mutex<Arc<[MusicInfo]>>,
     pub songlist_source: Mutex<String>,
     pub songlist_sort: Mutex<String>,
+    /// Empty = desktop「默认」; otherwise platform tag id / NetEase cat name.
+    pub songlist_tag_id: Mutex<String>,
     pub selected_songlist: Mutex<Option<OnlineSongList>>,
+    /// Where 「返回」from songlist detail should go (`Search` or `SongList`).
+    pub songlist_return_page: Mutex<Page>,
     pub board_source: Mutex<String>,
     pub selected_board_id: Mutex<String>,
     pub download_tab: Mutex<String>,
@@ -36,6 +38,10 @@ pub struct AppState {
     pub source_epoch: AtomicU64,
     /// Bumped when settings UI should rebuild in place.
     pub settings_ui_epoch: AtomicU64,
+    /// Coalesce frequent settings writes onto a short delay.
+    persist_scheduled: AtomicBool,
+    persist_dirty: AtomicBool,
+    self_weak: Weak<AppState>,
     download_worker: Mutex<Option<DownloadWorker>>,
 }
 
@@ -55,12 +61,13 @@ impl AppState {
         if settings.is_mute {
             player.toggle_mute();
         }
-        Ok(Arc::new(Self {
+        Ok(Arc::new_cyclic(|weak| Self {
             current_list_id: Mutex::new(settings.last_list_id.clone()),
             search_source: Mutex::new(settings.last_search_source.clone()),
             search_type: Mutex::new(settings.last_search_type.clone()),
             songlist_source: Mutex::new(settings.last_songlist_source.clone()),
             songlist_sort: Mutex::new(settings.last_songlist_sort.clone()),
+            songlist_tag_id: Mutex::new(String::new()),
             board_source: Mutex::new(settings.last_leaderboard_source.clone()),
             selected_board_id: Mutex::new(settings.last_leaderboard_id.clone()),
             db,
@@ -71,12 +78,15 @@ impl AppState {
             setting_tab: Mutex::new(SettingTab::Basic),
             search_text: Mutex::new(String::new()),
             search_nonce: AtomicU64::new(0),
-            search_results: Mutex::new(Arc::from([])),
             selected_songlist: Mutex::new(None),
+            songlist_return_page: Mutex::new(Page::SongList),
             download_tab: Mutex::new("all".into()),
             toast: Mutex::new(String::new()),
             source_epoch: AtomicU64::new(0),
             settings_ui_epoch: AtomicU64::new(0),
+            persist_scheduled: AtomicBool::new(false),
+            persist_dirty: AtomicBool::new(false),
+            self_weak: weak.clone(),
             download_worker: Mutex::new(None),
         }))
     }
@@ -134,6 +144,39 @@ impl AppState {
     }
 
     pub fn persist(&self) {
+        self.persist_dirty.store(true, Ordering::Release);
+        if self
+            .persist_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let weak = self.self_weak.clone();
+        let _ = std::thread::Builder::new()
+            .name("lx-persist".into())
+            .stack_size(crate::core::mem::WORKER_STACK)
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                if let Some(state) = weak.upgrade() {
+                    state.persist_scheduled.store(false, Ordering::Release);
+                    if state.persist_dirty.swap(false, Ordering::AcqRel) {
+                        state.flush_settings();
+                    }
+                    if state.persist_dirty.load(Ordering::Acquire) {
+                        state.persist();
+                    }
+                }
+            });
+    }
+
+    pub fn persist_now(&self) {
+        self.persist_scheduled.store(false, Ordering::Release);
+        self.persist_dirty.store(false, Ordering::Release);
+        self.flush_settings();
+    }
+
+    fn flush_settings(&self) {
         let mut s = self.settings.lock();
         s.volume = self.player.volume();
         s.playback_rate = self.player.playback_rate();

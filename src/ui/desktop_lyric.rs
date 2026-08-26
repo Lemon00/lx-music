@@ -7,7 +7,7 @@ use cairo::{Context, FontSlant, FontWeight};
 use gdk4::prelude::*;
 use gtk::prelude::*;
 use gtk::{DrawingArea, EventControllerMotion, GestureClick, Window};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -84,41 +84,68 @@ pub fn open(state: &Arc<AppState>) -> Window {
     let win_tick = win.clone();
     let last_chrome = Rc::new(RefCell::new(String::new()));
     let last_draw = Rc::new(RefCell::new(0u64));
-    glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
-        if !state_tick.settings.lock().desktop_lyric_enable {
+    let idle_ticks = Rc::new(Cell::new(0u32));
+    glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+        let enable = state_tick.settings.lock().desktop_lyric_enable;
+        if !enable {
             return glib::ControlFlow::Break;
         }
         let playing = state_tick.player.is_playing();
-        let settings = state_tick.settings.lock();
-        if !playing && settings.audio_visualization {
+        let (
+            opacity,
+            always_on_top,
+            always_on_top_loop,
+            lock_screen,
+            pause_hide,
+            audio_viz,
+        ) = {
+            let s = state_tick.settings.lock();
+            (
+                s.desktop_lyric_opacity,
+                s.desktop_lyric_always_on_top,
+                s.desktop_lyric_always_on_top_loop,
+                s.desktop_lyric_lock_screen,
+                s.desktop_lyric_pause_hide,
+                s.audio_visualization,
+            )
+        };
+        // When paused without visualization, wake less often.
+        if !playing && !audio_viz {
+            let n = idle_ticks.get().saturating_add(1);
+            idle_ticks.set(n);
+            if n % 4 != 0 {
+                return glib::ControlFlow::Continue;
+            }
+        } else {
+            idle_ticks.set(0);
+        }
+        if !playing && audio_viz {
             state_tick.player.tick_spectrum();
         }
         let chrome_key = format!(
-            "{}|{}|{}|{}|{}",
-            settings.desktop_lyric_opacity,
-            settings.desktop_lyric_always_on_top,
-            settings.desktop_lyric_always_on_top_loop,
-            settings.desktop_lyric_lock_screen,
-            settings.desktop_lyric_pause_hide,
+            "{opacity}|{always_on_top}|{always_on_top_loop}|{lock_screen}|{pause_hide}"
         );
         if *last_chrome.borrow() != chrome_key {
-            win_tick.set_opacity(settings.desktop_lyric_opacity as f64 / 100.0);
-            if settings.desktop_lyric_always_on_top || settings.desktop_lyric_always_on_top_loop {
+            win_tick.set_opacity(opacity as f64 / 100.0);
+            if always_on_top || always_on_top_loop {
                 apply_keep_above(&win_tick, true);
-                if settings.desktop_lyric_always_on_top_loop {
+                if always_on_top_loop {
                     win_tick.present();
                 }
             }
-            if settings.desktop_lyric_lock_screen {
+            if lock_screen {
                 apply_lock_screen(&win_tick, true);
             }
             *last_chrome.borrow_mut() = chrome_key;
         }
-        if settings.desktop_lyric_pause_hide && !playing {
+        if pause_hide && !playing {
             area_tick.set_visible(false);
         } else {
             area_tick.set_visible(true);
-            let next = build_snapshot(&state_tick, &settings);
+            let next = {
+                let s = state_tick.settings.lock();
+                build_snapshot_locked(&state_tick, &s)
+            };
             let key = next.draw_key();
             if *last_draw.borrow() != key {
                 *snapshot.borrow_mut() = next;
@@ -165,7 +192,7 @@ impl Default for LyricSnapshot {
     }
 }
 
-fn build_snapshot(state: &Arc<AppState>, settings: &crate::core::settings::Settings) -> LyricSnapshot {
+fn build_snapshot_locked(state: &Arc<AppState>, settings: &crate::core::settings::Settings) -> LyricSnapshot {
     let lines = state.player.lyric_lines(settings.is_play_lxlrc);
     let pos = state.player.position_ms();
     let idx = current_line(&lines, pos);

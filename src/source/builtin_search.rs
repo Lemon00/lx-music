@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 const LIMIT: u32 = 30;
-const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_JSON_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36";
 
@@ -39,28 +39,35 @@ fn search_all(keyword: &str, page: u32) -> Result<SearchResult> {
 
     let keyword = keyword.to_string();
     let page = page.max(1);
-    let handles: Vec<_> = Source::all_online()
-        .iter()
-        .map(|&src| {
-            let kw = keyword.clone();
-            thread::spawn(move || {
-                search_one(&kw, src.id(), page).unwrap_or_else(|_| SearchResult {
-                    list: Vec::new(),
-                    total: 0,
-                    page,
-                    limit: LIMIT,
-                    source: src,
-                })
-            })
-        })
-        .collect();
-
+    let sources = Source::all_online();
     let mut merged = Vec::new();
     let mut total = 0u32;
-    for handle in handles {
-        if let Ok(result) = handle.join() {
-            total = total.saturating_add(result.total);
-            merged.extend(result.list);
+    // Cap parallelism so we don't reserve 5×8MiB stacks + 5 JSON buffers at once.
+    for chunk in sources.chunks(crate::core::mem::SEARCH_PARALLEL) {
+        let handles: Vec<_> = chunk
+            .iter()
+            .map(|&src| {
+                let kw = keyword.clone();
+                thread::Builder::new()
+                    .name(format!("lx-search-{}", src.id()))
+                    .stack_size(crate::core::mem::WORKER_STACK)
+                    .spawn(move || {
+                        search_one(&kw, src.id(), page).unwrap_or_else(|_| SearchResult {
+                            list: Vec::new(),
+                            total: 0,
+                            page,
+                            limit: LIMIT,
+                            source: src,
+                        })
+                    })
+                    .expect("spawn search worker")
+            })
+            .collect();
+        for handle in handles {
+            if let Ok(result) = handle.join() {
+                total = total.saturating_add(result.total);
+                merged.extend(result.list);
+            }
         }
     }
     merged = dedupe_music(merged);

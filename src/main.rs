@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod core;
 mod player;
 mod services;
@@ -89,6 +91,6 @@ fn main() -> anyhow::Result<()> {
     if let Some(sync) = _sync.as_ref() {
         sync.stop();
     }
-    state.persist();
+    state.persist_now();
     Ok(())
 }

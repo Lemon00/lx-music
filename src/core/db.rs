@@ -3,6 +3,7 @@ use crate::core::models::{
     LIST_DOWNLOAD, LIST_LOVE, LIST_TEMP,
 };
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -12,6 +13,7 @@ pub struct Db {
     /// Bumped on any mutating write so the UI can skip reloading large lists.
     revision: AtomicU64,
     dislikes: Mutex<Option<Vec<String>>>,
+    loved_ids: Mutex<Option<HashSet<String>>>,
 }
 
 impl Db {
@@ -94,6 +96,7 @@ impl Db {
             conn: Mutex::new(conn),
             revision: AtomicU64::new(1),
             dislikes: Mutex::new(None),
+            loved_ids: Mutex::new(None),
         };
         db.ensure_builtin_lists()?;
         Ok(db)
@@ -105,6 +108,7 @@ impl Db {
 
     fn bump(&self) {
         self.revision.fetch_add(1, Ordering::Relaxed);
+        *self.loved_ids.lock().unwrap() = None;
         crate::ui::bus::emit(crate::ui::bus::UiWake::Data);
     }
 
@@ -184,17 +188,18 @@ impl Db {
     }
 
     pub fn list_musics(&self, list_id: &str) -> anyhow::Result<Vec<MusicInfo>> {
+        // UI / queue paths do not need SDK meta JSON; playback hydrates via enrich_meta.
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT m.id, m.name, m.singer, m.album, m.source, m.interval, m.duration_ms,
-                    m.pic_url, m.file_path, m.song_id, m.qualitys, m.meta
+                    m.pic_url, m.file_path, m.song_id, m.qualitys
              FROM my_list_music_info m
              LEFT JOIN my_list_music_info_order o
                ON o.list_id = m.list_id AND o.music_info_id = m.id
              WHERE m.list_id = ?1
              ORDER BY COALESCE(o.ord, 0), m.name",
         )?;
-        let rows = stmt.query_map(params![list_id], map_music)?;
+        let rows = stmt.query_map(params![list_id], map_music_slim)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
@@ -259,7 +264,36 @@ impl Db {
     }
 
     pub fn is_loved(&self, music_id: &str) -> bool {
-        self.has_in_list(LIST_LOVE, music_id)
+        {
+            let cache = self.loved_ids.lock().unwrap();
+            if let Some(set) = cache.as_ref() {
+                return set.contains(music_id);
+            }
+        }
+        let set = self.load_loved_ids();
+        let hit = set.contains(music_id);
+        *self.loved_ids.lock().unwrap() = Some(set);
+        hit
+    }
+
+    fn load_loved_ids(&self) -> HashSet<String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT id FROM my_list_music_info WHERE list_id = ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return HashSet::new(),
+        };
+        let rows = stmt
+            .query_map(params![LIST_LOVE], |row| row.get::<_, String>(0))
+            .ok();
+        let mut set = HashSet::new();
+        if let Some(rows) = rows {
+            for id in rows.flatten() {
+                set.insert(id);
+            }
+        }
+        set
     }
 
     pub fn has_in_list(&self, list_id: &str, music_id: &str) -> bool {
@@ -582,6 +616,7 @@ impl Db {
     }
 }
 
+#[allow(dead_code)]
 fn map_music(row: &rusqlite::Row) -> rusqlite::Result<MusicInfo> {
     let qualitys: String = row.get(10)?;
     let meta: Option<String> = row.get(11).unwrap_or(None);
@@ -598,6 +633,24 @@ fn map_music(row: &rusqlite::Row) -> rusqlite::Result<MusicInfo> {
         song_id: row.get(9)?,
         qualitys: serde_json::from_str(&qualitys).unwrap_or_default(),
         meta: meta.and_then(|raw| serde_json::from_str(&raw).ok()),
+    })
+}
+
+fn map_music_slim(row: &rusqlite::Row) -> rusqlite::Result<MusicInfo> {
+    let qualitys: String = row.get(10)?;
+    Ok(MusicInfo {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        singer: row.get(2)?,
+        album: row.get(3)?,
+        source: Source::from_id(&row.get::<_, String>(4)?),
+        interval: row.get(5)?,
+        duration_ms: row.get::<_, i64>(6)? as u64,
+        pic_url: row.get(7)?,
+        file_path: row.get(8)?,
+        song_id: row.get(9)?,
+        qualitys: serde_json::from_str(&qualitys).unwrap_or_default(),
+        meta: None,
     })
 }
 

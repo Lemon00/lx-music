@@ -2230,7 +2230,6 @@ dependencies = [
  "pango 0.20.12",
  "parking_lot",
  "percent-encoding",
- "png",
  "regex",
  "reqwest",
  "rodio",

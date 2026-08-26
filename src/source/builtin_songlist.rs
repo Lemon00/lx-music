@@ -5,7 +5,9 @@ use crate::source::builtin_search::{
     parse_kw_item, parse_mg_item, parse_tx_item, qq_musicu, string, strip_jsonp,
     value_u32, value_u64, wy_fetch_songs_by_ids, MG_HEADERS, MG_UA, TX_HEADERS, WY_HEADERS,
 };
-use crate::core::models::{MusicInfo, OnlineSongList, Source};
+use crate::core::models::{
+    MusicInfo, OnlineSongList, SongListTag, SongListTagGroup, SongListTags, Source,
+};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
@@ -20,14 +22,25 @@ pub fn supports(source: Source) -> bool {
     )
 }
 
-pub fn song_lists(source: Source, sort: &str, page: u32) -> Result<Vec<OnlineSongList>> {
+pub fn song_lists(source: Source, sort: &str, tag_id: &str, page: u32) -> Result<Vec<OnlineSongList>> {
     match source {
-        Source::Kw => kw_song_lists(sort, page),
-        Source::Kg => kg_song_lists(sort, page),
-        Source::Tx => tx_song_lists(sort, page),
-        Source::Wy => wy_song_lists(sort, page),
-        Source::Mg => mg_song_lists(sort, page),
+        Source::Kw => kw_song_lists(sort, tag_id, page),
+        Source::Kg => kg_song_lists(sort, tag_id, page),
+        Source::Tx => tx_song_lists(sort, tag_id, page),
+        Source::Wy => wy_song_lists(sort, tag_id, page),
+        Source::Mg => mg_song_lists(sort, tag_id, page),
         _ => Ok(Vec::new()),
+    }
+}
+
+pub fn song_list_tags(source: Source) -> Result<SongListTags> {
+    match source {
+        Source::Kw => kw_tags(),
+        Source::Kg => kg_tags(),
+        Source::Tx => tx_tags(),
+        Source::Wy => wy_tags(),
+        Source::Mg => mg_tags(),
+        _ => Ok(SongListTags::default()),
     }
 }
 
@@ -42,8 +55,43 @@ pub fn song_list_detail(list: &OnlineSongList, page: u32) -> Result<Vec<MusicInf
     }
 }
 
-fn kw_song_lists(sort: &str, page: u32) -> Result<Vec<OnlineSongList>> {
+fn kw_song_lists(sort: &str, tag_id: &str, page: u32) -> Result<Vec<OnlineSongList>> {
     let page = page.max(1);
+    if !tag_id.is_empty() {
+        let (id, digest) = match tag_id.split_once('-') {
+            Some((id, digest)) => (id, digest),
+            None => (tag_id, "10000"),
+        };
+        if digest == "10000" {
+            let url = format!(
+                "http://wapi.kuwo.cn/api/pc/classify/playlist/getTagPlayList?loginUid=0&loginSid=0&appUid=76039576&pn={page}&id={id}&rn={LIST_LIMIT}"
+            );
+            let body = http_get_json(&url)?;
+            if body.get("code").and_then(value_u32) != Some(200) {
+                bail!(
+                    "酷我分类歌单失败: {}",
+                    body.get("msg")
+                        .and_then(Value::as_str)
+                        .unwrap_or("未知错误")
+                );
+            }
+            return Ok(body
+                .pointer("/data/data")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(parse_kw_songlist_item).collect())
+                .unwrap_or_default());
+        }
+        let url = format!(
+            "http://mobileinterfaces.kuwo.cn/er.s?type=get_pc_qz_data&f=web&id={id}&prod=pc"
+        );
+        let body = http_get_json(&url)?;
+        let items = body
+            .as_array()
+            .cloned()
+            .or_else(|| body.get("data").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        return Ok(items.iter().filter_map(parse_kw_songlist_item).collect());
+    }
     let order = match sort {
         "hot" | "recommend" => "hot",
         _ => "new",
@@ -65,6 +113,62 @@ fn kw_song_lists(sort: &str, page: u32) -> Result<Vec<OnlineSongList>> {
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(parse_kw_songlist_item).collect())
         .unwrap_or_default())
+}
+
+fn kw_tags() -> Result<SongListTags> {
+    let tags_url = "http://wapi.kuwo.cn/api/pc/classify/playlist/getTagList?cmd=rcm_keyword_playlist&user=0&prod=kwplayer_pc_9.0.5.0&vipver=9.0.5.0&source=kwplayer_pc_9.0.5.0&loginUid=0&loginSid=0&appUid=76039576";
+    let hot_url = "http://wapi.kuwo.cn/api/pc/classify/playlist/getRcmTagList?loginUid=0&loginSid=0&appUid=76039576";
+    let tags_body = http_get_json(tags_url)?;
+    let hot_body = http_get_json(hot_url)?;
+    let hot = hot_body
+        .pointer("/data/0/data")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let id = string(item, &["id"])?;
+                    let digest = string(item, &["digest"]).unwrap_or_else(|| "10000".into());
+                    Some(SongListTag {
+                        id: format!("{id}-{digest}"),
+                        name: string(item, &["name"]).unwrap_or_default(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let groups = tags_body
+        .pointer("/data")
+        .and_then(Value::as_array)
+        .map(|types| {
+            types
+                .iter()
+                .filter_map(|ty| {
+                    let name = string(ty, &["name"])?;
+                    let tags = ty
+                        .get("data")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| {
+                                    let id = string(item, &["id"])?;
+                                    let digest =
+                                        string(item, &["digest"]).unwrap_or_else(|| "10000".into());
+                                    Some(SongListTag {
+                                        id: format!("{id}-{digest}"),
+                                        name: string(item, &["name"]).unwrap_or_default(),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(SongListTagGroup { name, tags })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(SongListTags { hot, groups })
 }
 
 fn kw_song_list_detail(list: &OnlineSongList, page: u32) -> Result<Vec<MusicInfo>> {
@@ -93,14 +197,15 @@ fn kw_song_list_detail(list: &OnlineSongList, page: u32) -> Result<Vec<MusicInfo
         .unwrap_or_default())
 }
 
-fn kg_song_lists(sort: &str, page: u32) -> Result<Vec<OnlineSongList>> {
+fn kg_song_lists(sort: &str, tag_id: &str, page: u32) -> Result<Vec<OnlineSongList>> {
     let page = page.max(1);
     let sort_id = match sort {
         "new" => 1,
         _ => 2,
     };
+    let tag = if tag_id.is_empty() { "0" } else { tag_id };
     let url = format!(
-        "http://mobilecdnbj.kugou.com/api/v3/tag/specialList?plat=0&page={page}&tagid=0&pagesize={LIST_LIMIT}&ugc=1&id=0&sort={sort_id}&version=9108"
+        "http://mobilecdnbj.kugou.com/api/v3/tag/specialList?plat=0&page={page}&tagid={tag}&pagesize={LIST_LIMIT}&ugc=1&id=0&sort={sort_id}&version=9108"
     );
     let body = http_get_json(&url)?;
     if body.get("errcode").and_then(Value::as_i64).unwrap_or(-1) != 0
@@ -122,6 +227,65 @@ fn kg_song_lists(sort: &str, page: u32) -> Result<Vec<OnlineSongList>> {
     Ok(items
         .map(|items| items.iter().filter_map(parse_kg_songlist_item).collect())
         .unwrap_or_default())
+}
+
+fn kg_tags() -> Result<SongListTags> {
+    let url = "http://www2.kugou.kugou.com/yueku/v9/special/getSpecial?is_smarty=1&";
+    let body = http_get_json(url)?;
+    if body.get("status").and_then(Value::as_i64) != Some(1) {
+        bail!("酷狗分类标签失败");
+    }
+    let hot = body
+        .pointer("/data/hotTag/data")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.values()
+                .filter_map(|tag| {
+                    Some(SongListTag {
+                        id: string(tag, &["special_id"])?,
+                        name: string(tag, &["special_name"]).unwrap_or_default(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let groups = body
+        .pointer("/data/tagids")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(name, group)| {
+                    let tags = group
+                        .pointer("/data")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|tag| {
+                                    Some(SongListTag {
+                                        id: string(tag, &["id"])
+                                            .or_else(|| {
+                                                tag.get("id").and_then(|v| {
+                                                    v.as_i64()
+                                                        .or_else(|| v.as_u64().map(|u| u as i64))
+                                                })
+                                                .map(|n| n.to_string())
+                                            })?,
+                                        name: string(tag, &["name"]).unwrap_or_default(),
+                                    })
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    Some(SongListTagGroup {
+                        name: name.clone(),
+                        tags,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(SongListTags { hot, groups })
 }
 
 fn kg_song_list_detail(list: &OnlineSongList, page: u32) -> Result<Vec<MusicInfo>> {
@@ -214,8 +378,43 @@ fn format_play_count(num: u64) -> String {
     }
 }
 
-fn tx_song_lists(sort: &str, page: u32) -> Result<Vec<OnlineSongList>> {
+fn tx_song_lists(sort: &str, tag_id: &str, page: u32) -> Result<Vec<OnlineSongList>> {
     let page = page.max(1);
+    if !tag_id.is_empty() {
+        let id: i64 = tag_id.parse().unwrap_or(0);
+        let body = json!({
+            "comm": { "cv": 1602, "ct": 20 },
+            "playlist": {
+                "method": "get_category_content",
+                "param": {
+                    "titleid": id,
+                    "caller": "0",
+                    "category_id": id,
+                    "size": LIST_LIMIT,
+                    "page": page - 1,
+                    "use_page": 1
+                },
+                "module": "playlist.PlayListCategoryServer"
+            }
+        });
+        let value = qq_musicu(&body)?;
+        let items = value
+            .pointer("/playlist/data/content/v_item")
+            .or_else(|| value.pointer("/playlist/data/v_item"))
+            .and_then(Value::as_array);
+        return Ok(items
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("basic")
+                            .and_then(parse_tx_songlist_item)
+                            .or_else(|| parse_tx_songlist_item(item))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default());
+    }
     let body = if sort == "new" {
         json!({
             "comm": {"ct": 24, "format": "json"},
@@ -269,6 +468,56 @@ fn tx_song_lists(sort: &str, page: u32) -> Result<Vec<OnlineSongList>> {
     }
 }
 
+fn tx_tags() -> Result<SongListTags> {
+    let body = json!({
+        "tags": {
+            "method": "get_all_categories",
+            "param": { "qq": "" },
+            "module": "playlist.PlaylistAllCategoriesServer"
+        }
+    });
+    let value = qq_musicu(&body)?;
+    let groups = value
+        .pointer("/tags/data/v_group")
+        .and_then(Value::as_array)
+        .map(|groups| {
+            groups
+                .iter()
+                .filter_map(|group| {
+                    let name = string(group, &["group_name"])?;
+                    let tags = group
+                        .get("v_item")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| {
+                                    let id = item.get("id").and_then(|v| {
+                                        v.as_i64()
+                                            .or_else(|| v.as_u64().map(|u| u as i64))
+                                            .map(|n| n.to_string())
+                                            .or_else(|| v.as_str().map(str::to_string))
+                                    })?;
+                                    Some(SongListTag {
+                                        id,
+                                        name: string(item, &["name"]).unwrap_or_default(),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(SongListTagGroup { name, tags })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let hot = groups
+        .first()
+        .map(|g| g.tags.iter().take(12).cloned().collect())
+        .unwrap_or_default();
+    Ok(SongListTags { hot, groups })
+}
+
 fn tx_song_list_detail(list: &OnlineSongList, _page: u32) -> Result<Vec<MusicInfo>> {
     let disstid = list
         .id
@@ -293,12 +542,18 @@ fn tx_song_list_detail(list: &OnlineSongList, _page: u32) -> Result<Vec<MusicInf
         .unwrap_or_default())
 }
 
-fn wy_song_lists(sort: &str, page: u32) -> Result<Vec<OnlineSongList>> {
+fn wy_song_lists(sort: &str, tag_id: &str, page: u32) -> Result<Vec<OnlineSongList>> {
     let page = page.max(1);
     let order = if sort == "new" { "new" } else { "hot" };
     let offset = (page - 1) * LIST_LIMIT;
+    let cat = if tag_id.is_empty() {
+        "全部".to_string()
+    } else {
+        tag_id.to_string()
+    };
+    let cat_enc = urlencoding::encode(&cat);
     let url = format!(
-        "https://music.163.com/api/playlist/list?cat=%E5%85%A8%E9%83%A8&order={order}&limit={LIST_LIMIT}&offset={offset}"
+        "https://music.163.com/api/playlist/list?cat={cat_enc}&order={order}&limit={LIST_LIMIT}&offset={offset}"
     );
     let value = http_get_json_with_headers(&url, WY_HEADERS)?;
     if value.get("code").and_then(value_u32) != Some(200) {
@@ -312,6 +567,68 @@ fn wy_song_lists(sort: &str, page: u32) -> Result<Vec<OnlineSongList>> {
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(parse_wy_songlist_item).collect())
         .unwrap_or_default())
+}
+
+fn wy_tags() -> Result<SongListTags> {
+    // NetEase catalogue needs weapi; ship the same public cats the web player accepts.
+    let groups: Vec<SongListTagGroup> = [
+        (
+            "语种",
+            &["华语", "欧美", "日语", "韩语", "粤语"][..],
+        ),
+        (
+            "风格",
+            &[
+                "流行", "摇滚", "民谣", "电子", "舞曲", "说唱", "轻音乐", "爵士", "乡村",
+                "R&B/Soul", "古典", "民族", "英伦", "金属", "朋克", "蓝调", "雷鬼", "世界音乐",
+                "拉丁", "另类/独立", "New Age", "古风", "后摇", "Bossa Nova",
+            ][..],
+        ),
+        (
+            "场景",
+            &[
+                "清晨", "夜晚", "学习", "工作", "午休", "下午茶", "地铁", "驾车", "运动", "旅行",
+                "散步", "酒吧",
+            ][..],
+        ),
+        (
+            "情感",
+            &[
+                "怀旧", "清新", "浪漫", "伤感", "治愈", "放松", "孤独", "感动", "兴奋", "快乐",
+                "安静", "思念",
+            ][..],
+        ),
+        (
+            "主题",
+            &[
+                "影视原声", "ACG", "儿童", "校园", "游戏", "70后", "80后", "90后", "网络歌曲",
+                "KTV", "经典", "翻唱", "吉他", "钢琴", "器乐", "榜单", "00后",
+            ][..],
+        ),
+    ]
+    .into_iter()
+    .map(|(name, tags)| SongListTagGroup {
+        name: name.into(),
+        tags: tags
+            .iter()
+            .map(|t| SongListTag {
+                id: (*t).into(),
+                name: (*t).into(),
+            })
+            .collect(),
+    })
+    .collect();
+    let hot = [
+        "流行", "摇滚", "民谣", "电子", "华语", "欧美", "日语", "韩语", "轻音乐", "ACG", "古风",
+        "说唱",
+    ]
+    .into_iter()
+    .map(|t| SongListTag {
+        id: t.into(),
+        name: t.into(),
+    })
+    .collect();
+    Ok(SongListTags { hot, groups })
 }
 
 fn wy_song_list_detail(list: &OnlineSongList, page: u32) -> Result<Vec<MusicInfo>> {
@@ -337,42 +654,137 @@ fn wy_song_list_detail(list: &OnlineSongList, page: u32) -> Result<Vec<MusicInfo
     wy_fetch_songs_by_ids(&ids)
 }
 
-fn mg_song_lists(sort: &str, page: u32) -> Result<Vec<OnlineSongList>> {
+fn mg_song_lists(sort: &str, tag_id: &str, page: u32) -> Result<Vec<OnlineSongList>> {
     let page = page.max(1);
-    if sort == "new" || sort == "hot" {
-        let tag_id = if sort == "new" { MG_NEW_TAG } else { MG_HOT_TAG };
+    let resolved_tag = if !tag_id.is_empty() {
+        tag_id.to_string()
+    } else if sort == "new" {
+        MG_NEW_TAG.into()
+    } else if sort == "hot" {
+        MG_HOT_TAG.into()
+    } else {
+        String::new()
+    };
+    if !resolved_tag.is_empty() {
         let url = format!(
-            "http://app.c.nf.migu.cn/MIGUM3.0/v1.0/template/musiclistplaza-listbytag?templateVersion=1&tagId={tag_id}&pageNumber={page}"
+            "https://app.c.nf.migu.cn/pc/v1.0/template/musiclistplaza-listbytag/release?pageNumber={page}&templateVersion=2&tagId={resolved_tag}"
         );
-        let mut req = crate::source::builtin_search::http_client()?.get(&url).header("User-Agent", MG_UA);
+        let mut req = crate::source::builtin_search::http_client()?
+            .get(&url)
+            .header("User-Agent", MG_UA);
         for (key, value) in MG_HEADERS {
             req = req.header(*key, *value);
         }
         let value: Value = req.send()?.json()?;
         if value.get("code").and_then(Value::as_str) != Some("000000") {
-            bail!(
-                "咪咕歌单列表失败: {}",
-                value.get("info").and_then(Value::as_str).unwrap_or("未知错误")
+            // Fallback to older endpoint used by sort chips.
+            let url = format!(
+                "http://app.c.nf.migu.cn/MIGUM3.0/v1.0/template/musiclistplaza-listbytag?templateVersion=1&tagId={resolved_tag}&pageNumber={page}"
             );
+            let mut req = crate::source::builtin_search::http_client()?
+                .get(&url)
+                .header("User-Agent", MG_UA);
+            for (key, value) in MG_HEADERS {
+                req = req.header(*key, *value);
+            }
+            let value: Value = req.send()?.json()?;
+            if value.get("code").and_then(Value::as_str) != Some("000000") {
+                bail!(
+                    "咪咕歌单列表失败: {}",
+                    value.get("info").and_then(Value::as_str).unwrap_or("未知错误")
+                );
+            }
+            return Ok(value
+                .pointer("/data/contentItemList/itemList")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(parse_mg_songlist_item).collect())
+                .unwrap_or_default());
         }
-        Ok(value
+        return Ok(value
             .pointer("/data/contentItemList/itemList")
+            .or_else(|| value.pointer("/data/contentItemList"))
             .and_then(Value::as_array)
             .map(|items| items.iter().filter_map(parse_mg_songlist_item).collect())
-            .unwrap_or_default())
-    } else {
-        let url = "https://app.c.nf.migu.cn/pc/bmw/playlist-square/recommend-playlist/v1.0?templateVersion=2";
-        let mut req = crate::source::builtin_search::http_client()?.get(url).header("User-Agent", MG_UA);
-        for (key, value) in MG_HEADERS {
-            req = req.header(*key, *value);
-        }
-        let value: Value = req.send()?.json()?;
-        Ok(value
-            .pointer("/data/playLists")
-            .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(parse_mg_recommend_songlist_item).collect())
-            .unwrap_or_default())
+            .unwrap_or_default());
     }
+    let url = "https://app.c.nf.migu.cn/pc/bmw/playlist-square/recommend-playlist/v1.0?templateVersion=2";
+    let mut req = crate::source::builtin_search::http_client()?
+        .get(url)
+        .header("User-Agent", MG_UA);
+    for (key, value) in MG_HEADERS {
+        req = req.header(*key, *value);
+    }
+    let value: Value = req.send()?.json()?;
+    Ok(value
+        .pointer("/data/playLists")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(parse_mg_recommend_songlist_item).collect())
+        .unwrap_or_default())
+}
+
+fn mg_tags() -> Result<SongListTags> {
+    let url = "https://app.c.nf.migu.cn/pc/v1.0/template/musiclistplaza-taglist/release";
+    let mut req = crate::source::builtin_search::http_client()?
+        .get(url)
+        .header("User-Agent", MG_UA);
+    for (key, value) in MG_HEADERS {
+        req = req.header(*key, *value);
+    }
+    let value: Value = req.send()?.json()?;
+    if value.get("code").and_then(Value::as_str) != Some("000000") {
+        bail!(
+            "咪咕分类标签失败: {}",
+            value.get("info").and_then(Value::as_str).unwrap_or("未知错误")
+        );
+    }
+    let raw = value
+        .pointer("/data")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let hot = raw
+        .first()
+        .and_then(|item| item.get("content"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let texts = item.get("texts").and_then(Value::as_array)?;
+                    let name = texts.first().and_then(Value::as_str)?.to_string();
+                    let id = texts.get(1).and_then(Value::as_str)?.to_string();
+                    Some(SongListTag { id, name })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let groups = raw
+        .iter()
+        .skip(1)
+        .filter_map(|item| {
+            let name = item
+                .pointer("/header/title")
+                .and_then(Value::as_str)?
+                .to_string();
+            let tags = item
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|tag| {
+                            let texts = tag.get("texts").and_then(Value::as_array)?;
+                            let name = texts.first().and_then(Value::as_str)?.to_string();
+                            let id = texts.get(1).and_then(Value::as_str)?.to_string();
+                            Some(SongListTag { id, name })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(SongListTagGroup { name, tags })
+        })
+        .collect();
+    Ok(SongListTags { hot, groups })
 }
 
 fn mg_song_list_detail(list: &OnlineSongList, page: u32) -> Result<Vec<MusicInfo>> {
@@ -521,17 +933,24 @@ pub fn search_all(keyword: &str, page: u32) -> Result<Vec<OnlineSongList>> {
 
     let keyword = keyword.to_string();
     let page = page.max(1);
-    let handles: Vec<_> = Source::all_online()
-        .iter()
-        .map(|&src| {
-            let kw = keyword.clone();
-            thread::spawn(move || search(&kw, src.id(), page).unwrap_or_default())
-        })
-        .collect();
+    let sources = Source::all_online();
     let mut merged = Vec::new();
-    for handle in handles {
-        if let Ok(mut lists) = handle.join() {
-            merged.append(&mut lists);
+    for chunk in sources.chunks(crate::core::mem::SEARCH_PARALLEL) {
+        let handles: Vec<_> = chunk
+            .iter()
+            .map(|&src| {
+                let kw = keyword.clone();
+                thread::Builder::new()
+                    .name(format!("lx-slsearch-{}", src.id()))
+                    .stack_size(crate::core::mem::WORKER_STACK)
+                    .spawn(move || search(&kw, src.id(), page).unwrap_or_default())
+                    .expect("spawn songlist search worker")
+            })
+            .collect();
+        for handle in handles {
+            if let Ok(mut lists) = handle.join() {
+                merged.append(&mut lists);
+            }
         }
     }
     Ok(merged)

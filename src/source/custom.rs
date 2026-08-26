@@ -1,24 +1,30 @@
 use crate::core::db::Db;
 use crate::core::models::{LyricInfo, MusicInfo, OnlineSongList, Source};
 use crate::core::settings::Settings;
+use parking_lot::Mutex;
 use reqwest::blocking::{Client, ClientBuilder};
 use serde_json::Value;
 use std::io::Read;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_JSON_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Optional HTTP proxy for extended APIs (songlist search, lyric, pic).
 /// Discovery and playback no longer fall back here by default.
 pub struct CustomSource {
     db: Arc<Db>,
+    client: Mutex<(String, Client, Instant)>,
 }
 
 impl CustomSource {
     pub fn new(db: Arc<Db>) -> Self {
+        let settings = Settings::load();
+        let fingerprint = proxy_fingerprint(&settings);
+        let client = build_client(&settings);
         Self {
             db,
+            client: Mutex::new((fingerprint, client, Instant::now())),
         }
     }
 
@@ -130,7 +136,6 @@ impl CustomSource {
         Ok(json_str(&json, &["url", "pic", "pic_url", "data.url"]))
     }
 
-
     pub fn hot_words(&self) -> anyhow::Result<Vec<String>> {
         let base = self.endpoint();
         if base.is_empty() {
@@ -141,10 +146,22 @@ impl CustomSource {
         Ok(parse_hot(&json))
     }
 
+    fn client(&self) -> Client {
+        let mut guard = self.client.lock();
+        if guard.2.elapsed() >= Duration::from_secs(2) {
+            let settings = Settings::load();
+            let fingerprint = proxy_fingerprint(&settings);
+            if guard.0 != fingerprint {
+                *guard = (fingerprint, build_client(&settings), Instant::now());
+            } else {
+                guard.2 = Instant::now();
+            }
+        }
+        guard.1.clone()
+    }
+
     fn get_json(&self, url: &str) -> anyhow::Result<Value> {
-        // Recreate the lightweight blocking client here so changed proxy settings
-        // apply immediately without requiring the application to restart.
-        let client = build_client(&Settings::load());
+        let client = self.client();
         let resp = client.get(url).send().map_err(|e| {
             anyhow::anyhow!("请求失败 {url}: {e}")
         })?;
@@ -174,11 +191,28 @@ impl CustomSource {
     }
 }
 
+fn proxy_fingerprint(settings: &Settings) -> String {
+    if settings.proxy_enable && !settings.proxy_host.is_empty() {
+        format!(
+            "{}:{}",
+            settings.proxy_host,
+            if settings.proxy_port.is_empty() {
+                "80"
+            } else {
+                &settings.proxy_port
+            }
+        )
+    } else {
+        String::new()
+    }
+}
+
 fn build_client(settings: &Settings) -> Client {
     let mut builder = ClientBuilder::new()
         .timeout(Duration::from_secs(12))
         .connect_timeout(Duration::from_secs(5))
-        .user_agent("lx-music-gtk/0.1");
+        .user_agent("lx-music-gtk/0.1")
+        .pool_max_idle_per_host(4);
     if settings.proxy_enable && !settings.proxy_host.is_empty() {
         let proxy = format!(
             "http://{}:{}",

@@ -321,9 +321,12 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
         state,
         "界面字号",
         |s| s.font_size.to_string(),
-        |s, v| s.font_size = v.parse().unwrap_or(17).clamp(12, 28),
+        |s, v| s.font_size = v.parse().unwrap_or(20).clamp(14, 32),
     );
-    setting_hint(&appear, "建议 14–22，默认 17。修改后立即生效。");
+    setting_hint(
+        &appear,
+        "建议 18–24，默认 20。行高与间距会随字号一起缩放。",
+    );
     setting_choice(
         &appear,
         state,
