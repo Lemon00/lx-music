@@ -372,7 +372,7 @@ impl Player {
         self.seek(pos_ms)
     }
 
-    pub fn play_list(&self, list_id: &str, musics: Arc<[MusicInfo]>, index: usize) {
+    pub fn play_list(self: &Arc<Self>, list_id: &str, musics: Arc<[MusicInfo]>, index: usize) {
         for m in musics.iter() {
             self.cache_meta(m);
         }
@@ -384,7 +384,7 @@ impl Player {
         self.play_index(index);
     }
 
-    pub fn play_music(&self, music: MusicInfo) {
+    pub fn play_music(self: &Arc<Self>, music: MusicInfo) {
         self.cache_meta(&music);
         let slim = music.slim_for_queue();
         {
@@ -406,7 +406,28 @@ impl Player {
         self.play_index(i);
     }
 
-    pub fn play_index(&self, index: usize) {
+    /// Swap the current queue slot to another source copy and start playback.
+    pub fn replace_current(self: &Arc<Self>, music: MusicInfo) {
+        self.cache_meta(&music);
+        let slim = music.slim_for_queue();
+        let index = *self.queue_index.lock();
+        {
+            let mut q = self.queue.lock();
+            if index < q.len() {
+                let mut next = q.to_vec();
+                next[index] = slim;
+                *q = Arc::from(next);
+            } else {
+                drop(q);
+                self.play_music(music);
+                return;
+            }
+        }
+        self.emit(PlayerEvent::QueueChange);
+        self.play_index(index);
+    }
+
+    pub fn play_index(self: &Arc<Self>, index: usize) {
         let queue = self.queue.lock();
         if index >= queue.len() {
             self.set_status("列表为空");
@@ -497,7 +518,7 @@ impl Player {
         self.list_add_to_top.store(to_top, Ordering::Relaxed);
     }
 
-    pub fn toggle(&self) {
+    pub fn toggle(self: &Arc<Self>) {
         if self.current.lock().is_none() {
             if !self.queue.lock().is_empty() {
                 self.play_index(*self.queue_index.lock());
@@ -538,7 +559,7 @@ impl Player {
         self.emit_track_change();
     }
 
-    pub fn next(&self) {
+    pub fn next(self: &Arc<Self>) {
         let mode = self.mode();
         if mode == PlayMode::None {
             self.stop();
@@ -564,7 +585,7 @@ impl Player {
         self.play_index(next);
     }
 
-    pub fn prev(&self) {
+    pub fn prev(self: &Arc<Self>) {
         let len = self.queue.lock().len();
         if len == 0 {
             return;
@@ -582,10 +603,11 @@ impl Player {
         (hasher.finish() as usize) % len
     }
 
-    fn load(&self, music: MusicInfo) {
+    fn load(self: &Arc<Self>, music: MusicInfo) {
         self.stop();
         let music = self.enrich_meta(music);
         *self.current.lock() = Some(Arc::new(music.clone()));
+        self.store_lyric(LyricInfo::default());
         self.emit_track_change();
         self.set_status("正在获取播放地址…");
         let volume = if self.muted.load(Ordering::Relaxed) {
@@ -607,16 +629,37 @@ impl Player {
                 });
                 self.set_status(format!("播放中 · {}", music.display_title()));
                 self.emit(PlayerEvent::Play);
-                if let Ok(lyric) = self.sources.lyric(&music) {
-                    self.db.save_lyric(&music.id, &lyric).ok();
-                    self.store_lyric(lyric);
-                }
             }
             Err(e) => self.set_status(e),
         }
+        // Lyric fetch off the play path so URL resolve isn't blocked by lyric HTTP.
+        let player = Arc::clone(self);
+        let track_id = music.id.clone();
+        let music_l = music;
+        let _ = std::thread::Builder::new()
+            .name("lx-lyric".into())
+            .stack_size(crate::core::mem::WORKER_STACK)
+            .spawn(move || {
+                let Ok(lyric) = player.sources.lyric(&music_l) else {
+                    return;
+                };
+                if lyric.lyric.is_empty() {
+                    return;
+                }
+                player.apply_lyric_if_current(&track_id, lyric);
+            });
     }
 
-    pub fn maybe_auto_next(&self) {
+    pub fn apply_lyric_if_current(&self, id: &str, lyric: LyricInfo) {
+        if !self.current_id_eq(id) {
+            return;
+        }
+        self.db.save_lyric(id, &lyric).ok();
+        self.store_lyric(lyric);
+        self.emit(PlayerEvent::QueueChange);
+    }
+
+    pub fn maybe_auto_next(self: &Arc<Self>) {
         if !self.ended.load(Ordering::Relaxed) && !self.playing.load(Ordering::Relaxed) {
             return;
         }

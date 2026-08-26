@@ -194,7 +194,7 @@ impl Default for Settings {
             audio_visualization: false,
             is_auto_clean_played_list: false,
             show_task_progress: true,
-            status_bar_lyric: false,
+            status_bar_lyric: true,
 
             play_detail_font_size: 28,
             play_detail_align: "center".into(),

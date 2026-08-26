@@ -652,6 +652,9 @@ fn fill_play(box_: &GtkBox, state: &Arc<AppState>) {
     });
 
     let lyric = setting_card(box_, "歌词");
+    setting_toggle(&lyric, state, "状态栏歌词（播放栏封面旁）", |s| {
+        &mut s.status_bar_lyric
+    });
     setting_toggle(&lyric, state, "显示歌词翻译", |s| {
         &mut s.is_show_lyric_translation
     });
@@ -665,7 +668,6 @@ fn fill_play(box_: &GtkBox, state: &Arc<AppState>) {
     let extra = setting_card(box_, "其他");
     setting_toggle(&extra, state, "音频可视化", |s| &mut s.audio_visualization);
     setting_toggle(&extra, state, "任务栏进度", |s| &mut s.show_task_progress);
-    setting_toggle(&extra, state, "状态栏歌词", |s| &mut s.status_bar_lyric);
 }
 
 fn fill_desktop_lyric(box_: &GtkBox, state: &Arc<AppState>) {

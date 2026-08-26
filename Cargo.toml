@@ -14,6 +14,7 @@ glib = "0.20"
 gio = "0.20"
 gdk4 = "0.9"
 pango = "0.20"
+pangocairo = "0.20"
 cairo-rs = "0.20"
 
 serde = { version = "1", features = ["derive"] }

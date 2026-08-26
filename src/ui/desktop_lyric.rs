@@ -3,10 +3,11 @@
 
 use crate::source::lyric::{current_line, display_text, line_word_progress};
 use crate::core::state::AppState;
-use cairo::{Context, FontSlant, FontWeight};
+use cairo::{Context, FontWeight};
 use gdk4::prelude::*;
 use gtk::prelude::*;
 use gtk::{DrawingArea, EventControllerMotion, GestureClick, Window};
+use pangocairo::functions::{create_layout, show_layout};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -308,9 +309,6 @@ fn draw_frame(cr: &Context, width: i32, height: i32, snap: &LyricSnapshot) {
         }
     }
 
-    cr.select_font_face(&snap.font_family, FontSlant::Normal, snap.font_weight);
-    cr.set_font_size(snap.font_size);
-
     if snap.vertical {
         draw_vertical(cr, w, h, snap);
     } else {
@@ -319,24 +317,40 @@ fn draw_frame(cr: &Context, width: i32, height: i32, snap: &LyricSnapshot) {
 }
 
 fn draw_horizontal(cr: &Context, w: f64, h: f64, snap: &LyricSnapshot) {
-    let tw = cr
-        .text_extents(&snap.line)
-        .map(|e| e.width())
-        .unwrap_or(0.0);
-    let x = (w - tw) * snap.align;
-    let y = h * 0.55;
+    let layout = create_layout(cr);
+    let desc = pango::FontDescription::from_string(&format!(
+        "{} {} {}",
+        snap.font_family,
+        if matches!(snap.font_weight, FontWeight::Bold) {
+            "Bold"
+        } else {
+            "Normal"
+        },
+        snap.font_size
+    ));
+    layout.set_font_description(Some(&desc));
+    layout.set_text(&snap.line);
+    let (tw, th) = layout.pixel_size();
+    let x = (w - tw as f64) * snap.align;
+    let y = (h - th as f64) * 0.5;
+
+    // Shadow
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.55);
     cr.move_to(x + 1.5, y + 1.5);
-    cr.show_text(&snap.line).ok();
+    show_layout(cr, &layout);
+
+    // Unplayed full line
     cr.set_source_rgba(snap.unplayed.0, snap.unplayed.1, snap.unplayed.2, 1.0);
     cr.move_to(x, y);
-    cr.show_text(&snap.line).ok();
+    show_layout(cr, &layout);
+
+    // Played clip
     cr.save().ok();
-    cr.rectangle(x, y - snap.font_size, tw * snap.progress, snap.font_size * 1.4);
+    cr.rectangle(x, y - 2.0, (tw as f64) * snap.progress, th as f64 + 4.0);
     cr.clip();
     cr.set_source_rgba(snap.played.0, snap.played.1, snap.played.2, 1.0);
     cr.move_to(x, y);
-    cr.show_text(&snap.line).ok();
+    show_layout(cr, &layout);
     cr.restore().ok();
 }
 
@@ -347,9 +361,22 @@ fn draw_vertical(cr: &Context, w: f64, h: f64, snap: &LyricSnapshot) {
     let start_y = h * 0.12;
     let step = snap.font_size * 1.15;
     let x = w * 0.5 - snap.font_size * 0.4;
+    let layout = create_layout(cr);
+    let desc = pango::FontDescription::from_string(&format!(
+        "{} {} {}",
+        snap.font_family,
+        if matches!(snap.font_weight, FontWeight::Bold) {
+            "Bold"
+        } else {
+            "Normal"
+        },
+        snap.font_size
+    ));
+    layout.set_font_description(Some(&desc));
     for (i, ch) in chars.iter().enumerate() {
         let y = start_y + i as f64 * step;
         let s = ch.to_string();
+        layout.set_text(&s);
         let color = if i < played_n {
             snap.played
         } else {
@@ -357,7 +384,7 @@ fn draw_vertical(cr: &Context, w: f64, h: f64, snap: &LyricSnapshot) {
         };
         cr.set_source_rgba(color.0, color.1, color.2, 1.0);
         cr.move_to(x, y);
-        cr.show_text(&s).ok();
+        show_layout(cr, &layout);
     }
 }
 

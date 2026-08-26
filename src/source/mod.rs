@@ -1,4 +1,5 @@
 mod builtin_board;
+mod builtin_lyric;
 mod builtin_search;
 mod builtin_songlist;
 mod custom;
@@ -218,6 +219,14 @@ impl SourceHub {
         lists
     }
 
+    /// Alternate platform copies of a track for the playbar “换源” picker.
+    pub fn find_other_sources(&self, music: &MusicInfo) -> Vec<MusicInfo> {
+        crate::source::builtin_search::find_music(music)
+            .into_iter()
+            .filter(|m| !self.db.is_disliked(m))
+            .collect()
+    }
+
     pub fn music_url(&self, music: &MusicInfo) -> anyhow::Result<String> {
         self.ensure_js_loaded();
         let quality = Settings::load().play_quality;
@@ -226,7 +235,9 @@ impl SourceHub {
 
     pub fn lyric(&self, music: &MusicInfo) -> anyhow::Result<LyricInfo> {
         if let Some(cached) = self.db.get_lyric(&music.id) {
-            if !cached.lyric.is_empty() {
+            if !cached.lyric.is_empty()
+                && cached.lyric.chars().filter(|&c| c == '\u{FFFD}').count() < 3
+            {
                 return Ok(cached);
             }
         }
@@ -242,6 +253,13 @@ impl SourceHub {
             }
         }
         if let Ok(info) = self.custom.get_lyric(music) {
+            if !info.lyric.is_empty() {
+                self.db.save_lyric(&music.id, &info).ok();
+                return Ok(info);
+            }
+        }
+        // Built-in platform lyric (same role as desktop musicSdk.getLyric).
+        if let Ok(info) = crate::source::builtin_lyric::lyric(music) {
             if !info.lyric.is_empty() {
                 self.db.save_lyric(&music.id, &info).ok();
                 return Ok(info);
@@ -264,6 +282,9 @@ impl SourceHub {
             if !pic.is_empty() {
                 return Some(pic.clone());
             }
+        }
+        if let Some(url) = crate::source::builtin_lyric::pic_url(music) {
+            return Some(url);
         }
         if let Ok(url) = self.custom.get_pic(music) {
             if let Some(url) = url.filter(|u| !u.is_empty()) {

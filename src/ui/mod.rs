@@ -19,9 +19,9 @@ use bus::UiWake;
 use gtk::prelude::*;
 use gtk::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, Entry, FileDialog, GridView,
-    HeaderBar, Label, ListBox, ListBoxRow, ListItem, ListView, MenuButton, NoSelection, Orientation,
-    PolicyType, Popover, Revealer, Scale, ScrolledWindow, SignalListItemFactory, SingleSelection,
-    Stack, StringObject, ToggleButton, Window,
+    HeaderBar, Image, Label, ListBox, ListBoxRow, ListItem, ListView, MenuButton, NoSelection,
+    Orientation, PolicyType, Popover, Revealer, Scale, ScrolledWindow, SignalListItemFactory,
+    SingleSelection, Stack, StringObject, ToggleButton, Window,
 };
 use pango::EllipsizeMode;
 use parking_lot::Mutex as SyncMutex;
@@ -45,6 +45,10 @@ struct MainUi {
 thread_local! {
     static MAIN_UI: RefCell<Option<Rc<MainUi>>> = const { RefCell::new(None) };
     static PLAYBAR_HOOK: RefCell<Option<Rc<dyn Fn(PlayerEvent)>>> = const { RefCell::new(None) };
+    static TOGGLE_SRC_APPLY: RefCell<Option<Rc<dyn Fn(u64, Vec<MusicInfo>)>>> =
+        const { RefCell::new(None) };
+    static COVER_APPLY: RefCell<Option<Rc<dyn Fn(u64, Option<Vec<u8>>)>>> =
+        const { RefCell::new(None) };
 }
 
 fn sync_search_text_from_toolbar(state: &AppState) {
@@ -2229,6 +2233,66 @@ pub(crate) fn show_dislike_list(window: &ApplicationWindow, state: &Arc<AppState
     dialog.present();
 }
 
+fn playbar_status_line(state: &AppState, qlen: usize) -> String {
+    format!(
+        "{}  {} / {}  #{}/{}",
+        state.player.status(),
+        format_interval(state.player.position_ms()),
+        format_interval(state.player.duration_ms()),
+        state.player.index() + 1,
+        qlen.max(1),
+    )
+}
+
+fn playbar_lyric_line(state: &AppState) -> String {
+    if !state.settings.lock().status_bar_lyric {
+        return String::new();
+    }
+    let prefer_lx = state.settings.lock().is_play_lxlrc;
+    let lines = state.player.lyric_lines(prefer_lx);
+    if lines.is_empty() {
+        return String::new();
+    }
+    let idx = crate::source::lyric::current_line(&lines, state.player.position_ms());
+    lines
+        .get(idx)
+        .map(|l| l.text.clone())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_default()
+}
+
+fn fetch_cover_bytes(url: &str) -> Option<Vec<u8>> {
+    const MAX: u64 = 2 * 1024 * 1024;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .ok()?;
+    let resp = client.get(url).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if resp.content_length().is_some_and(|n| n > MAX) {
+        return None;
+    }
+    let bytes = resp.bytes().ok()?;
+    if bytes.len() as u64 > MAX {
+        return None;
+    }
+    Some(bytes.to_vec())
+}
+
+fn decode_cover_pixbuf(bytes: &[u8]) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+    let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+    loader.write(bytes).ok()?;
+    loader.close().ok()?;
+    let pixbuf = loader.pixbuf()?;
+    if pixbuf.width() > 128 || pixbuf.height() > 128 {
+        pixbuf.scale_simple(96, 96, gtk::gdk_pixbuf::InterpType::Bilinear)
+    } else {
+        Some(pixbuf)
+    }
+}
+
 fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     let outer = GtkBox::new(Orientation::Vertical, 0);
     outer.add_css_class("lx-playbar");
@@ -2259,34 +2323,58 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     bar.add_css_class("lx-playbar-controls");
     bar.set_hexpand(true);
 
-    let cover = Label::new(Some("LX"));
+    let cover = Image::from_icon_name("audio-x-generic-symbolic");
     cover.add_css_class("lx-cover");
+    cover.set_pixel_size(48);
     cover.set_halign(Align::Center);
     cover.set_valign(Align::Center);
     bar.append(&cover);
 
+    // Title/status stay compact on the left; lyric fills the gap before controls.
     let info = GtkBox::new(Orientation::Vertical, 2);
-    info.set_hexpand(true);
+    info.set_hexpand(false);
     info.set_valign(Align::Center);
+    info.set_width_request(160);
     let title = Label::new(Some("未在播放"));
     title.add_css_class("lx-title");
     title.set_halign(Align::Start);
     title.set_ellipsize(EllipsizeMode::End);
+    title.set_max_width_chars(18);
     let status = Label::new(Some("空闲"));
     status.add_css_class("lx-sub");
     status.set_halign(Align::Start);
+    status.set_ellipsize(EllipsizeMode::End);
+    status.set_max_width_chars(22);
     info.append(&title);
     info.append(&status);
     bar.append(&info);
 
+    let lyric_line = Label::new(None);
+    lyric_line.add_css_class("lx-playbar-lyric");
+    lyric_line.set_halign(Align::Fill);
+    lyric_line.set_valign(Align::Center);
+    lyric_line.set_hexpand(true);
+    lyric_line.set_ellipsize(EllipsizeMode::End);
+    lyric_line.set_xalign(0.5);
+    bar.append(&lyric_line);
+
     let controls = GtkBox::new(Orientation::Horizontal, 6);
     controls.set_valign(Align::Center);
+    controls.set_halign(Align::End);
+    controls.set_hexpand(false);
     controls.add_css_class("lx-play-controls");
 
     let add = Button::from_icon_name("list-add-symbolic");
     add.add_css_class("lx-play-ctrl");
-    let lyric = Button::from_icon_name("view-paged-symbolic");
-    lyric.add_css_class("lx-play-ctrl");
+    add.set_tooltip_text(Some("收藏"));
+    let toggle_src = MenuButton::new();
+    toggle_src.set_icon_name("view-refresh-symbolic");
+    toggle_src.add_css_class("lx-play-ctrl");
+    toggle_src.set_tooltip_text(Some("换源"));
+    let lyric_menu = MenuButton::new();
+    lyric_menu.set_icon_name("view-paged-symbolic");
+    lyric_menu.add_css_class("lx-play-ctrl");
+    lyric_menu.set_tooltip_text(Some("歌词"));
     let mute = Button::from_icon_name("audio-volume-high-symbolic");
     mute.add_css_class("lx-play-ctrl");
     let mode = Button::from_icon_name("media-playlist-repeat-symbolic");
@@ -2314,13 +2402,6 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
         state_md.toast(m.label());
         state_md.persist();
     });
-    let state_l = state.clone();
-    lyric.connect_clicked(move |_| {
-        let on = !state_l.settings.lock().desktop_lyric_enable;
-        state_l.settings.lock().desktop_lyric_enable = on;
-        state_l.persist();
-        bus::emit(UiWake::Lyric);
-    });
     let state_a = state.clone();
     add.connect_clicked(move |_| {
         if let Some(m) = state_a.player.current() {
@@ -2328,8 +2409,173 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
         }
     });
 
+    // Lyric menu: toggle status-bar lyric + desktop lyric.
+    {
+        let lyric_box = GtkBox::new(Orientation::Vertical, 4);
+        lyric_box.set_margin_top(8);
+        lyric_box.set_margin_bottom(8);
+        lyric_box.set_margin_start(10);
+        lyric_box.set_margin_end(10);
+        let status_chk = gtk::CheckButton::with_label("状态栏歌词");
+        status_chk.set_active(state.settings.lock().status_bar_lyric);
+        let desk_chk = gtk::CheckButton::with_label("桌面歌词");
+        desk_chk.set_active(state.settings.lock().desktop_lyric_enable);
+        let state_sb = state.clone();
+        let lyric_line_chk = lyric_line.clone();
+        status_chk.connect_toggled(move |b| {
+            state_sb.settings.lock().status_bar_lyric = b.is_active();
+            state_sb.persist();
+            let text = playbar_lyric_line(&state_sb);
+            lyric_line_chk.set_text(if b.is_active() { &text } else { "" });
+            state_sb.toast(if b.is_active() {
+                "已开启状态栏歌词"
+            } else {
+                "已关闭状态栏歌词"
+            });
+        });
+        let state_dl = state.clone();
+        desk_chk.connect_toggled(move |b| {
+            state_dl.settings.lock().desktop_lyric_enable = b.is_active();
+            state_dl.persist();
+            bus::emit(UiWake::Lyric);
+            state_dl.toast(if b.is_active() {
+                "已开启桌面歌词"
+            } else {
+                "已关闭桌面歌词"
+            });
+        });
+        lyric_box.append(&status_chk);
+        lyric_box.append(&desk_chk);
+        let lyric_pop = Popover::new();
+        lyric_pop.set_child(Some(&lyric_box));
+        lyric_menu.set_popover(Some(&lyric_pop));
+    }
+
+    // 换源：search other platforms for the current track, pick one to replace playback.
+    let toggle_popover = Popover::new();
+    let toggle_box = GtkBox::new(Orientation::Vertical, 6);
+    toggle_box.set_margin_top(8);
+    toggle_box.set_margin_bottom(8);
+    toggle_box.set_margin_start(10);
+    toggle_box.set_margin_end(10);
+    let toggle_status = Label::new(Some("点击查找其他音源"));
+    toggle_status.add_css_class("lx-sub");
+    toggle_status.set_halign(Align::Start);
+    toggle_box.append(&toggle_status);
+    let toggle_list = GtkBox::new(Orientation::Vertical, 4);
+    toggle_box.append(&toggle_list);
+    let toggle_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .min_content_width(280)
+        .max_content_height(280)
+        .child(&toggle_box)
+        .build();
+    toggle_popover.set_child(Some(&toggle_scroll));
+    toggle_src.set_popover(Some(&toggle_popover));
+    let toggle_gen = Arc::new(AtomicU64::new(0));
+    {
+        let state = state.clone();
+        let toggle_list = toggle_list.clone();
+        let toggle_status = toggle_status.clone();
+        let toggle_popover = toggle_popover.clone();
+        let toggle_gen_ui = toggle_gen.clone();
+        TOGGLE_SRC_APPLY.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::new(move |gen: u64, found: Vec<MusicInfo>| {
+                if toggle_gen_ui.load(Ordering::Relaxed) != gen {
+                    return;
+                }
+                while let Some(child) = toggle_list.first_child() {
+                    toggle_list.remove(&child);
+                }
+                if found.is_empty() {
+                    toggle_status.set_text("未找到可换源的结果");
+                    return;
+                }
+                toggle_status.set_text(&format!("找到 {} 个可用来源", found.len()));
+                for alt in found {
+                    let row = Button::new();
+                    row.add_css_class("lx-secondary");
+                    row.set_halign(Align::Fill);
+                    row.set_hexpand(true);
+                    let row_box = GtkBox::new(Orientation::Horizontal, 8);
+                    let badge = Label::new(Some(alt.source.short()));
+                    badge.add_css_class("lx-badge");
+                    let meta = GtkBox::new(Orientation::Vertical, 0);
+                    meta.set_hexpand(true);
+                    let title = Label::new(Some(&alt.name));
+                    title.set_halign(Align::Start);
+                    title.set_ellipsize(EllipsizeMode::End);
+                    title.set_max_width_chars(22);
+                    let sub = Label::new(Some(&format!(
+                        "{} · {}",
+                        alt.singer,
+                        alt.interval_or()
+                    )));
+                    sub.add_css_class("lx-sub");
+                    sub.set_halign(Align::Start);
+                    sub.set_ellipsize(EllipsizeMode::End);
+                    sub.set_max_width_chars(24);
+                    meta.append(&title);
+                    meta.append(&sub);
+                    row_box.append(&badge);
+                    row_box.append(&meta);
+                    row.set_child(Some(&row_box));
+                    let state_c = state.clone();
+                    let pop_c = toggle_popover.clone();
+                    row.connect_clicked(move |_| {
+                        state_c.toast(format!(
+                            "已换源为 {} · {}",
+                            alt.source.short(),
+                            alt.display_title()
+                        ));
+                        state_c.player.replace_current(alt.clone());
+                        pop_c.popdown();
+                    });
+                    toggle_list.append(&row);
+                }
+            }) as Rc<dyn Fn(u64, Vec<MusicInfo>)>);
+        });
+    }
+    {
+        let state = state.clone();
+        let toggle_list = toggle_list.clone();
+        let toggle_status = toggle_status.clone();
+        let toggle_gen = toggle_gen.clone();
+        toggle_popover.connect_show(move |_| {
+            while let Some(child) = toggle_list.first_child() {
+                toggle_list.remove(&child);
+            }
+            let Some(music) = state.player.current().map(|m| (*m).clone()) else {
+                toggle_status.set_text("当前没有正在播放的歌曲");
+                return;
+            };
+            toggle_status.set_text("正在查找其他音源…");
+            let my_gen = toggle_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            let state_w = state.clone();
+            let gen_w = toggle_gen.clone();
+            let _ = std::thread::Builder::new()
+                .name("lx-toggle-src".into())
+                .stack_size(crate::core::mem::WORKER_STACK)
+                .spawn(move || {
+                    let found = state_w.sources.find_other_sources(&music);
+                    if gen_w.load(Ordering::Relaxed) != my_gen {
+                        return;
+                    }
+                    let _ = glib::idle_add_once(move || {
+                        TOGGLE_SRC_APPLY.with(|slot| {
+                            if let Some(apply) = slot.borrow().clone() {
+                                apply(my_gen, found);
+                            }
+                        });
+                    });
+                });
+        });
+    }
+
     controls.append(&add);
-    controls.append(&lyric);
+    controls.append(&toggle_src);
+    controls.append(&lyric_menu);
     controls.append(&mute);
     controls.append(&mode);
     controls.append(&prev);
@@ -2340,6 +2586,7 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
 
     let state_tick = state.clone();
     let title_c = title.clone();
+    let lyric_line_c = lyric_line.clone();
     let status_c = status.clone();
     let progress_c = progress.clone();
     let play_c = play.clone();
@@ -2349,11 +2596,29 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     let last_playbar_meta = Rc::new(RefCell::new(String::new()));
     let last_play_icon = Rc::new(RefCell::new(String::new()));
     let last_music_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-    let cached_cover: Rc<RefCell<String>> = Rc::new(RefCell::new("LX".into()));
+    let cover_gen = Arc::new(AtomicU64::new(0));
     let cached_queue_len = Rc::new(RefCell::new(1usize));
+    {
+        let cover_c = cover_c.clone();
+        let cover_gen_ui = cover_gen.clone();
+        COVER_APPLY.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::new(move |gen: u64, bytes: Option<Vec<u8>>| {
+                if cover_gen_ui.load(Ordering::Relaxed) != gen {
+                    return;
+                }
+                if let Some(pb) = bytes.as_deref().and_then(decode_cover_pixbuf) {
+                    let texture = gtk::gdk::Texture::for_pixbuf(&pb);
+                    cover_c.set_paintable(Some(&texture));
+                } else {
+                    cover_c.set_icon_name(Some("audio-x-generic-symbolic"));
+                }
+            }) as Rc<dyn Fn(u64, Option<Vec<u8>>)>);
+        });
+    }
     let paint_meta = {
         let state_tick = state_tick.clone();
         let title_c = title_c.clone();
+        let lyric_line_c = lyric_line_c.clone();
         let status_c = status_c.clone();
         let play_c = play_c.clone();
         let cover_c = cover_c.clone();
@@ -2361,56 +2626,61 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
         let last_playbar_meta = last_playbar_meta.clone();
         let last_play_icon = last_play_icon.clone();
         let last_music_id = last_music_id.clone();
-        let cached_cover = cached_cover.clone();
+        let cover_gen = cover_gen.clone();
         let cached_queue_len = cached_queue_len.clone();
         Rc::new(move || {
             let playing = state_tick.player.is_playing();
             let mode_icon = state_tick.player.mode().icon();
             let mut title = String::new();
-            let cover = if let Some(m) = state_tick.player.current() {
+            if let Some(m) = state_tick.player.current() {
                 title = m.display_title();
                 let id = m.id.clone();
                 if last_music_id.borrow().as_deref() != Some(id.as_str()) {
-                    // Never call sources.pic() here — that can block the UI thread on HTTP.
-                    let next = if m.pic_url.as_deref().is_some_and(|p| !p.is_empty()) {
-                        String::from("封面")
-                    } else {
-                        String::from("LX")
-                    };
-                    *cached_cover.borrow_mut() = next.clone();
-                    *last_music_id.borrow_mut() = Some(id);
+                    cover_c.set_icon_name(Some("audio-x-generic-symbolic"));
+                    *last_music_id.borrow_mut() = Some(id.clone());
                     *cached_queue_len.borrow_mut() = state_tick.player.queue_len().max(1);
-                    next
-                } else {
-                    cached_cover.borrow().clone()
+                    let my_gen = cover_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    let state_w = state_tick.clone();
+                    let music = (*m).clone();
+                    let gen_w = cover_gen.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("lx-cover".into())
+                        .stack_size(crate::core::mem::WORKER_STACK)
+                        .spawn(move || {
+                            let url = state_w.sources.pic(&music);
+                            let bytes = url.as_deref().and_then(fetch_cover_bytes);
+                            if gen_w.load(Ordering::Relaxed) != my_gen {
+                                return;
+                            }
+                            let _ = glib::idle_add_once(move || {
+                                COVER_APPLY.with(|slot| {
+                                    if let Some(apply) = slot.borrow().clone() {
+                                        apply(my_gen, bytes);
+                                    }
+                                });
+                            });
+                        });
                 }
-            } else {
-                if last_music_id.borrow().is_some() {
-                    *cached_cover.borrow_mut() = "LX".into();
-                    *last_music_id.borrow_mut() = None;
-                    *cached_queue_len.borrow_mut() = 1;
-                }
-                cached_cover.borrow().clone()
-            };
+            } else if last_music_id.borrow().is_some() {
+                cover_gen.fetch_add(1, Ordering::Relaxed);
+                cover_c.set_icon_name(Some("audio-x-generic-symbolic"));
+                *last_music_id.borrow_mut() = None;
+                *cached_queue_len.borrow_mut() = 1;
+            }
             let qlen = *cached_queue_len.borrow();
-            let status = format!(
-                "{}  {} / {}  #{}/{}",
-                state_tick.player.status(),
-                format_interval(state_tick.player.position_ms()),
-                format_interval(state_tick.player.duration_ms()),
-                state_tick.player.index() + 1,
-                qlen,
-            );
+            let status = playbar_status_line(&state_tick, qlen);
+            let lyric_text = playbar_lyric_line(&state_tick);
             let play_icon = if playing {
                 "media-playback-pause-symbolic"
             } else {
                 "media-playback-start-symbolic"
             };
-            let meta = format!("{mode_icon}\n{title}\n{cover}\n{status}");
+            let meta = format!("{mode_icon}\n{title}\n{lyric_text}\n{status}");
             if *last_playbar_meta.borrow() != meta {
                 mode_c.set_icon_name(mode_icon);
                 title_c.set_text(&title);
-                cover_c.set_text(&cover);
+                let show_lyric = state_tick.settings.lock().status_bar_lyric;
+                lyric_line_c.set_text(if show_lyric { &lyric_text } else { "" });
                 status_c.set_text(&status);
                 *last_playbar_meta.borrow_mut() = meta;
             }
@@ -2422,6 +2692,7 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     };
     let paint_progress = {
         let state_tick = state_tick.clone();
+        let lyric_line_c = lyric_line_c.clone();
         let status_c = status_c.clone();
         let progress_c = progress_c.clone();
         let seeking_tick = seeking_tick.clone();
@@ -2433,28 +2704,21 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
             if !*seeking_tick.borrow() {
                 progress_c.set_value(progress);
             }
-            // Refresh time text cheaply without rebuilding title/cover.
-            if last_music_id.borrow().is_some() {
-                let status = format!(
-                    "{}  {} / {}  #{}/{}",
-                    state_tick.player.status(),
-                    format_interval(state_tick.player.position_ms()),
-                    format_interval(state_tick.player.duration_ms()),
-                    state_tick.player.index() + 1,
-                    *cached_queue_len.borrow(),
-                );
-                // Keep meta cache coherent if status line is part of it.
-                let mut meta = last_playbar_meta.borrow_mut();
-                if let Some(pos) = meta.rfind('\n') {
-                    let prefix = meta[..=pos].to_string();
-                    let next = format!("{prefix}{status}");
-                    if *meta != next {
-                        status_c.set_text(&status);
-                        *meta = next;
-                    }
-                } else {
-                    status_c.set_text(&status);
-                }
+            if last_music_id.borrow().is_none() {
+                return;
+            }
+            let status = playbar_status_line(&state_tick, *cached_queue_len.borrow());
+            let lyric_text = playbar_lyric_line(&state_tick);
+            let mut meta = last_playbar_meta.borrow_mut();
+            let lines: Vec<&str> = meta.lines().collect();
+            let mode = lines.first().copied().unwrap_or("");
+            let title = lines.get(1).copied().unwrap_or("");
+            let next = format!("{mode}\n{title}\n{lyric_text}\n{status}");
+            if *meta != next {
+                let show_lyric = state_tick.settings.lock().status_bar_lyric;
+                lyric_line_c.set_text(if show_lyric { &lyric_text } else { "" });
+                status_c.set_text(&status);
+                *meta = next;
             }
         }) as Rc<dyn Fn()>
     };

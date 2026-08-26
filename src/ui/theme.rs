@@ -365,15 +365,11 @@ headerbar .title {{
   font-size: {fs_nav};
 }}
 .lx-cover {{
-  background: {active_bg};
-  color: {p};
-  font-weight: 700;
-  font-size: {fs_cap};
   min-width: {sz_cover};
   min-height: {sz_cover};
   border-radius: {r_md};
   border: 1px solid {border};
-  box-shadow: none;
+  background: {active_bg};
 }}
 .lx-title {{
   font-weight: 600;
@@ -384,6 +380,14 @@ headerbar .title {{
   color: {muted};
   font-size: {fs_sub};
   font-weight: 400;
+}}
+.lx-playbar-lyric {{
+  color: {p};
+  font-size: {fs_title};
+  font-weight: 500;
+  min-width: 80px;
+  padding-left: 8px;
+  padding-right: 8px;
 }}
 .lx-play-main {{
   min-width: {sz_play};

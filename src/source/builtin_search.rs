@@ -791,6 +791,193 @@ pub(crate) fn qq_musicu(payload: &Value) -> Result<Value> {
     )
 }
 
+/// Find alternate platform copies of a track (desktop `musicSdk.findMusic`).
+///
+/// Searches every online source for `name + singer`, then keeps the best few
+/// matches so the playbar “换源” UI can offer a short pick list.
+pub fn find_music(music: &MusicInfo) -> Vec<MusicInfo> {
+    let keyword = format!("{} {}", music.name.trim(), music.singer.trim());
+    let keyword = keyword.trim();
+    if keyword.is_empty() {
+        return Vec::new();
+    }
+
+    let target = MatchTarget::from_music(music);
+    let keyword = keyword.to_string();
+    let sources = Source::all_online();
+    let mut per_source: Vec<(Source, Vec<MusicInfo>)> = Vec::new();
+
+    for chunk in sources.chunks(crate::core::mem::SEARCH_PARALLEL) {
+        let handles: Vec<_> = chunk
+            .iter()
+            .map(|&src| {
+                let kw = keyword.clone();
+                std::thread::Builder::new()
+                    .name(format!("lx-find-{}", src.id()))
+                    .stack_size(crate::core::mem::WORKER_STACK)
+                    .spawn(move || {
+                        search_one(&kw, src.id(), 1)
+                            .map(|r| (src, r.list))
+                            .unwrap_or((src, Vec::new()))
+                    })
+                    .ok()
+            })
+            .flatten()
+            .collect();
+        for handle in handles {
+            if let Ok(pair) = handle.join() {
+                per_source.push(pair);
+            }
+        }
+    }
+
+    let mut ranked = Vec::new();
+    for (src, list) in per_source {
+        let _ = src;
+        let mut best: Vec<(i32, MusicInfo)> = list
+            .into_iter()
+            .filter(|m| m.id != music.id)
+            .filter_map(|m| {
+                let score = target.score(&m);
+                (score > 0).then_some((score, m))
+            })
+            .collect();
+        best.sort_by(|a, b| b.0.cmp(&a.0));
+        // One strong hit per source keeps the popover short.
+        if let Some((_, m)) = best.into_iter().next() {
+            ranked.push(m);
+        }
+    }
+    ranked.sort_by(|a, b| {
+        target
+            .score(b)
+            .cmp(&target.score(a))
+            .then_with(|| a.source.id().cmp(b.source.id()))
+    });
+    ranked
+}
+
+struct MatchTarget {
+    name: String,
+    singer: String,
+    album: String,
+    interval_sec: i64,
+}
+
+impl MatchTarget {
+    fn from_music(music: &MusicInfo) -> Self {
+        Self {
+            name: filter_str(&music.name),
+            singer: filter_str(&sort_singers(&music.singer)),
+            album: filter_str(&music.album),
+            interval_sec: parse_interval_secs(music.interval.as_deref().unwrap_or("")),
+        }
+    }
+
+    fn score(&self, cand: &MusicInfo) -> i32 {
+        let name = filter_str(&cand.name);
+        let singer = filter_str(&sort_singers(&cand.singer));
+        let album = filter_str(&cand.album);
+        let intv = parse_interval_secs(cand.interval.as_deref().unwrap_or(""));
+        if self.interval_sec > 0 && intv > 0 && (self.interval_sec - intv).abs() >= 5 {
+            return 0;
+        }
+        let mut score = 0;
+        if !name.is_empty() && name == self.name {
+            score += 40;
+        } else if includes_str(&self.name, &name) {
+            score += 20;
+        } else {
+            return 0;
+        }
+        if !singer.is_empty() && singer == self.singer {
+            score += 30;
+        } else if includes_str(&self.singer, &singer) {
+            score += 15;
+        }
+        if !album.is_empty() && album == self.album {
+            score += 10;
+        }
+        if self.interval_sec > 0 && intv > 0 && (self.interval_sec - intv).abs() < 5 {
+            score += 5;
+        }
+        score
+    }
+}
+
+fn sort_singers(singer: &str) -> String {
+    let parts: Vec<_> = singer
+        .split(|c: char| {
+            matches!(c, '、' | '&' | ';' | '；' | '/' | ',' | '，' | '|')
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() <= 1 {
+        return singer.trim().to_string();
+    }
+    let mut parts = parts;
+    parts.sort();
+    parts.join("、")
+}
+
+fn filter_str(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                ' ' | '\''
+                    | '.'
+                    | ','
+                    | '，'
+                    | '&'
+                    | '"'
+                    | '、'
+                    | '('
+                    | ')'
+                    | '（'
+                    | '）'
+                    | '`'
+                    | '~'
+                    | '-'
+                    | '<'
+                    | '>'
+                    | '|'
+                    | '/'
+                    | ']'
+                    | '['
+                    | '!'
+                    | '！'
+            )
+        })
+        .collect::<String>()
+        .to_lowercase()
+}
+
+fn includes_str(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return a.is_empty() && b.is_empty();
+    }
+    a.contains(b) || b.contains(a)
+}
+
+fn parse_interval_secs(interval: &str) -> i64 {
+    if interval.is_empty() {
+        return 0;
+    }
+    let mut unit = 1i64;
+    let mut total = 0i64;
+    for part in interval.split(':').rev() {
+        if let Ok(n) = part.parse::<i64>() {
+            total += n * unit;
+            unit *= 60;
+        } else {
+            return 0;
+        }
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,5 +992,30 @@ mod tests {
         assert_eq!(music.id, "kg_123");
         assert_eq!(music.qualitys, ["128k", "320k"]);
         assert_eq!(music.meta.unwrap()["hash"], "abc");
+    }
+
+    #[test]
+    fn scores_exact_title_match() {
+        let target = MatchTarget {
+            name: "海阔天空".into(),
+            singer: "beyond".into(),
+            album: String::new(),
+            interval_sec: 326,
+        };
+        let cand = MusicInfo {
+            id: "wy_1".into(),
+            name: "海阔天空".into(),
+            singer: "Beyond".into(),
+            album: String::new(),
+            source: Source::Wy,
+            interval: Some("05:26".into()),
+            duration_ms: 326_000,
+            pic_url: None,
+            file_path: None,
+            song_id: None,
+            qualitys: vec![],
+            meta: None,
+        };
+        assert!(target.score(&cand) >= 70);
     }
 }
