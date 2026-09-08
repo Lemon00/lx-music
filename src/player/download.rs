@@ -1,5 +1,6 @@
 use crate::core::db::Db;
 use crate::core::models::{DownloadStatus, DownloadTask};
+use crate::core::settings::Settings;
 use crate::source::SourceHub;
 use lofty::config::WriteOptions;
 use lofty::file::AudioFile;
@@ -61,10 +62,8 @@ impl DownloadWorker {
                 crate::ui::bus::emit(UiWake::Data);
                 match run_one(&db, &sources, &mut task) {
                     Ok(()) => {
-                        let paused = db
-                            .downloads()
-                            .into_iter()
-                            .any(|saved| saved.id == task.id && saved.status == DownloadStatus::Pause);
+                        let paused =
+                            matches!(db.download_status(&task.id), Some(DownloadStatus::Pause));
                         if paused {
                             task.status = DownloadStatus::Pause;
                             task.status_text = "已暂停（当前文件已完成，可继续播放）".into();
@@ -91,6 +90,8 @@ impl DownloadWorker {
 }
 
 fn run_one(db: &Db, sources: &SourceHub, task: &mut DownloadTask) -> Result<(), String> {
+    // One settings snapshot per job — helpers must not re-read the config file.
+    let settings = Settings::load();
     if let Some(parent) = Path::new(&task.save_path).parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -100,7 +101,7 @@ fn run_one(db: &Db, sources: &SourceHub, task: &mut DownloadTask) -> Result<(), 
         return Ok(());
     }
 
-    let url = resolve_download_url(sources, task)?;
+    let url = resolve_download_url(sources, task, &settings)?;
     if Path::new(&url).exists() {
         fs::copy(&url, &task.save_path).map_err(|e| e.to_string())?;
         task.downloaded = fs::metadata(&task.save_path).map(|m| m.len()).unwrap_or(0);
@@ -126,15 +127,19 @@ fn run_one(db: &Db, sources: &SourceHub, task: &mut DownloadTask) -> Result<(), 
             task.total = written;
         }
     }
-    write_sidecars(sources, task);
-    embed_metadata(sources, task);
+    write_sidecars(sources, task, &settings);
+    embed_metadata(sources, task, &settings);
     let _ = db.save_url(&task.music.id, &task.save_path);
     Ok(())
 }
 
 /// Resolve a download URL, optionally retrying alternate user APIs when
 /// `download_use_other_source` is enabled.
-fn resolve_download_url(sources: &SourceHub, task: &DownloadTask) -> Result<String, String> {
+fn resolve_download_url(
+    sources: &SourceHub,
+    task: &DownloadTask,
+    settings: &Settings,
+) -> Result<String, String> {
     if task.music.source == crate::core::models::Source::Local {
         return task
             .music
@@ -148,7 +153,6 @@ fn resolve_download_url(sources: &SourceHub, task: &DownloadTask) -> Result<Stri
         Ok(url) if !url.is_empty() => return Ok(url),
         Ok(_) => {}
         Err(e) => {
-            let settings = crate::core::settings::Settings::load();
             if !settings.download_use_other_source {
                 return Err(e.to_string());
             }
@@ -156,7 +160,6 @@ fn resolve_download_url(sources: &SourceHub, task: &DownloadTask) -> Result<Stri
         }
     }
 
-    let settings = crate::core::settings::Settings::load();
     if !settings.download_use_other_source {
         return Err("未获取到下载地址".into());
     }
@@ -184,8 +187,7 @@ fn resolve_download_url(sources: &SourceHub, task: &DownloadTask) -> Result<Stri
     Err(last_err)
 }
 
-fn write_sidecars(sources: &SourceHub, task: &DownloadTask) {
-    let settings = crate::core::settings::Settings::load();
+fn write_sidecars(sources: &SourceHub, task: &DownloadTask, settings: &Settings) {
     if !settings.download_lrc {
         return;
     }
@@ -222,8 +224,7 @@ fn write_text_sidecar(audio_path: &str, ext: &str, text: &str, format: &str) {
     }
 }
 
-fn embed_metadata(sources: &SourceHub, task: &DownloadTask) {
-    let settings = crate::core::settings::Settings::load();
+fn embed_metadata(sources: &SourceHub, task: &DownloadTask, settings: &Settings) {
     let path = Path::new(&task.save_path);
     let ext = path
         .extension()

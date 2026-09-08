@@ -267,13 +267,7 @@ impl AppState {
         if !self.settings.lock().download_enable {
             return;
         }
-        let busy = self.db.downloads().iter().any(|t| {
-            matches!(
-                t.status,
-                crate::core::models::DownloadStatus::Waiting | crate::core::models::DownloadStatus::Run
-            )
-        });
-        if busy {
+        if self.db.has_pending_downloads() {
             self.ensure_download_worker();
         }
     }

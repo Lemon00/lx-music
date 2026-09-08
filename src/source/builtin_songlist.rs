@@ -2,8 +2,8 @@
 
 use crate::source::builtin_search::{
     http_get_bytes_with_headers, http_get_json, http_get_json_with_headers, parse_kg_item,
-    parse_kw_item, parse_mg_item, parse_tx_item, qq_musicu, string, strip_jsonp,
-    value_u32, value_u64, wy_fetch_songs_by_ids, MG_HEADERS, MG_UA, TX_HEADERS, WY_HEADERS,
+    parse_kw_item, parse_mg_item, parse_tx_item, qq_musicu, string, strip_jsonp, value_u32,
+    value_u64, wy_fetch_songs_by_ids, wy_weapi_post, MG_HEADERS, MG_UA, TX_HEADERS, WY_HEADERS,
 };
 use crate::core::models::{
     MusicInfo, OnlineSongList, SongListTag, SongListTagGroup, SongListTags, Source,
@@ -544,18 +544,23 @@ fn tx_song_list_detail(list: &OnlineSongList, _page: u32) -> Result<Vec<MusicInf
 
 fn wy_song_lists(sort: &str, tag_id: &str, page: u32) -> Result<Vec<OnlineSongList>> {
     let page = page.max(1);
-    let order = if sort == "new" { "new" } else { "hot" };
+    // NetEase retired playlist `order=new` (weapi still returns code=200 with an empty
+    // list). Desktop musicSdk already dropped the "最新" chip for wy; map everything to hot.
+    let _ = sort;
+    let order = "hot";
     let offset = (page - 1) * LIST_LIMIT;
-    let cat = if tag_id.is_empty() {
-        "全部".to_string()
-    } else {
-        tag_id.to_string()
-    };
-    let cat_enc = urlencoding::encode(&cat);
-    let url = format!(
-        "https://music.163.com/api/playlist/list?cat={cat_enc}&order={order}&limit={LIST_LIMIT}&offset={offset}"
-    );
-    let value = http_get_json_with_headers(&url, WY_HEADERS)?;
+    let cat = if tag_id.is_empty() { "全部" } else { tag_id };
+    let value = wy_weapi_post(
+        "https://music.163.com/weapi/playlist/list",
+        &json!({
+            "cat": cat,
+            "order": order,
+            "limit": LIST_LIMIT,
+            "offset": offset,
+            "total": true,
+        }),
+    )
+    .context("网易歌单列表请求失败")?;
     if value.get("code").and_then(value_u32) != Some(200) {
         bail!(
             "网易歌单列表失败: {}",
@@ -570,7 +575,87 @@ fn wy_song_lists(sort: &str, tag_id: &str, page: u32) -> Result<Vec<OnlineSongLi
 }
 
 fn wy_tags() -> Result<SongListTags> {
-    // NetEase catalogue needs weapi; ship the same public cats the web player accepts.
+    match wy_tags_weapi() {
+        Ok(tags) if !tags.groups.is_empty() || !tags.hot.is_empty() => Ok(tags),
+        Ok(_) | Err(_) => Ok(wy_tags_fallback()),
+    }
+}
+
+fn wy_tags_weapi() -> Result<SongListTags> {
+    let catalogue = wy_weapi_post(
+        "https://music.163.com/weapi/playlist/catalogue",
+        &json!({}),
+    )
+    .context("网易歌单分类请求失败")?;
+    if catalogue.get("code").and_then(value_u32) != Some(200) {
+        bail!("网易歌单分类失败");
+    }
+    let mut groups: Vec<SongListTagGroup> = catalogue
+        .get("categories")
+        .and_then(Value::as_object)
+        .map(|cats| {
+            let mut keys: Vec<_> = cats.keys().cloned().collect();
+            keys.sort_by(|a, b| {
+                a.parse::<i64>()
+                    .unwrap_or(0)
+                    .cmp(&b.parse::<i64>().unwrap_or(0))
+            });
+            keys.into_iter()
+                .filter_map(|key| {
+                    let name = cats.get(&key)?.as_str()?.to_string();
+                    let category = key.parse::<i64>().ok()?;
+                    let tags = catalogue
+                        .get("sub")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter(|item| {
+                                    item.get("category").and_then(Value::as_i64) == Some(category)
+                                })
+                                .filter_map(|item| {
+                                    let name = string(item, &["name"])?;
+                                    Some(SongListTag {
+                                        id: name.clone(),
+                                        name,
+                                    })
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    Some(SongListTagGroup { name, tags })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    groups.retain(|g| !g.tags.is_empty());
+
+    let hot = wy_weapi_post("https://music.163.com/weapi/playlist/hottags", &json!({}))
+        .ok()
+        .filter(|v| v.get("code").and_then(value_u32) == Some(200))
+        .and_then(|v| {
+            v.get("tags").and_then(Value::as_array).map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let name = item
+                            .pointer("/playlistTag/name")
+                            .and_then(Value::as_str)?
+                            .to_string();
+                        Some(SongListTag {
+                            id: name.clone(),
+                            name,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .unwrap_or_default();
+
+    Ok(SongListTags { hot, groups })
+}
+
+fn wy_tags_fallback() -> SongListTags {
     let groups: Vec<SongListTagGroup> = [
         (
             "语种",
@@ -628,7 +713,7 @@ fn wy_tags() -> Result<SongListTags> {
         name: t.into(),
     })
     .collect();
-    Ok(SongListTags { hot, groups })
+    SongListTags { hot, groups }
 }
 
 fn wy_song_list_detail(list: &OnlineSongList, page: u32) -> Result<Vec<MusicInfo>> {
@@ -637,7 +722,13 @@ fn wy_song_list_detail(list: &OnlineSongList, page: u32) -> Result<Vec<MusicInfo
     let limit = crate::core::mem::DETAIL_SONG_LIMIT;
     let offset = (page - 1) as u64 * limit as u64;
     let url = format!("https://music.163.com/api/v6/playlist/detail?id={id}");
-    let value = http_get_json_with_headers(&url, WY_HEADERS)?;
+    let value = http_get_json_with_headers(&url, WY_HEADERS).context("网易歌单详情请求失败")?;
+    if value.get("code").and_then(value_u32) != Some(200) {
+        bail!(
+            "网易歌单详情失败: {}",
+            value.get("msg").and_then(Value::as_str).unwrap_or("未知错误")
+        );
+    }
     let ids = value
         .pointer("/playlist/trackIds")
         .and_then(Value::as_array)
@@ -651,6 +742,9 @@ fn wy_song_list_detail(list: &OnlineSongList, page: u32) -> Result<Vec<MusicInfo
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    if ids.is_empty() {
+        bail!("网易歌单无歌曲或 trackIds 为空");
+    }
     wy_fetch_songs_by_ids(&ids)
 }
 
@@ -1134,5 +1228,15 @@ mod tests {
         assert!(supports(Source::Tx));
         assert!(supports(Source::Wy));
         assert!(supports(Source::Mg));
+    }
+
+    #[test]
+    fn wy_weapi_list_and_tags() {
+        for sort in ["hot", "new", "recommend"] {
+            let lists = wy_song_lists(sort, "", 1).expect(sort);
+            assert!(!lists.is_empty(), "weapi list empty for sort={sort}");
+        }
+        let tags = wy_tags().expect("wy tags");
+        assert!(!tags.groups.is_empty() || !tags.hot.is_empty());
     }
 }

@@ -511,6 +511,36 @@ impl Db {
         Ok(())
     }
 
+    /// Cheap busy check for startup: no `music_json` deserialize.
+    pub fn has_pending_downloads(&self) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM download_list WHERE status IN ('Waiting', 'Run') LIMIT 1",
+            [],
+            |_| Ok(()),
+        )
+        .is_ok()
+    }
+
+    pub fn download_status(&self, id: &str) -> Option<DownloadStatus> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT status FROM download_list WHERE id = ?1",
+            params![id],
+            |row| {
+                let status: String = row.get(0)?;
+                Ok(match status.as_str() {
+                    "Run" => DownloadStatus::Run,
+                    "Pause" => DownloadStatus::Pause,
+                    "Error" => DownloadStatus::Error,
+                    "Completed" => DownloadStatus::Completed,
+                    _ => DownloadStatus::Waiting,
+                })
+            },
+        )
+        .ok()
+    }
+
     pub fn downloads(&self) -> Vec<DownloadTask> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = match conn.prepare(

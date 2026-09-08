@@ -8,6 +8,7 @@ mod ui;
 
 use gio::ApplicationFlags;
 use gtk::prelude::*;
+use std::sync::{Arc, Mutex};
 
 fn main() -> anyhow::Result<()> {
     // Must happen before GTK/GIO init so portable schemas and loaders resolve.
@@ -31,32 +32,11 @@ fn main() -> anyhow::Result<()> {
 
     let state = core::state::AppState::new()?;
     core::scheme::apply_startup_args(&state);
-    state.start_download_worker_if_needed();
-    let settings = state.settings.lock().clone();
-    let _openapi = if settings.open_api_enable {
-        Some(services::openapi::OpenApi::spawn(
-            state.player.clone(),
-            settings.open_api_port,
-            settings.open_api_bind_lan,
-        ))
-    } else {
-        None
-    };
-    let _sync = if settings.sync_enable && settings.sync_mode == "server" {
-        let port = settings.sync_server_port.parse().unwrap_or(23332);
-        Some(services::sync::SyncService::spawn_server(
-            state.db.clone(),
-            port,
-            false,
-        ))
-    } else {
-        None
-    };
 
-    // Power-save inhibitor listens on its own player subscription.
-    services::power::spawn(state.clone(), state.player.subscribe());
-    #[cfg(target_os = "linux")]
-    services::mpris::spawn(state.clone(), state.player.subscribe());
+    // Keep stoppable service handles so shutdown can still tear them down even
+    // though they start only after the first window frame.
+    let openapi_slot: Arc<Mutex<Option<services::openapi::OpenApi>>> = Arc::new(Mutex::new(None));
+    let sync_slot: Arc<Mutex<Option<services::sync::SyncService>>> = Arc::new(Mutex::new(None));
 
     // NON_UNIQUE avoids D-Bus single-instance register timeouts when a previous
     // process is hung / zombie, or the session bus is slow / broken.
@@ -65,11 +45,9 @@ fn main() -> anyhow::Result<()> {
         .flags(ApplicationFlags::NON_UNIQUE)
         .build();
     let state_ui = state.clone();
+    let openapi_ui = openapi_slot.clone();
+    let sync_ui = sync_slot.clone();
     app.connect_activate(move |app| {
-        {
-            let s = state_ui.settings.lock().clone();
-            state_ui.player.apply_fx_settings(&s);
-        }
         let window = ui::build(app, state_ui.clone());
         let hotkeys = ui::hotkey::HotKeyManager::new();
         hotkeys.attach_local(&window, &state_ui);
@@ -82,13 +60,43 @@ fn main() -> anyhow::Result<()> {
         }
         std::mem::forget(_tray);
         std::mem::forget(hotkeys);
+
+        // Defer non-first-frame work until after present() so the window paints sooner.
+        let state = state_ui.clone();
+        let openapi_slot = openapi_ui.clone();
+        let sync_slot = sync_ui.clone();
+        gtk::glib::idle_add_local_once(move || {
+            let settings = state.settings.lock().clone();
+            state.player.apply_fx_settings(&settings);
+            state.start_download_worker_if_needed();
+            if settings.open_api_enable {
+                let api = services::openapi::OpenApi::spawn(
+                    state.player.clone(),
+                    settings.open_api_port,
+                    settings.open_api_bind_lan,
+                );
+                *openapi_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(api);
+            }
+            if settings.sync_enable && settings.sync_mode == "server" {
+                let port = settings.sync_server_port.parse().unwrap_or(23332);
+                let sync = services::sync::SyncService::spawn_server(state.db.clone(), port, false);
+                *sync_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(sync);
+            }
+            services::power::spawn(state.clone(), state.player.subscribe());
+            #[cfg(target_os = "linux")]
+            services::mpris::spawn(state.clone(), state.player.subscribe());
+        });
     });
     app.run();
     state.stop_download_worker();
-    if let Some(api) = _openapi.as_ref() {
+    if let Some(api) = openapi_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
         api.stop();
     }
-    if let Some(sync) = _sync.as_ref() {
+    if let Some(sync) = sync_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
         sync.stop();
     }
     state.persist_now();

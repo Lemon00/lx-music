@@ -296,24 +296,42 @@ impl SourceHub {
     }
 
     pub fn song_lists(&self, source: Source, sort: &str, tag_id: &str) -> Vec<OnlineSongList> {
-        crate::source::builtin_songlist::supports(source)
-            .then(|| crate::source::builtin_songlist::song_lists(source, sort, tag_id, 1).ok())
-            .flatten()
-            .unwrap_or_default()
+        if !crate::source::builtin_songlist::supports(source) {
+            return Vec::new();
+        }
+        match crate::source::builtin_songlist::song_lists(source, sort, tag_id, 1) {
+            Ok(list) => list,
+            Err(e) => {
+                eprintln!("song_lists[{}]: {e:#}", source.id());
+                Vec::new()
+            }
+        }
     }
 
     pub fn song_list_tags(&self, source: Source) -> SongListTags {
-        crate::source::builtin_songlist::supports(source)
-            .then(|| crate::source::builtin_songlist::song_list_tags(source).ok())
-            .flatten()
-            .unwrap_or_default()
+        if !crate::source::builtin_songlist::supports(source) {
+            return SongListTags::default();
+        }
+        match crate::source::builtin_songlist::song_list_tags(source) {
+            Ok(tags) => tags,
+            Err(e) => {
+                eprintln!("song_list_tags[{}]: {e:#}", source.id());
+                SongListTags::default()
+            }
+        }
     }
 
     pub fn song_list_detail(&self, list: &OnlineSongList) -> Vec<MusicInfo> {
-        crate::source::builtin_songlist::supports(list.source)
-            .then(|| crate::source::builtin_songlist::song_list_detail(list, 1).ok())
-            .flatten()
-            .unwrap_or_default()
+        if !crate::source::builtin_songlist::supports(list.source) {
+            return Vec::new();
+        }
+        match crate::source::builtin_songlist::song_list_detail(list, 1) {
+            Ok(songs) => songs,
+            Err(e) => {
+                eprintln!("song_list_detail[{}]: {e:#}", list.source.id());
+                Vec::new()
+            }
+        }
     }
 
     pub fn boards(&self, source: Source) -> Vec<Board> {

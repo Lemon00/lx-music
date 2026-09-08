@@ -250,9 +250,9 @@ headerbar .title {{
   color: {p};
 }}
 .lx-tab:checked {{
-  background: {p};
+  background: {active_bg};
   border-color: {p};
-  color: white;
+  color: {p};
   font-weight: 600;
 }}
 .lx-section-title {{
@@ -264,7 +264,8 @@ headerbar .title {{
 .lx-status {{
   color: {muted};
   font-size: {fs_sub};
-  padding: {gap_xs} {gap_xs} {gap_sm};
+  padding: {gap_sm} {gap_xs} {gap_sm};
+  min-height: {mh_toast};
 }}
 .lx-playbar {{
   background: {playbar};
@@ -380,6 +381,7 @@ headerbar .title {{
   color: {muted};
   font-size: {fs_sub};
   font-weight: 400;
+  letter-spacing: 0.2px;
 }}
 .lx-playbar-lyric {{
   color: {p};
@@ -436,6 +438,11 @@ headerbar .title {{
   border-radius: {r_md};
   border: 1px solid transparent;
 }}
+/* Alternating rows. Deliberately a single class so `:hover` and `.active`
+   (two classes) still win over it. */
+.lx-row-alt {{
+  background: {border};
+}}
 .lx-row:hover {{
   background: {hover};
   border-color: {border};
@@ -458,6 +465,8 @@ headerbar .title {{
   color: {subtle};
   font-size: {fs_cap};
   min-width: {w_row_index};
+  /* Tabular figures: digits keep equal width so the column does not jitter. */
+  font-variant-numeric: tabular-nums;
 }}
 .lx-row-title {{
   font-weight: 500;
@@ -468,6 +477,7 @@ headerbar .title {{
   color: {subtle};
   font-size: {fs_cap};
   min-width: {w_dur};
+  font-variant-numeric: tabular-nums;
 }}
 .lx-row-actions button,
 .lx-row > button {{
@@ -490,8 +500,8 @@ headerbar .title {{
 .lx-badge {{
   background: {badge2};
   color: white;
-  border-radius: {r_sm};
-  padding: 2px 8px;
+  border-radius: 999px;
+  padding: 2px 10px;
   font-size: {fs_cap};
   font-weight: 600;
 }}
@@ -648,6 +658,7 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
   padding: {gap_xs} {pad_play_x};
   min-height: {mh_toast};
   border-top: 1px solid {border};
+  border-left: 3px solid {p};
   background: {main};
 }}
 button {{
@@ -657,6 +668,12 @@ button {{
 entry {{
   border-radius: {r_sm};
   font-size: {fs_body};
+}}
+/* Square icon-only chrome button (toolbar search). Same height as the entry
+   so the toolbar stays aligned. */
+button.lx-icon-btn {{
+  min-width: {mh_search};
+  padding: 0;
 }}
 button.lx-secondary {{
   background: transparent;
@@ -720,12 +737,12 @@ listview .lx-sub {{
 }}
 scrollbar slider {{
   border-radius: {r_sm};
-  min-width: 6px;
-  min-height: 6px;
+  min-width: 5px;
+  min-height: 5px;
   background: {subtle};
 }}
 scrollbar slider:hover {{
-  min-width: 8px;
+  min-width: 7px;
   background: {p};
 }}
 progressbar > trough > progress {{ background-color: {p}; }}

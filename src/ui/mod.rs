@@ -417,16 +417,29 @@ fn build_sidebar(state: &Arc<AppState>) -> (GtkBox, Rc<RefCell<Vec<(Page, Button
     let nav = GtkBox::new(Orientation::Vertical, 0);
     nav.add_css_class("lx-nav");
     let buttons = Rc::new(RefCell::new(Vec::new()));
+    // Adwaita symbolic names. The icon theme ships with the app (the pack
+    // script copies `share/icons/Adwaita`), so these resolve without pulling
+    // anything extra in at runtime. Symbolic icons take the widget's `color`,
+    // so they follow the active/hover accent automatically.
     let items = [
-        (Page::Search, "搜索"),
-        (Page::SongList, "歌单"),
-        (Page::Leaderboard, "排行榜"),
-        (Page::List, "我的列表"),
-        (Page::Download, "下载"),
-        (Page::Setting, "设置"),
+        (Page::Search, "搜索", "system-search-symbolic"),
+        (Page::SongList, "歌单", "view-list-symbolic"),
+        (Page::Leaderboard, "排行榜", "starred-symbolic"),
+        (Page::List, "我的列表", "audio-x-generic-symbolic"),
+        (Page::Download, "下载", "folder-download-symbolic"),
+        (Page::Setting, "设置", "preferences-system-symbolic"),
     ];
-    for (page, label) in items {
-        let btn = Button::with_label(label);
+    for (page, label, icon_name) in items {
+        let content = GtkBox::new(Orientation::Horizontal, 10);
+        content.set_halign(Align::Start);
+        let icon = Image::from_icon_name(icon_name);
+        icon.set_pixel_size(18);
+        let text = Label::new(Some(label));
+        text.set_halign(Align::Start);
+        content.append(&icon);
+        content.append(&text);
+        let btn = Button::new();
+        btn.set_child(Some(&content));
         btn.set_halign(Align::Fill);
         if *state.page.lock() == page {
             btn.add_css_class("active");
@@ -451,8 +464,12 @@ fn build_toolbar(state: &Arc<AppState>, window: &ApplicationWindow) -> (GtkBox, 
     search.set_hexpand(true);
     search.set_text(&state.search_text.lock());
 
-    let go = Button::with_label("搜索");
+    // Icon-only: Enter already submits, so the labelled button was redundant
+    // chrome next to the entry.
+    let go = Button::from_icon_name("system-search-symbolic");
     go.add_css_class("suggested-action");
+    go.add_css_class("lx-icon-btn");
+    go.set_tooltip_text(Some("搜索"));
     let state_s = state.clone();
     let search_c = search.clone();
     go.connect_clicked(move |_| {
@@ -2078,81 +2095,97 @@ fn build_download_page(state: &Arc<AppState>) -> GtkBox {
             return;
         }
         if let Some((tab, revision, tasks)) = take_if_current(&dl_pending, &dl_gen) {
-        while let Some(c) = list_c.first_child() {
-            list_c.remove(&c);
-        }
-        for task in tasks {
-            let keep = match tab.as_str() {
-                "run" => matches!(task.status, crate::core::models::DownloadStatus::Run | crate::core::models::DownloadStatus::Waiting),
-                "completed" => matches!(task.status, crate::core::models::DownloadStatus::Completed),
-                _ => true,
-            };
-            if !keep {
-                continue;
+            while let Some(c) = list_c.first_child() {
+                list_c.remove(&c);
             }
-            let row = GtkBox::new(Orientation::Horizontal, 12);
-            row.add_css_class("lx-row");
-            row.set_hexpand(true);
-            let meta = GtkBox::new(Orientation::Vertical, 2);
-            meta.set_hexpand(true);
-            let title = Label::new(Some(&task.music.display_title()));
-            title.add_css_class("lx-row-title");
-            title.set_halign(Align::Start);
-            title.set_ellipsize(EllipsizeMode::End);
-            let sub = Label::new(Some(&format!("{} · {}", task.status.label(), task.save_path)));
-            sub.add_css_class("lx-sub");
-            sub.set_halign(Align::Start);
-            sub.set_ellipsize(EllipsizeMode::End);
-            meta.append(&title);
-            meta.append(&sub);
-            row.append(&meta);
-            let actions = GtkBox::new(Orientation::Horizontal, 6);
-            actions.add_css_class("lx-row-actions");
-            actions.set_valign(Align::Center);
-            let play = Button::with_label("播放");
-            let state = state_l.clone();
-            let music = task.music.clone();
-            play.connect_clicked(move |_| state.player.play_music(music.clone()));
-            actions.append(&play);
-            if matches!(task.status, crate::core::models::DownloadStatus::Waiting | crate::core::models::DownloadStatus::Run) {
-                let pause = Button::with_label("暂停");
-                let state_p = state_l.clone();
-                let id = task.id.clone();
-                pause.connect_clicked(move |_| {
-                    state_p.db.set_download_status(
-                        &id,
-                        crate::core::models::DownloadStatus::Pause,
-                        "已暂停",
-                    );
-                    state_p.toast("下载已暂停");
+            for task in tasks {
+                let keep = match tab.as_str() {
+                    "run" => matches!(
+                        task.status,
+                        crate::core::models::DownloadStatus::Run
+                            | crate::core::models::DownloadStatus::Waiting
+                    ),
+                    "completed" => {
+                        matches!(task.status, crate::core::models::DownloadStatus::Completed)
+                    }
+                    _ => true,
+                };
+                if !keep {
+                    continue;
+                }
+                let row = GtkBox::new(Orientation::Horizontal, 12);
+                row.add_css_class("lx-row");
+                row.set_hexpand(true);
+                let meta = GtkBox::new(Orientation::Vertical, 2);
+                meta.set_hexpand(true);
+                let title = Label::new(Some(&task.music.display_title()));
+                title.add_css_class("lx-row-title");
+                title.set_halign(Align::Start);
+                title.set_ellipsize(EllipsizeMode::End);
+                let sub = Label::new(Some(&format!("{} · {}", task.status.label(), task.save_path)));
+                sub.add_css_class("lx-sub");
+                sub.set_halign(Align::Start);
+                sub.set_ellipsize(EllipsizeMode::End);
+                meta.append(&title);
+                meta.append(&sub);
+                row.append(&meta);
+                let actions = GtkBox::new(Orientation::Horizontal, 6);
+                actions.add_css_class("lx-row-actions");
+                actions.set_valign(Align::Center);
+                actions.set_hexpand(false);
+                let play = Button::with_label("播放");
+                let state = state_l.clone();
+                let music = task.music.clone();
+                play.connect_clicked(move |_| state.player.play_music(music.clone()));
+                actions.append(&play);
+                if matches!(
+                    task.status,
+                    crate::core::models::DownloadStatus::Waiting
+                        | crate::core::models::DownloadStatus::Run
+                ) {
+                    let pause = Button::with_label("暂停");
+                    let state_p = state_l.clone();
+                    let id = task.id.clone();
+                    pause.connect_clicked(move |_| {
+                        state_p.db.set_download_status(
+                            &id,
+                            crate::core::models::DownloadStatus::Pause,
+                            "已暂停",
+                        );
+                        state_p.toast("下载已暂停");
+                    });
+                    actions.append(&pause);
+                } else if matches!(
+                    task.status,
+                    crate::core::models::DownloadStatus::Pause
+                        | crate::core::models::DownloadStatus::Error
+                ) {
+                    let retry = Button::with_label("继续");
+                    let state_r = state_l.clone();
+                    let id = task.id.clone();
+                    retry.connect_clicked(move |_| {
+                        state_r.db.set_download_status(
+                            &id,
+                            crate::core::models::DownloadStatus::Waiting,
+                            "等待下载",
+                        );
+                        state_r.ensure_download_worker();
+                        state_r.toast("下载已加入队列");
+                    });
+                    actions.append(&retry);
+                }
+                let rm = Button::with_label("移除");
+                let state_rm = state_l.clone();
+                let tid = task.id.clone();
+                rm.connect_clicked(move |_| {
+                    state_rm.db.remove_download(&tid);
+                    state_rm.toast("已移除下载任务");
                 });
-                actions.append(&pause);
-            } else if matches!(task.status, crate::core::models::DownloadStatus::Pause | crate::core::models::DownloadStatus::Error) {
-                let retry = Button::with_label("继续");
-                let state_r = state_l.clone();
-                let id = task.id.clone();
-                retry.connect_clicked(move |_| {
-                    state_r.db.set_download_status(
-                        &id,
-                        crate::core::models::DownloadStatus::Waiting,
-                        "等待下载",
-                    );
-                    state_r.toast("下载已加入队列");
-                });
-                actions.append(&retry);
+                actions.append(&rm);
+                row.append(&actions);
+                list_c.append(&row);
             }
-            let rm = Button::with_label("移除");
-            let state_rm = state_l.clone();
-            let tid = task.id.clone();
-            rm.connect_clicked(move |_| {
-                state_rm.db.remove_download(&tid);
-                state_rm.toast("已移除下载任务");
-            });
-            actions.append(&rm);
-            row.append(&actions);
-            list_c.append(&row);
-        }
-        *last_downloads_c.borrow_mut() = (tab, revision);
+            *last_downloads_c.borrow_mut() = (tab, revision);
         }
         let tab = state_l.download_tab.lock().clone();
         let revision = state_l.db.revision();
@@ -2458,17 +2491,21 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     toggle_box.set_margin_bottom(8);
     toggle_box.set_margin_start(10);
     toggle_box.set_margin_end(10);
+    toggle_box.set_hexpand(true);
+    toggle_box.set_size_request(300, -1);
     let toggle_status = Label::new(Some("点击查找其他音源"));
     toggle_status.add_css_class("lx-sub");
     toggle_status.set_halign(Align::Start);
     toggle_box.append(&toggle_status);
     let toggle_list = GtkBox::new(Orientation::Vertical, 4);
+    toggle_list.set_hexpand(true);
     toggle_box.append(&toggle_list);
     let toggle_scroll = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
         .vscrollbar_policy(PolicyType::Automatic)
-        .min_content_width(280)
-        .max_content_height(280)
+        .min_content_width(320)
+        .min_content_height(220)
+        .max_content_height(360)
         .child(&toggle_box)
         .build();
     toggle_popover.set_child(Some(&toggle_scroll));
@@ -2889,6 +2926,8 @@ fn setup_music_row(
     actions.set_widget_name("actions");
     actions.add_css_class("lx-row-actions");
     actions.set_valign(Align::Center);
+    actions.set_halign(Align::End);
+    actions.set_hexpand(false);
 
     let play = Button::with_label("播放");
     {
@@ -2920,6 +2959,7 @@ fn setup_music_row(
         });
     }
     let dl = Button::with_label("下载");
+    dl.set_widget_name("download");
     {
         let state = state.clone();
         let songs = songs.clone();
@@ -2932,6 +2972,7 @@ fn setup_music_row(
         });
     }
     let rm = Button::with_label("移除");
+    rm.set_widget_name("remove");
     {
         let state = state.clone();
         let songs = songs.clone();
@@ -3016,16 +3057,31 @@ fn bind_music_row(row: &GtkBox, state: &Arc<AppState>, index: usize, music: &Mus
         } else {
             row.remove_css_class("active");
         }
+        // Alternating background. Only touched when parity actually differs,
+        // so re-binding a row does not force a needless style recompute.
+        let alt = index % 2 == 1;
+        if row.has_css_class("lx-row-alt") != alt {
+            if alt {
+                row.add_css_class("lx-row-alt");
+            } else {
+                row.remove_css_class("lx-row-alt");
+            }
+        }
         parts.love.set_label(if state.db.is_loved(&music.id) {
             "已收藏"
         } else {
             "收藏"
         });
-        let mut child = parts.actions.first_child().and_then(|play| play.next_sibling());
-        while let Some(cur) = child {
-            let next = cur.next_sibling();
-            cur.set_visible(show_actions);
-            child = next;
+        // Keep play visible; love / download / remove follow the setting.
+        parts.actions.set_visible(true);
+        if let Some(love) = named_widget::<Button>(&parts.actions, "love") {
+            love.set_visible(show_actions);
+        }
+        if let Some(dl) = named_widget::<Button>(&parts.actions, "download") {
+            dl.set_visible(show_actions);
+        }
+        if let Some(rm) = named_widget::<Button>(&parts.actions, "remove") {
+            rm.set_visible(show_actions);
         }
         return;
     }
@@ -3057,14 +3113,13 @@ fn bind_music_row(row: &GtkBox, state: &Arc<AppState>, index: usize, music: &Mus
         } else {
             "收藏"
         });
+        love.set_visible(show_actions);
     }
-    if let Some(actions) = named_widget::<GtkBox>(row, "actions") {
-        let mut child = actions.first_child().and_then(|play| play.next_sibling());
-        while let Some(cur) = child {
-            let next = cur.next_sibling();
-            cur.set_visible(show_actions);
-            child = next;
-        }
+    if let Some(dl) = named_widget::<Button>(row, "download") {
+        dl.set_visible(show_actions);
+    }
+    if let Some(rm) = named_widget::<Button>(row, "remove") {
+        rm.set_visible(show_actions);
     }
 }
 

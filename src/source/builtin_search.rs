@@ -173,6 +173,102 @@ pub(crate) fn http_post_json(url: &str, payload: &Value, extra_headers: &[(&str,
     serde_json::from_slice(&body).context("JSON 格式无效")
 }
 
+pub(crate) fn http_post_form(
+    url: &str,
+    form: &[(&str, &str)],
+    extra_headers: &[(&str, &str)],
+) -> Result<Value> {
+    let mut req = client()?.post(url).form(form);
+    for (key, value) in extra_headers {
+        req = req.header(*key, *value);
+    }
+    let resp = req.send().context("HTTP 请求失败")?;
+    if !resp.status().is_success() {
+        bail!("HTTP 服务返回错误: {}", resp.status());
+    }
+    if resp
+        .content_length()
+        .is_some_and(|size| size > MAX_JSON_BYTES)
+    {
+        bail!("搜索响应过大");
+    }
+    let mut body = Vec::new();
+    let mut limited = resp.take(MAX_JSON_BYTES + 1);
+    limited
+        .read_to_end(&mut body)
+        .context("读取搜索响应失败")?;
+    if body.len() as u64 > MAX_JSON_BYTES {
+        bail!("搜索响应过大");
+    }
+    serde_json::from_slice(&body).context("JSON 格式无效")
+}
+
+/// NetEase Cloud Music `weapi` form body (same scheme as desktop `musicSdk/wy/utils/crypto.js`).
+pub(crate) fn wy_weapi(payload: &Value) -> Result<(String, String)> {
+    use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+    use rsa::traits::PublicKeyParts;
+    use rsa::{pkcs8::DecodePublicKey, BigUint, RsaPublicKey};
+
+    const IV: &[u8] = b"0102030405060708";
+    const PRESET_KEY: &[u8] = b"0CoJUm6Qyw8W8jud";
+    const BASE62: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    // SPKI DER of the desktop weapi public key (avoids PEM base64 quirks).
+    const PUBLIC_KEY_DER: &[u8] = &[
+        0x30, 0x81, 0x9f, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
+        0x01, 0x05, 0x00, 0x03, 0x81, 0x8d, 0x00, 0x30, 0x81, 0x89, 0x02, 0x81, 0x81, 0x00, 0xe0,
+        0xb5, 0x09, 0xf6, 0x25, 0x9d, 0xf8, 0x64, 0x2d, 0xbc, 0x35, 0x66, 0x29, 0x01, 0x47, 0x7d,
+        0xf2, 0x26, 0x77, 0xec, 0x15, 0x2b, 0x5f, 0xf6, 0x8a, 0xce, 0x61, 0x5b, 0xb7, 0xb7, 0x25,
+        0x15, 0x2b, 0x3a, 0xb1, 0x7a, 0x87, 0x6a, 0xea, 0x8a, 0x5a, 0xa7, 0x6d, 0x2e, 0x41, 0x76,
+        0x29, 0xec, 0x4e, 0xe3, 0x41, 0xf5, 0x61, 0x35, 0xfc, 0xcf, 0x69, 0x52, 0x80, 0x10, 0x4e,
+        0x03, 0x12, 0xec, 0xbd, 0xa9, 0x25, 0x57, 0xc9, 0x38, 0x70, 0x11, 0x4a, 0xf6, 0xc9, 0xd0,
+        0x5c, 0x4f, 0x7f, 0x0c, 0x36, 0x85, 0xb7, 0xa4, 0x6b, 0xee, 0x25, 0x59, 0x32, 0x57, 0x5c,
+        0xce, 0x10, 0xb4, 0x24, 0xd8, 0x13, 0xcf, 0xe4, 0x87, 0x5d, 0x3e, 0x82, 0x04, 0x7b, 0x97,
+        0xdd, 0xef, 0x52, 0x74, 0x1d, 0x54, 0x6b, 0x8e, 0x28, 0x9d, 0xc6, 0x93, 0x5b, 0x3e, 0xce,
+        0x04, 0x62, 0xdb, 0x0a, 0x22, 0xb8, 0xe7, 0x02, 0x03, 0x01, 0x00, 0x01,
+    ];
+
+    let text = serde_json::to_string(payload).context("网易 weapi 参数序列化失败")?;
+    let mut rand = [0u8; 16];
+    getrandom::getrandom(&mut rand).context("网易 weapi 随机数失败")?;
+    let secret_key: Vec<u8> = rand
+        .iter()
+        .map(|n| BASE62[(*n as usize) % 62])
+        .collect();
+
+    type Aes128Cbc = cbc::Encryptor<aes::Aes128>;
+    let first = Aes128Cbc::new_from_slices(PRESET_KEY, IV)
+        .map_err(|_| anyhow::anyhow!("网易 weapi AES 密钥无效"))?
+        .encrypt_padded_vec_mut::<Pkcs7>(text.as_bytes());
+    let first_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &first);
+    let params = Aes128Cbc::new_from_slices(&secret_key, IV)
+        .map_err(|_| anyhow::anyhow!("网易 weapi AES 密钥无效"))?
+        .encrypt_padded_vec_mut::<Pkcs7>(first_b64.as_bytes());
+    let params = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &params);
+
+    let mut rsa_src = secret_key;
+    rsa_src.reverse();
+    let key = RsaPublicKey::from_public_key_der(PUBLIC_KEY_DER)
+        .map_err(|e| anyhow::anyhow!("网易 weapi RSA 公钥无效: {e}"))?;
+    let size = key.size();
+    let mut padded = vec![0u8; size.saturating_sub(rsa_src.len())];
+    padded.extend_from_slice(&rsa_src);
+    let cipher = BigUint::from_bytes_be(&padded).modpow(key.e(), key.n());
+    let raw = cipher.to_bytes_be();
+    let mut enc = vec![0u8; size.saturating_sub(raw.len())];
+    enc.extend_from_slice(&raw);
+    let enc_sec_key = hex::encode(enc);
+    Ok((params, enc_sec_key))
+}
+
+pub(crate) fn wy_weapi_post(url: &str, payload: &Value) -> Result<Value> {
+    let (params, enc_sec_key) = wy_weapi(payload)?;
+    http_post_form(
+        url,
+        &[("params", params.as_str()), ("encSecKey", enc_sec_key.as_str())],
+        WY_HEADERS,
+    )
+}
+
 pub(crate) fn strip_jsonp(text: &str) -> Result<&str> {
     let trimmed = text.trim();
     if let Some(inner) = trimmed.strip_prefix("callback(").and_then(|s| s.strip_suffix(')')) {
