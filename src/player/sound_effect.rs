@@ -1,4 +1,4 @@
-//! Sound effects: 10-band peaking EQ, short-IR convolution reverb, pitch helpers.
+//! Sound effects: 10-band peaking EQ, Schroeder/Freeverb-style reverb, pitch helpers.
 //!
 //! Filters implement [`rodio::Source`] so they sit between the decoder and the
 //! sink. Live parameter updates go through [`SharedFx`] without rebuilding the
@@ -57,56 +57,10 @@ impl SharedFx {
         self.reverb_enable
             .store(s.sound_effect_reverb_enable, Ordering::Relaxed);
         *self.wet.lock() = s.sound_effect_reverb_wet.clamp(0.0, 1.0);
-        if !s.sound_effect_reverb_ir_path.is_empty() {
-            if let Some(ir) = load_ir_file(&s.sound_effect_reverb_ir_path) {
-                *self.ir.lock() = ir;
-            }
-        } else if s.sound_effect_reverb_enable && self.ir.lock().is_empty() {
-            *self.ir.lock() = default_ir();
-        }
-    }
-}
-
-/// Tiny synthetic IR (~20 ms) used when no file is configured.
-fn default_ir() -> Vec<f32> {
-    let n = 512usize;
-    (0..n)
-        .map(|i| {
-            let t = i as f32 / n as f32;
-            (-4.0 * t).exp() * (1.0 - t) * 0.35
-        })
-        .collect()
-}
-
-pub fn load_ir_file(path: &str) -> Option<Vec<f32>> {
-    use rodio::Decoder;
-    use std::fs::File;
-    use std::io::BufReader;
-    let file = File::open(path).ok()?;
-    let decoder = Decoder::new(BufReader::new(file)).ok()?;
-    let sample_rate = decoder.sample_rate();
-    let channels = decoder.channels().max(1) as usize;
-    // Stop after ~0.5 s instead of decoding the whole file first.
-    let max = (sample_rate as usize / 2).max(1024);
-    let mut mono: Vec<f32> = Vec::with_capacity(max.min(8192));
-    let mut ch = 0usize;
-    let mut acc = 0.0f32;
-    for s in decoder.convert_samples::<f32>() {
-        acc += s;
-        ch += 1;
-        if ch == channels {
-            mono.push(acc / channels as f32);
-            acc = 0.0;
-            ch = 0;
-            if mono.len() >= max {
-                break;
-            }
-        }
-    }
-    if mono.is_empty() {
-        None
-    } else {
-        Some(mono)
+        // Schroeder reverb is algorithmic; custom IR files are ignored (kept in
+        // settings for UI compatibility only).
+        let _ = &s.sound_effect_reverb_ir_path;
+        self.ir.lock().clear();
     }
 }
 
@@ -285,14 +239,76 @@ where
     }
 }
 
-// --- Short FIR convolution reverb ------------------------------------------
+// --- Schroeder / Freeverb-style reverb (fixed CPU, no IR convolution) ------
+
+/// Comb delay lengths (samples @ 44.1 kHz), from Freeverb.
+const COMB_LENS_441: [usize; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
+const ALLPASS_LENS_441: [usize; 4] = [556, 441, 341, 225];
+
+struct Comb {
+    buf: Vec<f32>,
+    idx: usize,
+    feedback: f32,
+    damp: f32,
+    filter: f32,
+}
+
+impl Comb {
+    fn new(len: usize, feedback: f32, damp: f32) -> Self {
+        Self {
+            buf: vec![0.0; len.max(1)],
+            idx: 0,
+            feedback,
+            damp: damp.clamp(0.0, 1.0),
+            filter: 0.0,
+        }
+    }
+
+    fn process(&mut self, input: f32) -> f32 {
+        let output = self.buf[self.idx];
+        self.filter = output * (1.0 - self.damp) + self.filter * self.damp;
+        self.buf[self.idx] = input + self.filter * self.feedback;
+        self.idx += 1;
+        if self.idx >= self.buf.len() {
+            self.idx = 0;
+        }
+        output
+    }
+}
+
+struct Allpass {
+    buf: Vec<f32>,
+    idx: usize,
+    feedback: f32,
+}
+
+impl Allpass {
+    fn new(len: usize, feedback: f32) -> Self {
+        Self {
+            buf: vec![0.0; len.max(1)],
+            idx: 0,
+            feedback,
+        }
+    }
+
+    fn process(&mut self, input: f32) -> f32 {
+        let buffered = self.buf[self.idx];
+        let output = -input + buffered;
+        self.buf[self.idx] = input + buffered * self.feedback;
+        self.idx += 1;
+        if self.idx >= self.buf.len() {
+            self.idx = 0;
+        }
+        output
+    }
+}
 
 pub struct ReverbSource<S> {
     input: S,
     fx: Arc<SharedFx>,
-    delay: Vec<f32>,
-    pos: usize,
-    ir: Vec<f32>,
+    combs: [Comb; 8],
+    allpasses: [Allpass; 4],
+    ready_sr: u32,
 }
 
 impl<S> ReverbSource<S>
@@ -300,12 +316,35 @@ where
     S: RodioSource<Item = f32>,
 {
     pub fn new(input: S, fx: Arc<SharedFx>) -> Self {
+        let sr = input.sample_rate().max(1);
         Self {
             input,
             fx,
-            delay: Vec::new(),
-            pos: 0,
-            ir: Vec::new(),
+            combs: Self::make_combs(sr),
+            allpasses: Self::make_allpasses(sr),
+            ready_sr: sr,
+        }
+    }
+
+    fn scale(len: usize, sr: u32) -> usize {
+        ((len as u64 * sr as u64) / 44_100).max(2) as usize
+    }
+
+    fn make_combs(sr: u32) -> [Comb; 8] {
+        // Feedback ~0.84, damp ~0.2 — roomy but stable.
+        std::array::from_fn(|i| Comb::new(Self::scale(COMB_LENS_441[i], sr), 0.84, 0.2))
+    }
+
+    fn make_allpasses(sr: u32) -> [Allpass; 4] {
+        std::array::from_fn(|i| Allpass::new(Self::scale(ALLPASS_LENS_441[i], sr), 0.5))
+    }
+
+    fn ensure_rate(&mut self) {
+        let sr = self.input.sample_rate().max(1);
+        if sr != self.ready_sr {
+            self.combs = Self::make_combs(sr);
+            self.allpasses = Self::make_allpasses(sr);
+            self.ready_sr = sr;
         }
     }
 }
@@ -321,28 +360,15 @@ where
         if !self.fx.reverb_enable.load(Ordering::Relaxed) {
             return Some(dry);
         }
-        {
-            let guard = self.fx.ir.lock();
-            if guard.is_empty() {
-                return Some(dry);
-            }
-            if self.ir.is_empty() || guard.len() != self.ir.len() {
-                self.ir = guard.clone();
-                self.delay = vec![0.0; self.ir.len()];
-                self.pos = 0;
-            }
-        }
-        if self.delay.is_empty() {
-            return Some(dry);
-        }
-        self.delay[self.pos] = dry;
+        self.ensure_rate();
         let mut wet = 0.0f32;
-        let n = self.ir.len().min(self.delay.len());
-        for i in 0..n {
-            let idx = (self.pos + n - i) % n;
-            wet += self.delay[idx] * self.ir[i];
+        for comb in &mut self.combs {
+            wet += comb.process(dry);
         }
-        self.pos = (self.pos + 1) % self.delay.len().max(1);
+        wet /= self.combs.len() as f32;
+        for ap in &mut self.allpasses {
+            wet = ap.process(wet);
+        }
         let mix = (*self.fx.wet.lock()).clamp(0.0, 1.0);
         Some(dry * (1.0 - mix) + wet * mix)
     }

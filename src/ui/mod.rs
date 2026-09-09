@@ -21,7 +21,7 @@ use gtk::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, Entry, FileDialog, GridView,
     HeaderBar, Image, Label, ListBox, ListBoxRow, ListItem, ListView, MenuButton, NoSelection,
     Orientation, PolicyType, Popover, Revealer, Scale, ScrolledWindow, SignalListItemFactory,
-    SingleSelection, Stack, StringObject, ToggleButton, Window,
+    Stack, StringObject, ToggleButton, Window,
 };
 use pango::EllipsizeMode;
 use parking_lot::Mutex as SyncMutex;
@@ -164,7 +164,7 @@ fn take_if_current<T>(
 }
 
 fn spawn_fetch<T: Send + 'static>(
-    name: &'static str,
+    _name: &'static str,
     gen: &Arc<AtomicU64>,
     my_gen: u64,
     pending: &Arc<SyncMutex<Option<(u64, T)>>>,
@@ -173,17 +173,16 @@ fn spawn_fetch<T: Send + 'static>(
 ) {
     let gen = gen.clone();
     let pending = pending.clone();
-    let _ = std::thread::Builder::new()
-        .name(name.into())
-        .stack_size(crate::core::mem::WORKER_STACK)
-        .spawn(move || {
-            let data = work();
-            if gen.load(Ordering::Relaxed) != my_gen {
-                return;
-            }
-            *pending.lock() = Some((my_gen, data));
-            bus::emit(wake);
-        });
+    // Dedicated thread: must not share the cover/background pool or page
+    // switches queue behind in-flight pic downloads.
+    crate::core::worker::spawn_urgent(move || {
+        let data = work();
+        if gen.load(Ordering::Relaxed) != my_gen {
+            return;
+        }
+        *pending.lock() = Some((my_gen, data));
+        bus::emit(wake);
+    });
 }
 
 pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
@@ -808,7 +807,9 @@ fn virtual_music_view(
     let view = ListView::default();
     view.set_vexpand(true);
     let store = gio::ListStore::new::<StringObject>();
-    let selection = SingleSelection::new(Some(store.clone()));
+    // NoSelection: Adwaita :selected uses accent_fg (white) and paints our
+    // row buttons unreadable. Playing track is highlighted via `.active`.
+    let selection = NoSelection::new(Some(store.clone()));
     view.set_model(Some(&selection));
 
     let songs: Rc<RefCell<Arc<[MusicInfo]>>> = Rc::new(RefCell::new(Arc::from([])));
@@ -2296,10 +2297,7 @@ fn playbar_lyric_line(state: &AppState) -> String {
 
 fn fetch_cover_bytes(url: &str) -> Option<Vec<u8>> {
     const MAX: u64 = 2 * 1024 * 1024;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .ok()?;
+    let client = crate::source::builtin_search::http_client().ok()?;
     let resp = client.get(url).send().ok()?;
     if !resp.status().is_success() {
         return None;
@@ -2408,8 +2406,17 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     lyric_menu.set_icon_name("view-paged-symbolic");
     lyric_menu.add_css_class("lx-play-ctrl");
     lyric_menu.set_tooltip_text(Some("歌词"));
-    let mute = Button::from_icon_name("audio-volume-high-symbolic");
+    let mute = Button::from_icon_name(if state.player.is_muted() {
+        "audio-volume-muted-symbolic"
+    } else {
+        "audio-volume-high-symbolic"
+    });
     mute.add_css_class("lx-play-ctrl");
+    mute.set_tooltip_text(Some(if state.player.is_muted() {
+        "取消静音"
+    } else {
+        "静音"
+    }));
     let mode = Button::from_icon_name("media-playlist-repeat-symbolic");
     mode.add_css_class("lx-play-ctrl");
     let prev = Button::from_icon_name("media-skip-backward-symbolic");
@@ -2426,7 +2433,18 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     let state_t = state.clone();
     play.connect_clicked(move |_| state_t.player.toggle());
     let state_m = state.clone();
-    mute.connect_clicked(move |_| state_m.player.toggle_mute());
+    let mute_btn = mute.clone();
+    mute.connect_clicked(move |_| {
+        state_m.player.toggle_mute();
+        let muted = state_m.player.is_muted();
+        mute_btn.set_icon_name(if muted {
+            "audio-volume-muted-symbolic"
+        } else {
+            "audio-volume-high-symbolic"
+        });
+        mute_btn.set_tooltip_text(Some(if muted { "取消静音" } else { "静音" }));
+        state_m.persist();
+    });
     let state_md = state.clone();
     let mode_btn = mode.clone();
     mode.connect_clicked(move |_| {
@@ -2627,11 +2645,13 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     let status_c = status.clone();
     let progress_c = progress.clone();
     let play_c = play.clone();
+    let mute_c = mute.clone();
     let cover_c = cover.clone();
     let mode_c = mode.clone();
     let seeking_tick = seeking.clone();
     let last_playbar_meta = Rc::new(RefCell::new(String::new()));
     let last_play_icon = Rc::new(RefCell::new(String::new()));
+    let last_mute_icon = Rc::new(RefCell::new(String::new()));
     let last_music_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let cover_gen = Arc::new(AtomicU64::new(0));
     let cached_queue_len = Rc::new(RefCell::new(1usize));
@@ -2658,15 +2678,18 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
         let lyric_line_c = lyric_line_c.clone();
         let status_c = status_c.clone();
         let play_c = play_c.clone();
+        let mute_c = mute_c.clone();
         let cover_c = cover_c.clone();
         let mode_c = mode_c.clone();
         let last_playbar_meta = last_playbar_meta.clone();
         let last_play_icon = last_play_icon.clone();
+        let last_mute_icon = last_mute_icon.clone();
         let last_music_id = last_music_id.clone();
         let cover_gen = cover_gen.clone();
         let cached_queue_len = cached_queue_len.clone();
         Rc::new(move || {
             let playing = state_tick.player.is_playing();
+            let muted = state_tick.player.is_muted();
             let mode_icon = state_tick.player.mode().icon();
             let mut title = String::new();
             if let Some(m) = state_tick.player.current() {
@@ -2680,23 +2703,20 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
                     let state_w = state_tick.clone();
                     let music = (*m).clone();
                     let gen_w = cover_gen.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("lx-cover".into())
-                        .stack_size(crate::core::mem::WORKER_STACK)
-                        .spawn(move || {
-                            let url = state_w.sources.pic(&music);
-                            let bytes = url.as_deref().and_then(fetch_cover_bytes);
-                            if gen_w.load(Ordering::Relaxed) != my_gen {
-                                return;
-                            }
-                            let _ = glib::idle_add_once(move || {
-                                COVER_APPLY.with(|slot| {
-                                    if let Some(apply) = slot.borrow().clone() {
-                                        apply(my_gen, bytes);
-                                    }
-                                });
+                    crate::core::worker::spawn_work(move || {
+                        let url = state_w.sources.pic(&music);
+                        let bytes = url.as_deref().and_then(fetch_cover_bytes);
+                        if gen_w.load(Ordering::Relaxed) != my_gen {
+                            return;
+                        }
+                        let _ = glib::idle_add_once(move || {
+                            COVER_APPLY.with(|slot| {
+                                if let Some(apply) = slot.borrow().clone() {
+                                    apply(my_gen, bytes);
+                                }
                             });
                         });
+                    });
                 }
             } else if last_music_id.borrow().is_some() {
                 cover_gen.fetch_add(1, Ordering::Relaxed);
@@ -2712,6 +2732,11 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
             } else {
                 "media-playback-start-symbolic"
             };
+            let mute_icon = if muted {
+                "audio-volume-muted-symbolic"
+            } else {
+                "audio-volume-high-symbolic"
+            };
             let meta = format!("{mode_icon}\n{title}\n{lyric_text}\n{status}");
             if *last_playbar_meta.borrow() != meta {
                 mode_c.set_icon_name(mode_icon);
@@ -2724,6 +2749,11 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
             if *last_play_icon.borrow() != play_icon {
                 play_c.set_icon_name(play_icon);
                 *last_play_icon.borrow_mut() = play_icon.into();
+            }
+            if *last_mute_icon.borrow() != mute_icon {
+                mute_c.set_icon_name(mute_icon);
+                mute_c.set_tooltip_text(Some(if muted { "取消静音" } else { "静音" }));
+                *last_mute_icon.borrow_mut() = mute_icon.into();
             }
         }) as Rc<dyn Fn()>
     };

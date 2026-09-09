@@ -18,6 +18,10 @@ pub const BOARD_CACHE_TTL: Duration = Duration::from_secs(300);
 /// Max concurrent platform workers for aggregate search (keeps stacks + JSON buffers down).
 pub const SEARCH_PARALLEL: usize = 2;
 
+/// Fixed pool size for non-urgent background IO (cover download, …).
+/// Page fetches use dedicated threads via `spawn_urgent`, not this pool.
+pub const WORKER_POOL_SIZE: usize = 4;
+
 /// Ask glibc to return unused heap pages after dropping large buffers.
 /// Other allocators ignore this. Debounced so list refreshes don't spike CPU.
 pub fn trim_rss() {

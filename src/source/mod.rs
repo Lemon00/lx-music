@@ -1,6 +1,6 @@
 mod builtin_board;
 mod builtin_lyric;
-mod builtin_search;
+pub(crate) mod builtin_search;
 mod builtin_songlist;
 mod custom;
 mod js_crypto;

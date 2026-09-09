@@ -93,6 +93,8 @@ pub struct Player {
     list_add_to_top: AtomicBool,
     /// SDK payloads keyed by music id; queue rows stay slim.
     meta_cache: Mutex<HashMap<String, serde_json::Value>>,
+    /// Bumped on each `load`/`stop` so stale URL resolves are ignored.
+    load_gen: AtomicU64,
 }
 
 const META_CACHE_MAX: usize = 96;
@@ -137,6 +139,7 @@ impl Player {
             fx,
             list_add_to_top: AtomicBool::new(true),
             meta_cache: Mutex::new(HashMap::new()),
+            load_gen: AtomicU64::new(0),
         });
         player
     }
@@ -291,8 +294,18 @@ impl Player {
     pub fn toggle_mute(&self) {
         let muted = !self.muted.load(Ordering::Relaxed);
         self.muted.store(muted, Ordering::Relaxed);
-        self.send_audio(AudioCmd::SetVolume(if muted { 0.0 } else { self.volume() }));
-        self.emit(PlayerEvent::Volume(self.volume()));
+        let out = if muted { 0.0 } else { self.volume() };
+        self.send_audio(AudioCmd::SetVolume(out));
+        self.emit(PlayerEvent::Volume(out));
+    }
+
+    /// Effective output gain for a new `Play` command (respects mute).
+    fn output_volume(&self) -> f32 {
+        if self.muted.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            self.volume()
+        }
     }
 
     pub fn lyric(&self) -> LyricInfo {
@@ -376,7 +389,7 @@ impl Player {
         for m in musics.iter() {
             self.cache_meta(m);
         }
-        let slim: Arc<[MusicInfo]> = musics.iter().map(|m| m.slim_for_queue()).collect();
+        let slim = self.stash_and_slim_arc(musics);
         *self.queue_list_id.lock() = list_id.to_string();
         *self.queue.lock() = slim;
         self.played.lock().clear();
@@ -550,6 +563,7 @@ impl Player {
     }
 
     pub fn stop(&self) {
+        self.load_gen.fetch_add(1, Ordering::Relaxed);
         self.send_audio(AudioCmd::Stop);
         self.playing.store(false, Ordering::Relaxed);
         self.paused_at_ms.store(0, Ordering::Relaxed);
@@ -610,31 +624,43 @@ impl Player {
         self.store_lyric(LyricInfo::default());
         self.emit_track_change();
         self.set_status("正在获取播放地址…");
-        let volume = if self.muted.load(Ordering::Relaxed) {
-            0.0
-        } else {
-            self.volume()
-        };
-        match resolve_playable(&self.db, &self.sources, &music) {
-            Ok(path) => {
-                self.ended.store(false, Ordering::Relaxed);
-                self.duration_ms.store(music.duration_ms.max(1), Ordering::Relaxed);
-                self.paused_at_ms.store(0, Ordering::Relaxed);
-                *self.started_at.lock() = Some(Instant::now());
-                self.playing.store(true, Ordering::Relaxed);
-                self.send_audio(AudioCmd::Play {
-                    path,
-                    volume,
-                    speed: self.playback_rate(),
-                });
-                self.set_status(format!("播放中 · {}", music.display_title()));
-                self.emit(PlayerEvent::Play);
-            }
-            Err(e) => self.set_status(e),
-        }
-        // Lyric fetch off the play path so URL resolve isn't blocked by lyric HTTP.
+        let my_gen = self.load_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let player = Arc::clone(self);
         let track_id = music.id.clone();
+        let music_r = music.clone();
+        // Resolve + optional cache download off the UI thread — previously
+        // blocked GTK for the whole HTTP round-trip (felt like a freeze).
+        crate::core::worker::spawn_urgent(move || {
+            let result = resolve_playable(&player.db, &player.sources, &music_r);
+            if player.load_gen.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+            match result {
+                Ok(path) => {
+                    // Re-read mute/volume/speed here — user may have toggled
+                    // mute while the URL was still resolving.
+                    let volume = player.output_volume();
+                    let speed = player.playback_rate();
+                    player.ended.store(false, Ordering::Relaxed);
+                    player
+                        .duration_ms
+                        .store(music_r.duration_ms.max(1), Ordering::Relaxed);
+                    player.paused_at_ms.store(0, Ordering::Relaxed);
+                    *player.started_at.lock() = Some(Instant::now());
+                    player.playing.store(true, Ordering::Relaxed);
+                    player.send_audio(AudioCmd::Play {
+                        path,
+                        volume,
+                        speed,
+                    });
+                    player.set_status(format!("播放中 · {}", music_r.display_title()));
+                    player.emit(PlayerEvent::Play);
+                }
+                Err(e) => player.set_status(e),
+            }
+        });
+        // Lyric fetch off the play path so URL resolve isn't blocked by lyric HTTP.
+        let player = Arc::clone(self);
         let music_l = music;
         let _ = std::thread::Builder::new()
             .name("lx-lyric".into())

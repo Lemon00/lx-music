@@ -137,6 +137,7 @@ impl Theme {
             r#"
 * {{
   font-family: {family};
+  /* Stay on Regular: use weight≤500 (GTK has no font-synthesis; ≥600 loads CJK Bold). */
 }}
 window {{
   background: {app};
@@ -150,12 +151,12 @@ headerbar {{
   min-height: {mh_header};
 }}
 headerbar .title {{
-  font-weight: 600;
+  font-weight: 500;
   font-size: {fs_nav};
   color: {font};
 }}
 .lx-header-title {{
-  font-weight: 600;
+  font-weight: 500;
   font-size: {fs_nav};
   color: {font};
   letter-spacing: 0.2px;
@@ -198,7 +199,7 @@ headerbar .title {{
 .lx-nav button.active {{
   background: {active_bg};
   color: {p};
-  font-weight: 600;
+  font-weight: 500;
   box-shadow: inset 3px 0 0 {p};
 }}
 .lx-toolbar {{
@@ -253,12 +254,12 @@ headerbar .title {{
   background: {active_bg};
   border-color: {p};
   color: {p};
-  font-weight: 600;
+  font-weight: 500;
 }}
 .lx-section-title {{
   color: {muted};
   font-size: {fs_sub};
-  font-weight: 600;
+  font-weight: 500;
   margin: {gap_xs} 0 {gap_xs};
 }}
 .lx-status {{
@@ -304,7 +305,7 @@ headerbar .title {{
 .lx-list button.active {{
   background: {active_bg};
   color: {p};
-  font-weight: 600;
+  font-weight: 500;
   box-shadow: inset 3px 0 0 {p};
 }}
 .lx-list {{
@@ -353,13 +354,13 @@ headerbar .title {{
 .lx-board-index {{
   color: {muted};
   font-size: {fs_cap};
-  font-weight: 600;
+  font-weight: 500;
   min-width: {w_index};
 }}
 .lx-board-row.active .lx-board-index,
 .lx-board-row.active .lx-board-name {{
   color: {p};
-  font-weight: 600;
+  font-weight: 500;
 }}
 .lx-board-name {{
   color: {font};
@@ -373,7 +374,7 @@ headerbar .title {{
   background: {active_bg};
 }}
 .lx-title {{
-  font-weight: 600;
+  font-weight: 500;
   font-size: {fs_title};
   color: {font};
 }}
@@ -454,7 +455,7 @@ headerbar .title {{
 }}
 .lx-row.active .lx-row-title {{
   color: {p};
-  font-weight: 600;
+  font-weight: 500;
 }}
 .lx-row.active .lx-sub,
 .lx-row.active .lx-row-index,
@@ -503,7 +504,7 @@ headerbar .title {{
   border-radius: 999px;
   padding: 2px 10px;
   font-size: {fs_cap};
-  font-weight: 600;
+  font-weight: 500;
 }}
 .lx-badge.alt {{ background: {badge3}; }}
 .lx-page.lx-settings-page {{
@@ -528,7 +529,7 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
 .lx-setting-nav-group {{
   color: {subtle};
   font-size: {fs_cap};
-  font-weight: 600;
+  font-weight: 500;
   padding: {gap_sm} {gap_sm} {gap_xs};
 }}
 .lx-setting-nav button {{
@@ -550,7 +551,7 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
 .lx-setting-nav button.active {{
   background: {active_bg};
   color: {p};
-  font-weight: 600;
+  font-weight: 500;
   box-shadow: inset 3px 0 0 {p};
 }}
 .lx-setting-canvas {{
@@ -561,7 +562,7 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
 }}
 .lx-setting-heading {{
   font-size: {fs_heading};
-  font-weight: 600;
+  font-weight: 500;
   color: {font};
   letter-spacing: -0.2px;
   margin: {gap_xs} {gap_xs} {gap_sm};
@@ -697,7 +698,12 @@ listview row {{
   border: none;
   background: transparent;
 }}
-listview row:selected {{
+/* Avoid relying on :selected — Adwaita forces accent_fg (white) on children
+   and GTK CSS has no !important. Music lists use NoSelection; keep a soft
+   tint here only if some other ListView still selects. */
+listview row:selected,
+listview row:selected:focus,
+listview row:selected:hover {{
   background: transparent;
   color: {font};
 }}
@@ -705,13 +711,14 @@ listview row:selected .lx-row {{
   background: {selected_bg};
   border-color: {p};
   box-shadow: inset 3px 0 0 {p};
+  color: {font};
 }}
 listview row:selected .lx-row.active {{
   background: {active_bg};
 }}
 listview row:selected .lx-row .lx-row-title {{
   color: {font};
-  font-weight: 600;
+  font-weight: 500;
 }}
 listview row:selected .lx-row.active .lx-row-title {{
   color: {p};
@@ -723,7 +730,13 @@ listview row:selected .lx-row .lx-row-dur {{
 }}
 listview row:selected .lx-row button {{
   color: {muted};
-  background-color: transparent;
+  background: transparent;
+  border: 1px solid {border};
+}}
+listview row:selected .lx-row button:hover {{
+  border-color: {p};
+  color: {p};
+  background: {hover};
 }}
 listview .lx-row {{
   margin: 0 2px;
@@ -751,7 +764,7 @@ button.suggested-action {{
   background: {p};
   color: white;
   border: none;
-  font-weight: 600;
+  font-weight: 500;
   padding: 0 16px;
   min-height: {mh_search};
   font-size: {fs_nav};
@@ -834,13 +847,22 @@ fn soft_px(design_px: f32, font_size: i32) -> String {
 
 fn css_font_family(user: &str) -> String {
     let user = user.trim();
+    // Prefer already-installed system UI fonts. Do not ship a second CJK family;
+    // Noto/Source Han remain last-resort fallbacks for CJK coverage only.
+    let system = if cfg!(target_os = "windows") {
+        "\"Segoe UI\", \"Microsoft YaHei UI\", \"Microsoft YaHei\", sans-serif"
+    } else if cfg!(target_os = "macos") {
+        "\".AppleSystemUIFont\", \"PingFang SC\", \"Hiragino Sans GB\", sans-serif"
+    } else {
+        // Linux: let fontconfig pick the desktop default (`sans-serif`) first so we
+        // share whatever CJK face other GTK apps already mapped.
+        "sans-serif, \"Noto Sans CJK SC\", \"Source Han Sans SC\", \"WenQuanYi Micro Hei\""
+    };
     if user.is_empty() {
-        "\"Microsoft YaHei UI\", \"Segoe UI\", \"Noto Sans CJK SC\", sans-serif".into()
+        system.into()
     } else {
         let escaped = user.replace('\\', "\\\\").replace('"', "\\\"");
-        format!(
-            "\"{escaped}\", \"Microsoft YaHei UI\", \"Segoe UI\", \"Noto Sans CJK SC\", sans-serif"
-        )
+        format!("\"{escaped}\", {system}")
     }
 }
 

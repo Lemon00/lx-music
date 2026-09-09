@@ -6,3 +6,4 @@ pub mod paths;
 pub mod scheme;
 pub mod settings;
 pub mod state;
+pub mod worker;
