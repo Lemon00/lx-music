@@ -2324,9 +2324,30 @@ fn decode_cover_pixbuf(bytes: &[u8]) -> Option<gtk::gdk_pixbuf::Pixbuf> {
     }
 }
 
+fn volume_icon_name(muted: bool, volume: f32) -> &'static str {
+    if muted || volume <= 0.001 {
+        "audio-volume-muted-symbolic"
+    } else if volume < 0.34 {
+        "audio-volume-low-symbolic"
+    } else if volume < 0.67 {
+        "audio-volume-medium-symbolic"
+    } else {
+        "audio-volume-high-symbolic"
+    }
+}
+
 fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     let outer = GtkBox::new(Orientation::Vertical, 0);
     outer.add_css_class("lx-playbar");
+
+    let progress_row = GtkBox::new(Orientation::Horizontal, 8);
+    progress_row.add_css_class("lx-progress-row");
+    progress_row.set_hexpand(true);
+
+    let time_pos = Label::new(Some("00:00"));
+    time_pos.add_css_class("lx-time");
+    time_pos.set_width_chars(5);
+    time_pos.set_xalign(1.0);
 
     let progress = Scale::with_range(Orientation::Horizontal, 0.0, 1.0, 0.001);
     progress.set_draw_value(false);
@@ -2348,7 +2369,16 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
         });
         glib::Propagation::Stop
     });
-    outer.append(&progress);
+
+    let time_dur = Label::new(Some("00:00"));
+    time_dur.add_css_class("lx-time");
+    time_dur.set_width_chars(5);
+    time_dur.set_xalign(0.0);
+
+    progress_row.append(&time_pos);
+    progress_row.append(&progress);
+    progress_row.append(&time_dur);
+    outer.append(&progress_row);
 
     let bar = GtkBox::new(Orientation::Horizontal, 10);
     bar.add_css_class("lx-playbar-controls");
@@ -2406,17 +2436,42 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     lyric_menu.set_icon_name("view-paged-symbolic");
     lyric_menu.add_css_class("lx-play-ctrl");
     lyric_menu.set_tooltip_text(Some("歌词"));
-    let mute = Button::from_icon_name(if state.player.is_muted() {
-        "audio-volume-muted-symbolic"
+    let vol_btn = MenuButton::new();
+    vol_btn.set_icon_name(volume_icon_name(
+        state.player.is_muted(),
+        state.player.volume(),
+    ));
+    vol_btn.add_css_class("lx-play-ctrl");
+    vol_btn.set_tooltip_text(Some("音量"));
+    let vol_box = GtkBox::new(Orientation::Vertical, 6);
+    vol_box.set_margin_top(10);
+    vol_box.set_margin_bottom(10);
+    vol_box.set_margin_start(8);
+    vol_box.set_margin_end(8);
+    vol_box.set_halign(Align::Center);
+    let initial_vol = if state.player.is_muted() {
+        0.0
     } else {
-        "audio-volume-high-symbolic"
-    });
-    mute.add_css_class("lx-play-ctrl");
-    mute.set_tooltip_text(Some(if state.player.is_muted() {
-        "取消静音"
-    } else {
-        "静音"
-    }));
+        state.player.volume() as f64
+    };
+    let vol_pct = Label::new(Some(&format!("{}%", (initial_vol * 100.0).round() as i32)));
+    vol_pct.add_css_class("lx-sub");
+    vol_pct.set_halign(Align::Center);
+    // Vertical volume: inverted so the top is max and the bottom is mute.
+    let volume = Scale::with_range(Orientation::Vertical, 0.0, 1.0, 0.01);
+    volume.set_inverted(true);
+    volume.set_draw_value(false);
+    volume.set_value(initial_vol);
+    volume.set_size_request(28, 120);
+    volume.set_vexpand(true);
+    volume.add_css_class("lx-volume");
+    volume.set_tooltip_text(Some("拖到底部静音"));
+    vol_box.append(&volume);
+    vol_box.append(&vol_pct);
+    let vol_pop = Popover::new();
+    vol_pop.set_child(Some(&vol_box));
+    vol_btn.set_popover(Some(&vol_pop));
+
     let mode = Button::from_icon_name("media-playlist-repeat-symbolic");
     mode.add_css_class("lx-play-ctrl");
     let prev = Button::from_icon_name("media-skip-backward-symbolic");
@@ -2432,18 +2487,43 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     next.connect_clicked(move |_| state_n.player.next());
     let state_t = state.clone();
     play.connect_clicked(move |_| state_t.player.toggle());
-    let state_m = state.clone();
-    let mute_btn = mute.clone();
-    mute.connect_clicked(move |_| {
-        state_m.player.toggle_mute();
-        let muted = state_m.player.is_muted();
-        mute_btn.set_icon_name(if muted {
-            "audio-volume-muted-symbolic"
-        } else {
-            "audio-volume-high-symbolic"
+
+    // Sync slider when the popover opens (hotkeys / other UI may have changed volume).
+    {
+        let state = state.clone();
+        let volume = volume.clone();
+        let vol_pct = vol_pct.clone();
+        vol_pop.connect_show(move |_| {
+            let muted = state.player.is_muted();
+            let vol = state.player.volume();
+            let shown = if muted { 0.0 } else { vol as f64 };
+            if (volume.value() - shown).abs() > 0.001 {
+                volume.set_value(shown);
+            }
+            vol_pct.set_text(&format!("{}%", (shown * 100.0).round() as i32));
         });
-        mute_btn.set_tooltip_text(Some(if muted { "取消静音" } else { "静音" }));
-        state_m.persist();
+    }
+    let state_v = state.clone();
+    let vol_btn_c = vol_btn.clone();
+    let vol_pct_c = vol_pct.clone();
+    volume.connect_value_changed(move |scale| {
+        let v = scale.value().clamp(0.0, 1.0) as f32;
+        vol_pct_c.set_text(&format!("{}%", (v * 100.0).round() as i32));
+        if v <= 0.001 {
+            // Bottom = mute; keep the last non-zero level for restore.
+            if !state_v.player.is_muted() {
+                state_v.player.toggle_mute();
+            }
+        } else {
+            if state_v.player.is_muted() {
+                state_v.player.toggle_mute();
+            }
+            state_v.player.set_volume(v);
+        }
+        let muted = state_v.player.is_muted() || v <= 0.001;
+        let level = state_v.player.volume();
+        vol_btn_c.set_icon_name(volume_icon_name(muted, if muted { 0.0 } else { level }));
+        state_v.persist();
     });
     let state_md = state.clone();
     let mode_btn = mode.clone();
@@ -2631,7 +2711,7 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     controls.append(&add);
     controls.append(&toggle_src);
     controls.append(&lyric_menu);
-    controls.append(&mute);
+    controls.append(&vol_btn);
     controls.append(&mode);
     controls.append(&prev);
     controls.append(&play);
@@ -2644,14 +2724,17 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     let lyric_line_c = lyric_line.clone();
     let status_c = status.clone();
     let progress_c = progress.clone();
+    let time_pos_c = time_pos.clone();
+    let time_dur_c = time_dur.clone();
     let play_c = play.clone();
-    let mute_c = mute.clone();
+    let vol_btn_c = vol_btn.clone();
     let cover_c = cover.clone();
     let mode_c = mode.clone();
     let seeking_tick = seeking.clone();
     let last_playbar_meta = Rc::new(RefCell::new(String::new()));
     let last_play_icon = Rc::new(RefCell::new(String::new()));
-    let last_mute_icon = Rc::new(RefCell::new(String::new()));
+    let last_vol_icon = Rc::new(RefCell::new(String::new()));
+    let last_time = Rc::new(RefCell::new(String::new()));
     let last_music_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let cover_gen = Arc::new(AtomicU64::new(0));
     let cached_queue_len = Rc::new(RefCell::new(1usize));
@@ -2678,18 +2761,19 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
         let lyric_line_c = lyric_line_c.clone();
         let status_c = status_c.clone();
         let play_c = play_c.clone();
-        let mute_c = mute_c.clone();
+        let vol_btn_c = vol_btn_c.clone();
         let cover_c = cover_c.clone();
         let mode_c = mode_c.clone();
         let last_playbar_meta = last_playbar_meta.clone();
         let last_play_icon = last_play_icon.clone();
-        let last_mute_icon = last_mute_icon.clone();
+        let last_vol_icon = last_vol_icon.clone();
         let last_music_id = last_music_id.clone();
         let cover_gen = cover_gen.clone();
         let cached_queue_len = cached_queue_len.clone();
         Rc::new(move || {
             let playing = state_tick.player.is_playing();
             let muted = state_tick.player.is_muted();
+            let vol = state_tick.player.volume();
             let mode_icon = state_tick.player.mode().icon();
             let mut title = String::new();
             if let Some(m) = state_tick.player.current() {
@@ -2732,11 +2816,7 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
             } else {
                 "media-playback-start-symbolic"
             };
-            let mute_icon = if muted {
-                "audio-volume-muted-symbolic"
-            } else {
-                "audio-volume-high-symbolic"
-            };
+            let vol_icon = volume_icon_name(muted, if muted { 0.0 } else { vol });
             let meta = format!("{mode_icon}\n{title}\n{lyric_text}\n{status}");
             if *last_playbar_meta.borrow() != meta {
                 mode_c.set_icon_name(mode_icon);
@@ -2750,10 +2830,9 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
                 play_c.set_icon_name(play_icon);
                 *last_play_icon.borrow_mut() = play_icon.into();
             }
-            if *last_mute_icon.borrow() != mute_icon {
-                mute_c.set_icon_name(mute_icon);
-                mute_c.set_tooltip_text(Some(if muted { "取消静音" } else { "静音" }));
-                *last_mute_icon.borrow_mut() = mute_icon.into();
+            if *last_vol_icon.borrow() != vol_icon {
+                vol_btn_c.set_icon_name(vol_icon);
+                *last_vol_icon.borrow_mut() = vol_icon.into();
             }
         }) as Rc<dyn Fn()>
     };
@@ -2762,14 +2841,30 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
         let lyric_line_c = lyric_line_c.clone();
         let status_c = status_c.clone();
         let progress_c = progress_c.clone();
+        let time_pos_c = time_pos_c.clone();
+        let time_dur_c = time_dur_c.clone();
         let seeking_tick = seeking_tick.clone();
         let last_playbar_meta = last_playbar_meta.clone();
+        let last_time = last_time.clone();
         let cached_queue_len = cached_queue_len.clone();
         let last_music_id = last_music_id.clone();
         Rc::new(move || {
+            let pos_ms = state_tick.player.position_ms();
+            let dur_ms = state_tick.player.duration_ms();
             let progress = state_tick.player.progress();
             if !*seeking_tick.borrow() {
                 progress_c.set_value(progress);
+            }
+            let time = format!(
+                "{}|{}",
+                format_interval(pos_ms),
+                format_interval(dur_ms)
+            );
+            if *last_time.borrow() != time {
+                let (pos, dur) = time.split_once('|').unwrap_or(("00:00", "00:00"));
+                time_pos_c.set_text(pos);
+                time_dur_c.set_text(dur);
+                *last_time.borrow_mut() = time;
             }
             if last_music_id.borrow().is_none() {
                 return;

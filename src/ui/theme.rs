@@ -279,6 +279,20 @@ headerbar .title {{
   margin: 0;
   padding: 0 {pad_play_x};
 }}
+.lx-progress-row {{
+  padding: 0 {pad_play_x};
+}}
+.lx-time {{
+  color: {muted};
+  font-size: {fs_cap};
+  font-variant-numeric: tabular-nums;
+  min-width: 3.2em;
+}}
+.lx-volume {{
+  min-height: 120px;
+  min-width: 28px;
+  padding: 4px 0;
+}}
 .lx-playbar-controls {{
   padding: {pad_play_ctrl};
 }}
