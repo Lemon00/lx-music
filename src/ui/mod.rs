@@ -2928,13 +2928,13 @@ fn setup_music_row(
     title.add_css_class("lx-row-title");
     title.set_halign(Align::Start);
     title.set_ellipsize(EllipsizeMode::End);
-    title.set_max_width_chars(48);
+    title.set_max_width_chars(36);
     let singer = Label::new(None);
     singer.set_widget_name("singer");
     singer.add_css_class("lx-sub");
     singer.set_halign(Align::Start);
     singer.set_ellipsize(EllipsizeMode::End);
-    singer.set_max_width_chars(40);
+    singer.set_max_width_chars(28);
     meta.append(&title);
     meta.append(&singer);
     row.append(&meta);
@@ -2990,6 +2990,8 @@ fn setup_music_row(
     }
     let dl = Button::with_label("下载");
     dl.set_widget_name("download");
+    dl.set_hexpand(false);
+    dl.set_visible(true);
     {
         let state = state.clone();
         let songs = songs.clone();
@@ -3003,6 +3005,7 @@ fn setup_music_row(
     }
     let rm = Button::with_label("移除");
     rm.set_widget_name("remove");
+    rm.set_hexpand(false);
     {
         let state = state.clone();
         let songs = songs.clone();
@@ -3020,6 +3023,8 @@ fn setup_music_row(
             }
         });
     }
+    play.set_hexpand(false);
+    love.set_hexpand(false);
     actions.append(&play);
     actions.append(&love);
     actions.append(&dl);
@@ -3060,6 +3065,7 @@ fn setup_music_row(
                 badge,
                 dur,
                 love,
+                download: dl,
                 actions,
             },
         );
@@ -3102,14 +3108,10 @@ fn bind_music_row(row: &GtkBox, state: &Arc<AppState>, index: usize, music: &Mus
         } else {
             "收藏"
         });
-        // Keep play visible; love / download / remove follow the setting.
+        // Play + download always stay visible; love / remove follow the setting.
         parts.actions.set_visible(true);
-        if let Some(love) = named_widget::<Button>(&parts.actions, "love") {
-            love.set_visible(show_actions);
-        }
-        if let Some(dl) = named_widget::<Button>(&parts.actions, "download") {
-            dl.set_visible(show_actions);
-        }
+        parts.download.set_visible(true);
+        parts.love.set_visible(show_actions);
         if let Some(rm) = named_widget::<Button>(&parts.actions, "remove") {
             rm.set_visible(show_actions);
         }
@@ -3146,7 +3148,7 @@ fn bind_music_row(row: &GtkBox, state: &Arc<AppState>, index: usize, music: &Mus
         love.set_visible(show_actions);
     }
     if let Some(dl) = named_widget::<Button>(row, "download") {
-        dl.set_visible(show_actions);
+        dl.set_visible(true);
     }
     if let Some(rm) = named_widget::<Button>(row, "remove") {
         rm.set_visible(show_actions);
@@ -3161,6 +3163,7 @@ struct MusicRowParts {
     badge: Label,
     dur: Label,
     love: Button,
+    download: Button,
     actions: GtkBox,
 }
 

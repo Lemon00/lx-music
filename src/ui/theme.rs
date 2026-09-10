@@ -483,7 +483,9 @@ headerbar .title {{
 .lx-row-actions button,
 .lx-row > button {{
   min-height: {mh_btn};
-  min-width: {w_open};
+  /* Don't force a wide min-width — at large font sizes four buttons
+     overflow the row and the trailing 下载/移除 get clipped away. */
+  min-width: 0;
   padding: 0 {pad_btn_x};
   font-size: {fs_sub};
   font-weight: 500;
@@ -804,7 +806,6 @@ button.suggested-action:hover {{
             w_row_index = space(28.0),
             w_dur = space(48.0),
             mh_btn = space(30.0),
-            w_open = space(52.0),
             pad_btn_x = space(10.0),
             mh_set_nav = space(32.0),
             mh_set_row = space(42.0),
