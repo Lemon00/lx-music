@@ -10,6 +10,7 @@ pub fn exe_dir() -> Option<PathBuf> {
 /// Must run before any GTK/GIO initialization.
 pub fn prepare_runtime_env() {
     strip_gtk3_modules();
+    prefer_gtk4_base_theme();
     prefer_low_memory_linux_renderer();
 
     let Some(dir) = exe_dir() else {
@@ -60,6 +61,18 @@ pub fn prepare_runtime_env() {
     }
 }
 
+/// Desktops that still ship GTK3 themes (Cinnamon/MATE/XFCE/Mint, etc.) publish
+/// that name via XSettings. GTK4 then parses a GTK3 `gtk.css` and floods
+/// `-gtk-outline-radius` / `shade` / `mix` warnings. Prefer Adwaita as the
+/// base; the app already restyles via its own CssProvider.
+///
+/// Override with `GTK_THEME=…` when you have a real GTK4 theme.
+fn prefer_gtk4_base_theme() {
+    if std::env::var_os("GTK_THEME").is_none() {
+        std::env::set_var("GTK_THEME", "Adwaita");
+    }
+}
+
 /// GTK4's default GL renderer falls back to Mesa llvmpipe when DRI3/GPU is
 /// unavailable. That CPU rasterizer typically holds 150–200 MiB of RSS
 /// (`libLLVM` + one worker thread per core). cairo is much lighter.
@@ -67,6 +80,7 @@ pub fn prepare_runtime_env() {
 /// `GSK_RENDERER=cairo` is not enough on its own: GDK still probes EGL and
 /// loads llvmpipe. Disable GL/Vulkan/dmabuf unless the user picked a GPU renderer.
 ///
+/// Newer GDK moved these from `GDK_DEBUG=*-disable` to `GDK_DISABLE=…`.
 /// Override with `GSK_RENDERER=ngl` (or `gl` / `vulkan`) when hardware GL works.
 fn prefer_low_memory_linux_renderer() {
     #[cfg(target_os = "linux")]
@@ -76,14 +90,14 @@ fn prefer_low_memory_linux_renderer() {
         }
         let renderer = std::env::var("GSK_RENDERER").unwrap_or_default();
         if renderer.eq_ignore_ascii_case("cairo") {
-            append_gdk_debug(&["gl-disable", "vulkan-disable", "dmabuf-disable"]);
+            append_env_flags("GDK_DISABLE", &["gl", "vulkan", "dmabuf"]);
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-fn append_gdk_debug(flags: &[&str]) {
-    let mut parts: Vec<String> = std::env::var("GDK_DEBUG")
+fn append_env_flags(key: &str, flags: &[&str]) {
+    let mut parts: Vec<String> = std::env::var(key)
         .ok()
         .map(|v| {
             v.split([':', ' ', ','])
@@ -98,7 +112,7 @@ fn append_gdk_debug(flags: &[&str]) {
             parts.push((*flag).to_string());
         }
     }
-    std::env::set_var("GDK_DEBUG", parts.join(":"));
+    std::env::set_var(key, parts.join(":"));
 }
 
 fn set_env_path(key: &str, path: &Path) {
