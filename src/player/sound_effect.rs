@@ -33,6 +33,8 @@ pub struct SharedFx {
     pub reverb_enable: AtomicBool,
     pub wet: Mutex<f32>,
     pub ir: Mutex<Vec<f32>>,
+    /// Desktop-lyric spectrum bars; when false the EQ tap skips per-sample work.
+    pub viz_enable: AtomicBool,
 }
 
 impl Default for SharedFx {
@@ -44,6 +46,7 @@ impl Default for SharedFx {
             reverb_enable: AtomicBool::new(false),
             wet: Mutex::new(0.35),
             ir: Mutex::new(Vec::new()),
+            viz_enable: AtomicBool::new(false),
         }
     }
 }
@@ -61,6 +64,15 @@ impl SharedFx {
         // settings for UI compatibility only).
         let _ = &s.sound_effect_reverb_ir_path;
         self.ir.lock().clear();
+        self.viz_enable
+            .store(s.audio_visualization, Ordering::Relaxed);
+    }
+
+    /// True when the decoder needs the EQ/reverb/spectrum wrapper.
+    pub fn needs_chain(&self) -> bool {
+        self.eq_enable.load(Ordering::Relaxed)
+            || self.reverb_enable.load(Ordering::Relaxed)
+            || self.viz_enable.load(Ordering::Relaxed)
     }
 }
 
@@ -203,16 +215,18 @@ where
         } else {
             x
         };
-        // Spectrum: fold absolute sample into 16 rotating bins.
-        let bin = (self.spec_n as usize) % 16;
-        self.spec_acc[bin] = self.spec_acc[bin] * 0.92 + y.abs() * 0.08;
-        self.spec_n = self.spec_n.wrapping_add(1);
-        if self.spec_n % 512 == 0 {
-            let mut bars = [0.0f32; 16];
-            for (i, v) in self.spec_acc.iter().enumerate() {
-                bars[i] = (*v * 4.0).clamp(0.0, 1.0);
+        if self.fx.viz_enable.load(Ordering::Relaxed) {
+            // Spectrum: fold absolute sample into 16 rotating bins.
+            let bin = (self.spec_n as usize) % 16;
+            self.spec_acc[bin] = self.spec_acc[bin] * 0.92 + y.abs() * 0.08;
+            self.spec_n = self.spec_n.wrapping_add(1);
+            if self.spec_n % 512 == 0 {
+                let mut bars = [0.0f32; 16];
+                for (i, v) in self.spec_acc.iter().enumerate() {
+                    bars[i] = (*v * 4.0).clamp(0.0, 1.0);
+                }
+                *self.spectrum.lock() = bars;
             }
-            *self.spectrum.lock() = bars;
         }
         Some(y)
     }

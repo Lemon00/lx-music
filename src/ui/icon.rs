@@ -1,17 +1,17 @@
 //! Application icon: lemon crate-label mark (fruit, slice, LEMON banner).
 
 use gtk::gdk;
-use gtk::gdk_pixbuf::{Pixbuf, PixbufLoader};
 use gtk::prelude::*;
 use std::path::PathBuf;
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use gtk::gdk_pixbuf::{Pixbuf, PixbufLoader};
 
 pub const APP_ICON_NAME: &str = "org.lxmusic.gtk";
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 const ICON_32_PNG: &[u8] =
     include_bytes!("../../resources/icons/hicolor/32x32/apps/org.lxmusic.gtk.png");
-const ICON_128_PNG: &[u8] =
-    include_bytes!("../../resources/icons/hicolor/128x128/apps/org.lxmusic.gtk.png");
 
 /// Register icon search paths and set the GTK default window icon.
 pub fn install() {
@@ -35,21 +35,6 @@ pub fn apply_to_window(window: &impl IsA<gtk::Window>) {
             window.set_icon_name(Some(APP_ICON_NAME));
         }
     }
-}
-
-pub fn header_logo() -> gtk::Image {
-    // Prefer embedded PNG via gdk-pixbuf (already linked with GTK; no extra crate).
-    if let Ok(pixbuf) = pixbuf_from_png(ICON_128_PNG) {
-        let texture = gdk::Texture::for_pixbuf(&pixbuf);
-        let img = gtk::Image::from_paintable(Some(&texture));
-        img.set_pixel_size(28);
-        img.add_css_class("lx-app-icon");
-        return img;
-    }
-    let img = gtk::Image::from_icon_name(APP_ICON_NAME);
-    img.set_pixel_size(28);
-    img.add_css_class("lx-app-icon");
-    img
 }
 
 fn icon_search_paths() -> Vec<PathBuf> {
@@ -91,6 +76,7 @@ pub fn tray_rgba(theme: &str) -> Result<(Vec<u8>, u32, u32), String> {
     Ok((rgba, w, h))
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn pixbuf_from_png(bytes: &[u8]) -> Result<Pixbuf, String> {
     // Pixbuf::from_read requires a 'static reader; PixbufLoader accepts a slice.
     let loader = PixbufLoader::new();

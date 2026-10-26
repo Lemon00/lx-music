@@ -348,15 +348,6 @@ impl SourceHub {
             .unwrap_or_default()
     }
 
-    pub fn hot_words(&self) -> Vec<String> {
-        if let Ok(words) = self.custom.hot_words() {
-            if !words.is_empty() {
-                return words;
-            }
-        }
-        self.db.history(12)
-    }
-
     pub fn load_user_apis() -> Vec<UserApiInfo> {
         fs::read_to_string(user_api_path())
             .ok()

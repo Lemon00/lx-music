@@ -71,6 +71,9 @@ pub struct Player {
     playback_rate: Mutex<f32>,
     muted: AtomicBool,
     playing: AtomicBool,
+    /// True once a decoder actually holds the current track, so `toggle` can tell
+    /// "paused" apart from "the last load failed" and retry instead of faking it.
+    loaded: AtomicBool,
     duration_ms: AtomicU64,
     started_at: Mutex<Option<Instant>>,
     paused_at_ms: AtomicU64,
@@ -123,6 +126,7 @@ impl Player {
             playback_rate: Mutex::new(1.0),
             muted: AtomicBool::new(false),
             playing: AtomicBool::new(false),
+            loaded: AtomicBool::new(false),
             duration_ms: AtomicU64::new(0),
             started_at: Mutex::new(None),
             paused_at_ms: AtomicU64::new(0),
@@ -538,6 +542,15 @@ impl Player {
             }
             return;
         }
+        // A track whose URL never resolved (offline, source missing, expired link)
+        // must reload rather than "resume" a decoder that was never opened — that
+        // used to flip the bar to 播放中 while staying silent.
+        if !self.loaded.load(Ordering::Relaxed) {
+            if let Some(music) = self.current() {
+                self.load((*music).clone());
+            }
+            return;
+        }
         if self.playing.load(Ordering::Relaxed) {
             self.pause();
         } else {
@@ -565,6 +578,7 @@ impl Player {
     pub fn stop(&self) {
         self.load_gen.fetch_add(1, Ordering::Relaxed);
         self.send_audio(AudioCmd::Stop);
+        self.loaded.store(false, Ordering::Relaxed);
         self.playing.store(false, Ordering::Relaxed);
         self.paused_at_ms.store(0, Ordering::Relaxed);
         *self.started_at.lock() = None;
@@ -647,6 +661,7 @@ impl Player {
                         .store(music_r.duration_ms.max(1), Ordering::Relaxed);
                     player.paused_at_ms.store(0, Ordering::Relaxed);
                     *player.started_at.lock() = Some(Instant::now());
+                    player.loaded.store(true, Ordering::Relaxed);
                     player.playing.store(true, Ordering::Relaxed);
                     player.send_audio(AudioCmd::Play {
                         path,
@@ -656,7 +671,11 @@ impl Player {
                     player.set_status(format!("播放中 · {}", music_r.display_title()));
                     player.emit(PlayerEvent::Play);
                 }
-                Err(e) => player.set_status(e),
+                Err(e) => {
+                    // Keep the reason on the console too; the dock label elides it.
+                    eprintln!("playback: {e}");
+                    player.set_status(e);
+                }
             }
         });
         // Lyric fetch off the play path so URL resolve isn't blocked by lyric HTTP.
@@ -750,11 +769,28 @@ fn resolve_playable(db: &Db, sources: &SourceHub, music: &MusicInfo) -> std::res
 }
 
 fn cache_remote(db: &Db, id: &str, url: &str) -> std::result::Result<String, String> {
-    let dest = cache_dir().join(format!("{id}.audio"));
+    // Music ids come from remote APIs and may carry separators (`tx/0039...`,
+    // `kw:1234`). Using them verbatim made `File::create` fail with "file not
+    // found" because it pointed at a non-existent subdirectory.
+    let safe_id: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dest = cache_dir().join(format!("{safe_id}.audio"));
     if dest.exists() {
         return Ok(dest.to_string_lossy().into());
     }
-    let mut resp = reqwest::blocking::get(url).map_err(|e| e.to_string())?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("无法创建缓存目录 {}: {e}", parent.display()))?;
+    }
+    let mut resp = reqwest::blocking::get(url).map_err(|e| format!("请求音频失败: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -762,12 +798,13 @@ fn cache_remote(db: &Db, id: &str, url: &str) -> std::result::Result<String, Str
     // MB of resident set per song, and the allocator rarely gives it back.
     let tmp = dest.with_extension("part");
     {
-        let file = File::create(&tmp).map_err(|e| e.to_string())?;
+        let file = File::create(&tmp)
+            .map_err(|e| format!("无法创建缓存文件 {}: {e}", tmp.display()))?;
         let mut file = BufWriter::new(file);
-        resp.copy_to(&mut file).map_err(|e| e.to_string())?;
-        file.flush().map_err(|e| e.to_string())?;
+        resp.copy_to(&mut file).map_err(|e| format!("写入缓存失败: {e}"))?;
+        file.flush().map_err(|e| format!("写入缓存失败: {e}"))?;
     }
-    std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &dest).map_err(|e| format!("缓存落盘失败: {e}"))?;
     // Hint the kernel that we don't need this file kept hot in page cache.
     #[cfg(target_os = "linux")]
     {
@@ -877,9 +914,19 @@ fn spawn_audio_thread(
                                         next.set_volume(volume);
                                         next.set_speed(speed);
                                         let samples = decoder.convert_samples::<f32>();
-                                        let chained =
-                                            apply_fx(samples, fx.clone(), spectrum.clone());
-                                        next.append(chained);
+                                        // Skip EQ/reverb/spectrum wrappers when
+                                        // every effect is off — they still cost
+                                        // per-sample work and allocate reverb
+                                        // buffers even in the passthrough path.
+                                        if fx.needs_chain() {
+                                            next.append(apply_fx(
+                                                samples,
+                                                fx.clone(),
+                                                spectrum.clone(),
+                                            ));
+                                        } else {
+                                            next.append(samples);
+                                        }
                                         next.play();
                                         sink = Some(next);
                                     }

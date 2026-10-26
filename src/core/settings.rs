@@ -309,9 +309,9 @@ impl Default for Settings {
             open_api_port: 23330,
             open_api_bind_lan: false,
 
-            theme_id: "green".into(),
-            theme_light_id: "green".into(),
-            theme_dark_id: "black".into(),
+            theme_id: "ios_alpine_light".into(),
+            theme_light_id: "ios_alpine_light".into(),
+            theme_dark_id: "ios_alpine_dark".into(),
 
             odc_clear_search_input: false,
             odc_clear_search_list: false,
@@ -336,7 +336,15 @@ impl Settings {
     pub fn load() -> Self {
         let path = Self::path();
         let mut s = if let Ok(raw) = fs::read_to_string(&path) {
-            serde_json::from_str::<Settings>(&raw).unwrap_or_default()
+            match serde_json::from_str::<Settings>(&raw) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    // Falling back silently wipes every preference (theme included),
+                    // so at least say which key broke.
+                    eprintln!("settings: {} 解析失败，改用默认值: {e}", path.display());
+                    Self::default()
+                }
+            }
         } else {
             let s = Self::default();
             s.save();

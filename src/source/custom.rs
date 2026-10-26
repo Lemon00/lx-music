@@ -136,16 +136,6 @@ impl CustomSource {
         Ok(json_str(&json, &["url", "pic", "pic_url", "data.url"]))
     }
 
-    pub fn hot_words(&self) -> anyhow::Result<Vec<String>> {
-        let base = self.endpoint();
-        if base.is_empty() {
-            return Ok(Vec::new());
-        }
-        let url = format!("{}/hot", base);
-        let json = self.get_json(&url)?;
-        Ok(parse_hot(&json))
-    }
-
     fn client(&self) -> Client {
         let mut guard = self.client.lock();
         if guard.2.elapsed() >= Duration::from_secs(2) {
@@ -357,17 +347,6 @@ fn parse_songlists(json: &Value, fallback: Source) -> Vec<OnlineSongList> {
                     .unwrap_or_else(|| "0".into()),
                 total: item.get("total").and_then(Value::as_u64).unwrap_or(0) as u32,
             })
-        })
-        .collect()
-}
-
-fn parse_hot(json: &Value) -> Vec<String> {
-    array_of(json)
-        .into_iter()
-        .filter_map(|item| {
-            item.as_str()
-                .map(str::to_string)
-                .or_else(|| json_str(&item, &["key", "keyword", "name", "word"]))
         })
         .collect()
 }

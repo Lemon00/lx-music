@@ -6,7 +6,7 @@ use crate::core::settings::Settings;
 use crate::source::SourceHub;
 use crate::ui::bus::UiWake;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -23,6 +23,8 @@ pub struct AppState {
     pub search_text: Mutex<String>,
     /// Bumped when the user explicitly requests a search (toolbar, Enter, hot word).
     pub search_nonce: AtomicU64,
+    /// 1-based page of the current search (server side paging, 30 results each).
+    pub search_page: AtomicU32,
     pub songlist_source: Mutex<String>,
     pub songlist_sort: Mutex<String>,
     /// Empty = desktop「默认」; otherwise platform tag id / NetEase cat name.
@@ -34,6 +36,9 @@ pub struct AppState {
     pub selected_board_id: Mutex<String>,
     pub download_tab: Mutex<String>,
     pub toast: Mutex<String>,
+    /// Last `play_from_list` request, used to swallow the duplicate call that a
+    /// single double-click can emit (row gesture + list activate).
+    last_play_req: Mutex<Option<(std::time::Instant, String, usize)>>,
     /// Bumped when custom source / online backend config changes.
     pub source_epoch: AtomicU64,
     /// Bumped when settings UI should rebuild in place.
@@ -78,10 +83,12 @@ impl AppState {
             setting_tab: Mutex::new(SettingTab::Basic),
             search_text: Mutex::new(String::new()),
             search_nonce: AtomicU64::new(0),
+            search_page: AtomicU32::new(1),
             selected_songlist: Mutex::new(None),
             songlist_return_page: Mutex::new(Page::SongList),
             download_tab: Mutex::new("all".into()),
             toast: Mutex::new(String::new()),
+            last_play_req: Mutex::new(None),
             source_epoch: AtomicU64::new(0),
             settings_ui_epoch: AtomicU64::new(0),
             persist_scheduled: AtomicBool::new(false),
@@ -99,6 +106,7 @@ impl AppState {
     /// Navigate to the search page and run a fresh query (supports re-search).
     pub fn request_search(&self) {
         self.search_nonce.fetch_add(1, Ordering::Relaxed);
+        self.search_page.store(1, Ordering::Relaxed);
         self.goto_page(Page::Search);
         crate::ui::bus::emit(UiWake::Search);
     }
@@ -201,6 +209,21 @@ impl AppState {
     }
 
     pub fn play_from_list(&self, list_id: &str, musics: Arc<[MusicInfo]>, index: usize) {
+        // One double-click can reach us twice (the row's own gesture plus
+        // GtkListView's activate). The second call tears down and re-resolves the
+        // track, which made double-click feel like it did nothing.
+        {
+            let mut last = self.last_play_req.lock();
+            if let Some((at, prev_list, prev_index)) = last.as_ref() {
+                if prev_list == list_id
+                    && *prev_index == index
+                    && at.elapsed() < std::time::Duration::from_millis(500)
+                {
+                    return;
+                }
+            }
+            *last = Some((std::time::Instant::now(), list_id.to_string(), index));
+        }
         *self.current_list_id.lock() = list_id.to_string();
         self.player.play_list(list_id, musics, index);
     }
@@ -281,8 +304,8 @@ impl AppState {
 
 pub fn list_label(id: &str) -> &'static str {
     match id {
-        crate::core::models::LIST_DEFAULT => "试听列表",
-        crate::core::models::LIST_LOVE => "我的收藏",
+        crate::core::models::LIST_DEFAULT => "试听与缓存",
+        crate::core::models::LIST_LOVE => "我喜欢的音乐",
         crate::core::models::LIST_TEMP => "临时列表",
         crate::core::models::LIST_DOWNLOAD => "下载",
         _ => "自建列表",

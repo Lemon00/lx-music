@@ -80,7 +80,8 @@ fn prefer_gtk4_base_theme() {
 /// `GSK_RENDERER=cairo` is not enough on its own: GDK still probes EGL and
 /// loads llvmpipe. Disable GL/Vulkan/dmabuf unless the user picked a GPU renderer.
 ///
-/// Newer GDK moved these from `GDK_DEBUG=*-disable` to `GDK_DISABLE=…`.
+/// GTK 4.14 recognizes `GDK_DEBUG=gl-disable:vulkan-disable`. Newer GDK also
+/// accepts `GDK_DISABLE=gl:vulkan:dmabuf`. Set both so either stack stays light.
 /// Override with `GSK_RENDERER=ngl` (or `gl` / `vulkan`) when hardware GL works.
 fn prefer_low_memory_linux_renderer() {
     #[cfg(target_os = "linux")]
@@ -90,6 +91,7 @@ fn prefer_low_memory_linux_renderer() {
         }
         let renderer = std::env::var("GSK_RENDERER").unwrap_or_default();
         if renderer.eq_ignore_ascii_case("cairo") {
+            append_env_flags("GDK_DEBUG", &["gl-disable", "vulkan-disable"]);
             append_env_flags("GDK_DISABLE", &["gl", "vulkan", "dmabuf"]);
         }
     }

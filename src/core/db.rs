@@ -3,7 +3,6 @@ use crate::core::models::{
     LIST_DOWNLOAD, LIST_LOVE, LIST_TEMP,
 };
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -13,7 +12,6 @@ pub struct Db {
     /// Bumped on any mutating write so the UI can skip reloading large lists.
     revision: AtomicU64,
     dislikes: Mutex<Option<Vec<String>>>,
-    loved_ids: Mutex<Option<HashSet<String>>>,
 }
 
 impl Db {
@@ -96,7 +94,6 @@ impl Db {
             conn: Mutex::new(conn),
             revision: AtomicU64::new(1),
             dislikes: Mutex::new(None),
-            loved_ids: Mutex::new(None),
         };
         db.ensure_builtin_lists()?;
         Ok(db)
@@ -108,7 +105,6 @@ impl Db {
 
     fn bump(&self) {
         self.revision.fetch_add(1, Ordering::Relaxed);
-        *self.loved_ids.lock().unwrap() = None;
         crate::ui::bus::emit(crate::ui::bus::UiWake::Data);
     }
 
@@ -263,37 +259,16 @@ impl Db {
         Ok(())
     }
 
-    pub fn is_loved(&self, music_id: &str) -> bool {
-        {
-            let cache = self.loved_ids.lock().unwrap();
-            if let Some(set) = cache.as_ref() {
-                return set.contains(music_id);
-            }
-        }
-        let set = self.load_loved_ids();
-        let hit = set.contains(music_id);
-        *self.loved_ids.lock().unwrap() = Some(set);
-        hit
-    }
-
-    fn load_loved_ids(&self) -> HashSet<String> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = match conn.prepare(
-            "SELECT id FROM my_list_music_info WHERE list_id = ?1",
-        ) {
-            Ok(s) => s,
-            Err(_) => return HashSet::new(),
-        };
-        let rows = stmt
-            .query_map(params![LIST_LOVE], |row| row.get::<_, String>(0))
-            .ok();
-        let mut set = HashSet::new();
-        if let Some(rows) = rows {
-            for id in rows.flatten() {
-                set.insert(id);
-            }
-        }
-        set
+    /// Non-blocking `has_in_list` for per-frame / per-row UI checks.
+    pub fn try_has_in_list(&self, list_id: &str, music_id: &str) -> Option<bool> {
+        let conn = self.conn.try_lock().ok()?;
+        let mut stmt = conn
+            .prepare("SELECT 1 FROM my_list_music_info WHERE list_id = ?1 AND id = ?2 LIMIT 1")
+            .ok()?;
+        let hit = stmt
+            .exists(params![list_id, music_id])
+            .unwrap_or(false);
+        Some(hit)
     }
 
     pub fn has_in_list(&self, list_id: &str, music_id: &str) -> bool {
@@ -400,17 +375,16 @@ impl Db {
         );
     }
 
-    pub fn history(&self, limit: usize) -> Vec<String> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = match conn.prepare(
-            "SELECT keyword FROM search_history ORDER BY ts DESC LIMIT ?1",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        stmt.query_map(params![limit as i64], |r| r.get(0))
-            .map(|rows| rows.filter_map(|r| r.ok()).collect())
-            .unwrap_or_default()
+    /// Most recent keywords first, used by the search box suggestion list.
+    /// Non-blocking: returns `None` while another thread holds the connection
+    /// instead of stalling the GTK main loop.
+    pub fn try_history(&self, limit: usize) -> Option<Vec<String>> {
+        let conn = self.conn.try_lock().ok()?;
+        let mut stmt = conn
+            .prepare("SELECT keyword FROM search_history ORDER BY ts DESC LIMIT ?1")
+            .ok()?;
+        let rows = stmt.query_map(params![limit as i64], |r| r.get(0)).ok()?;
+        Some(rows.filter_map(|r| r.ok()).collect())
     }
 
     pub fn clear_history(&self) {
