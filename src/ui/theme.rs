@@ -366,10 +366,12 @@ impl Theme {
         } else {
             (space(4.0), format!("2px {}", space(8.0)))
         };
+        // Row tail: download pill height matches the circular fav/more (28), so the
+        // heart / download / overflow cluster shares one visual scale.
         let (mh_pill, pad_pill, sz_icon) = if android {
-            (space(34.0), space(12.0), space(34.0))
+            (space(34.0), space(14.0), space(34.0))
         } else {
-            (space(32.0), space(12.0), space(32.0))
+            (space(28.0), space(14.0), space(28.0))
         };
         let (mh_playbar, r_dock, dock_margin, dock_pad) = if android {
             (
@@ -999,37 +1001,22 @@ scrolledwindow > viewport {{
   min-width: {w_dur};
   font-variant-numeric: tabular-nums;
 }}
-.lx-row-actions button,
-.lx-row > button {{
+/* Only the download pill uses horizontal padding — never the circular fav/more. */
+.lx-row-actions button.lx-btn-download {{
   min-height: {mh_pill};
-  /* Don't force a wide min-width — at large font sizes the buttons overflow. */
   min-width: 0;
   padding: 0 {pad_pill};
   font-size: {fs_pill};
   font-weight: {pill_weight};
   border-radius: 999px;
-  background: transparent;
-  border: 1px solid transparent;
-  color: {nav_fg};
-}}
-.lx-row-actions button:hover,
-.lx-row > button:hover {{
-  border-color: transparent;
-  color: {p};
-  background: {hover};
-}}
-.lx-row-actions button.lx-btn-download {{
   background: {pill_idle_bg};
-  color: {pill_idle_fg};
-  font-weight: {pill_weight};
-  border-radius: 999px;
   border: 1px solid transparent;
-  padding: 0 {pad_pill};
-  min-height: {mh_pill};
+  color: {pill_idle_fg};
 }}
 .lx-row-actions button.lx-btn-download:hover {{
   background: {p};
   color: {play_fg};
+  border-color: transparent;
 }}
 .lx-row.active .lx-row-actions button.lx-btn-download {{
   background: {pill_active_bg};
@@ -1037,6 +1024,8 @@ scrolledwindow > viewport {{
   border-color: {pill_active_border};
   font-weight: {pill_active_weight};
 }}
+.lx-row-actions button.lx-row-fav,
+.lx-row-actions button.lx-row-more,
 .lx-row-actions button.lx-btn-icon {{
   min-width: {sz_icon};
   min-height: {sz_icon};
@@ -1047,13 +1036,27 @@ scrolledwindow > viewport {{
   font-size: {fs_glyph};
   padding: 0;
 }}
+.lx-row-actions button.lx-row-fav {{
+  background: transparent;
+  color: #cbd5e1;
+}}
+.lx-row-actions button.lx-row-fav > label {{
+  /* Font size comes from the spec layer (15px); only clear GTK button padding. */
+  padding: 0;
+}}
+.lx-row-actions button.lx-row-fav:hover {{
+  background: #fee2e2;
+  color: #ef4444;
+}}
+.lx-row-actions button.lx-row-fav.loved,
+.lx-row-actions button.lx-btn-icon.active {{
+  color: {heart_fg};
+  background: #fee2e2;
+}}
+.lx-row-actions button.lx-row-more:hover,
 .lx-row-actions button.lx-btn-icon:hover {{
   background: {hover};
   color: {p};
-}}
-.lx-row-actions button.lx-btn-icon.active {{
-  color: {heart_fg};
-  background: {icon_btn};
 }}
 .lx-badge {{
   background: {badge_bg};
@@ -1297,17 +1300,6 @@ listview row:selected .lx-row .lx-badge {{
   background: {badge_bg};
   color: {badge_fg};
 }}
-listview row:selected .lx-row button {{
-  color: {nav_fg};
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: 999px;
-}}
-listview row:selected .lx-row button:hover {{
-  border-color: transparent;
-  color: {p};
-  background: {hover};
-}}
 listview row:selected .lx-row button.lx-btn-download {{
   background: {pill_idle_bg};
   color: {pill_idle_fg};
@@ -1318,13 +1310,23 @@ listview row:selected .lx-row button.lx-btn-download:hover {{
   background: {p};
   color: {play_fg};
 }}
+listview row:selected .lx-row button.lx-row-fav {{
+  background: transparent;
+  color: #cbd5e1;
+}}
+listview row:selected .lx-row button.lx-row-fav.loved {{
+  color: {heart_fg};
+  background: #fee2e2;
+}}
+listview row:selected .lx-row button.lx-row-more,
 listview row:selected .lx-row button.lx-btn-icon {{
   border-radius: 999px;
   background: {icon_btn};
+  color: {nav_fg};
 }}
 listview row:selected .lx-row button.lx-btn-icon.active {{
   color: {heart_fg};
-  background: {icon_btn};
+  background: #fee2e2;
 }}
 listview .lx-row {{
   margin: {row_margin};
@@ -1937,12 +1939,12 @@ button.lx-icon-btn:hover { background: @SOFT@; color: @P@; }
   min-height: 15px;
 }
 button.lx-btn-download {
-  /* 52px content + 12px padding on each side = the 76px pill from the design. */
-  min-width: 52px;
-  min-height: 32px;
-  padding: 0 12px;
+  /* ~44px label/icon + 14px pad each side ≈ 72px outer, height matches fav (28). */
+  min-width: 44px;
+  min-height: 28px;
+  padding: 0 14px;
   border: none;
-  border-radius: 16px;
+  border-radius: 999px;
   background: @SOFT@;
   color: @P@;
   font-size: 12px;
@@ -1972,10 +1974,10 @@ button.lx-row-more:hover {
   background: @SOFT@;
   color: @P@;
 }
-/* Per-row 收藏 toggle (favourite list leads with the heart instead). */
+/* Per-row 收藏: same 28×28 circle as the overflow button. */
 button.lx-row-fav {
-  min-width: 26px;
-  min-height: 26px;
+  min-width: 28px;
+  min-height: 28px;
   padding: 0;
   border: none;
   border-radius: 999px;
@@ -1985,8 +1987,8 @@ button.lx-row-fav {
 }
 button.lx-row-fav:hover { background: #fee2e2; color: #ef4444; }
 button.lx-row-fav.loved { color: #ef4444; background: #fee2e2; }
-/* The glyph comes from the label («♡» / «♥»), so size the text, not an image. */
-button.lx-row-fav > label { font-size: 15px; }
+/* Glyph from the label («♡» / «♥») — keep weight with the 28px hit target. */
+button.lx-row-fav > label { font-size: 15px; line-height: 1; }
 
 /* ---------- shared pills / segments / chips ---------- */
 button.lx-pill-primary {
@@ -2458,7 +2460,13 @@ scale.lx-dock-progress slider {
 .lx-page { padding: 22px 40px 20px 30px; }
 .lx-list-page { padding: 12px 40px 20px 0; }
 .lx-table-head { padding: 0; }
-button.lx-btn-download { min-width: 52px; padding: 0 12px; }
+button.lx-btn-download { min-width: 44px; min-height: 28px; padding: 0 14px; }
+.lx-row-actions button.lx-row-fav,
+.lx-row-actions button.lx-row-more {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+}
 
 /* songlist tiles (界面 02) */
 .lx-card-tile {
