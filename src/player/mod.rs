@@ -9,6 +9,9 @@ use crate::player::sound_effect::{apply_fx, SharedFx};
 use crate::source::SourceHub;
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
+use rodio::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rodio::cpal::{BufferSize, SampleFormat, SampleRate, StreamConfig};
+use rodio::dynamic_mixer::DynamicMixerController;
 use rodio::{Decoder, OutputStream, Sink, Source as RodioSource};
 use std::collections::HashMap;
 use std::fs::File;
@@ -856,6 +859,144 @@ fn prune_audio_cache() {
     }
 }
 
+/// Holds the live OS stream. Prefer a tuned cpal open (48 kHz + large Fixed
+/// buffer) so ALSA/dmix does less wakeups and skips speexrate; fall back to
+/// rodio's default when that fails.
+enum AudioOutput {
+    Tuned {
+        _stream: rodio::cpal::Stream,
+        mixer: Arc<DynamicMixerController<f32>>,
+    },
+    Default {
+        _stream: OutputStream,
+        handle: rodio::OutputStreamHandle,
+    },
+}
+
+impl AudioOutput {
+    fn attach_sink(&self) -> Option<Sink> {
+        match self {
+            Self::Tuned { mixer, .. } => {
+                let (sink, queue_rx) = Sink::new_idle();
+                mixer.add(queue_rx);
+                Some(sink)
+            }
+            Self::Default { handle, .. } => Sink::try_new(handle).ok(),
+        }
+    }
+}
+
+/// Open output for music playback: low wakeups matter more than latency.
+///
+/// cpal ALSA maps `BufferSize::Fixed(n)` to buffer=`n` frames and period≈`n/4`.
+/// At 48 kHz, Fixed(16384) ≈ 85 ms period — about 1/4 the wake rate of period
+/// 1024 measured in PERFORMANCE_ANALYSIS.md. Asking for 48 kHz also avoids the
+/// alsa-lib speexrate plugin when dmix is locked to 48 kHz.
+fn open_audio_output() -> Result<AudioOutput, String> {
+    let host = rodio::cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| "no default output device".to_string())?;
+    let default_cfg = device.default_output_config().ok();
+    let default_rate = default_cfg
+        .as_ref()
+        .map(|c| c.sample_rate().0)
+        .unwrap_or(48_000);
+    let channels = default_cfg.as_ref().map(|c| c.channels()).unwrap_or(2);
+    let prefer_format = default_cfg
+        .as_ref()
+        .map(|c| c.sample_format())
+        .unwrap_or(SampleFormat::F32);
+
+    // Prefer 48 kHz first (matches common dmix), then the device default rate.
+    let rates = [48_000_u32, default_rate];
+    // Larger Fixed buffers first; ALSA period ≈ buffer/4.
+    let buffers = [
+        BufferSize::Fixed(16_384),
+        BufferSize::Fixed(8_192),
+        BufferSize::Default,
+    ];
+    let formats = [prefer_format, SampleFormat::F32, SampleFormat::I16];
+
+    for &rate in &rates {
+        for &buffer_size in &buffers {
+            for &sample_format in &formats {
+                if let Ok(out) =
+                    try_build_tuned_output(&device, channels, rate, buffer_size, sample_format)
+                {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+
+    let (stream, handle) =
+        OutputStream::try_default().map_err(|e| format!("OutputStream::try_default: {e}"))?;
+    Ok(AudioOutput::Default {
+        _stream: stream,
+        handle,
+    })
+}
+
+fn try_build_tuned_output(
+    device: &rodio::cpal::Device,
+    channels: u16,
+    sample_rate: u32,
+    buffer_size: BufferSize,
+    sample_format: SampleFormat,
+) -> Result<AudioOutput, String> {
+    let (mixer_tx, mut mixer_rx) = rodio::dynamic_mixer::mixer::<f32>(channels, sample_rate);
+    let config = StreamConfig {
+        channels,
+        sample_rate: SampleRate(sample_rate),
+        buffer_size,
+    };
+    let err_cb = |err| eprintln!("audio stream error: {err}");
+
+    let stream = match sample_format {
+        SampleFormat::F32 => device.build_output_stream(
+            &config,
+            move |data: &mut [f32], _| {
+                for sample in data.iter_mut() {
+                    *sample = mixer_rx.next().unwrap_or(0.0);
+                }
+            },
+            err_cb,
+            None,
+        ),
+        SampleFormat::I16 => device.build_output_stream(
+            &config,
+            move |data: &mut [i16], _| {
+                for sample in data.iter_mut() {
+                    let f = mixer_rx.next().unwrap_or(0.0);
+                    *sample = (f.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                }
+            },
+            err_cb,
+            None,
+        ),
+        SampleFormat::I32 => device.build_output_stream(
+            &config,
+            move |data: &mut [i32], _| {
+                for sample in data.iter_mut() {
+                    let f = mixer_rx.next().unwrap_or(0.0);
+                    *sample = (f.clamp(-1.0, 1.0) * i32::MAX as f32) as i32;
+                }
+            },
+            err_cb,
+            None,
+        ),
+        _ => return Err(format!("unsupported sample format {sample_format:?}")),
+    }
+    .map_err(|e| e.to_string())?;
+
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(AudioOutput::Tuned {
+        _stream: stream,
+        mixer: mixer_tx,
+    })
+}
+
 fn spawn_audio_thread(
     ended: Arc<AtomicBool>,
     fx: Arc<SharedFx>,
@@ -868,7 +1009,7 @@ fn spawn_audio_thread(
         .spawn(move || {
             // Open the device on first Play so idle startup does not pull in
             // PipeWire/ALSA worker threads (~tens of MiB).
-            let mut stream: Option<(OutputStream, rodio::OutputStreamHandle)> = None;
+            let mut output: Option<AudioOutput> = None;
             let mut sink: Option<Sink> = None;
             loop {
                 let cmd = if sink.as_ref().is_some_and(|s| !s.empty() && !s.is_paused()) {
@@ -894,23 +1035,23 @@ fn spawn_audio_thread(
                             if let Some(old) = sink.take() {
                                 old.stop();
                             }
-                            if stream.is_none() {
-                                match OutputStream::try_default() {
-                                    Ok(opened) => stream = Some(opened),
+                            if output.is_none() {
+                                match open_audio_output() {
+                                    Ok(opened) => output = Some(opened),
                                     Err(e) => {
                                         eprintln!("open audio output: {e}");
                                         continue;
                                     }
                                 }
                             }
-                            let Some((_, handle)) = stream.as_ref() else {
+                            let Some(out) = output.as_ref() else {
                                 continue;
                             };
                             if let Ok(file) = File::open(&path) {
                                 if let Ok(decoder) =
                                     Decoder::new(BufReader::with_capacity(16 * 1024, file))
                                 {
-                                    if let Ok(next) = Sink::try_new(handle) {
+                                    if let Some(next) = out.attach_sink() {
                                         next.set_volume(volume);
                                         next.set_speed(speed);
                                         let samples = decoder.convert_samples::<f32>();

@@ -526,7 +526,8 @@ fn traffic_dot(class: &str) -> Button {
     dot.set_focusable(false);
     dot.set_valign(Align::Center);
     dot.set_halign(Align::Center);
-    dot.set_size_request(12, 12);
+    // Size comes from CSS only — set_size_request fights Adwaita's button floor
+    // and floods Gtk-WARNING "adjusted size … must not decrease below".
     dot
 }
 
@@ -3233,7 +3234,6 @@ fn download_row(state: &Arc<AppState>, task: &DownloadTask, index: usize) -> Gtk
     let more = MenuButton::new();
     more.set_icon_name("view-more-symbolic");
     more.add_css_class("lx-row-more");
-    more.set_size_request(28, 28);
     more.set_valign(Align::Center);
     more.set_margin_start(8);
     more.set_margin_end(8);
@@ -4457,13 +4457,18 @@ fn setup_music_row(
     let (dur_cell, dur) = column_label(style.dl_x - style.dur_x, "lx-row-dur");
     row.append(&dur_cell);
 
-    // Tail: 收藏 heart, download pill (+ overflow button where the design has one).
+    // Tail actions: 收藏 heart + download pill (+ overflow). Kept in one box so
+    // generic `.lx-row > button` padding cannot stretch the circular fav/more.
+    let actions = GtkBox::new(Orientation::Horizontal, 8);
+    actions.add_css_class("lx-row-actions");
+    actions.set_valign(Align::Center);
+    actions.set_halign(Align::End);
+    actions.set_margin_end(style.tail_pad);
+
     let fav = Button::with_label("♡");
     fav.set_widget_name("fav");
     fav.add_css_class("lx-row-fav");
-    fav.set_size_request(26, 26);
     fav.set_valign(Align::Center);
-    fav.set_margin_end(2);
     fav.set_tooltip_text(Some("收藏到「我喜欢的音乐」"));
     // Lists that already lead with the heart (我的收藏) do not need a second one.
     fav.set_visible(style.lead != Lead::Heart);
@@ -4491,18 +4496,21 @@ fn setup_music_row(
             }
         });
     }
-    row.append(&fav);
+    actions.append(&fav);
 
     let dl = Button::new();
     dl.set_widget_name("download");
     dl.add_css_class("lx-btn-download");
-    dl.set_size_request(76, 32);
+    dl.set_valign(Align::Center);
     dl.set_tooltip_text(Some("一键极速下载"));
-    let dl_box = GtkBox::new(Orientation::Horizontal, 6);
+    let dl_box = GtkBox::new(Orientation::Horizontal, 4);
     dl_box.set_halign(Align::Center);
+    dl_box.set_valign(Align::Center);
     let dl_icon = Image::from_icon_name("go-down-symbolic");
-    dl_icon.set_pixel_size(11);
+    dl_icon.set_pixel_size(12);
+    dl_icon.set_valign(Align::Center);
     let dl_text = Label::new(Some("下载"));
+    dl_text.set_valign(Align::Center);
     dl_box.append(&dl_icon);
     dl_box.append(&dl_text);
     dl.set_child(Some(&dl_box));
@@ -4517,15 +4525,15 @@ fn setup_music_row(
             }
         });
     }
-    row.append(&dl);
+    actions.append(&dl);
 
     let more = Button::from_icon_name("view-more-symbolic");
     more.set_widget_name("remove");
     more.add_css_class("lx-row-more");
-    more.set_size_request(style.more_size.max(1), style.more_size.max(1));
     more.set_valign(Align::Center);
-    more.set_margin_start(style.tail_gap);
-    more.set_margin_end(style.tail_pad);
+    if style.tail_gap > 0 {
+        more.set_margin_start(style.tail_gap.saturating_sub(8));
+    }
     more.set_tooltip_text(Some("从列表移除"));
     {
         let state = state.clone();
@@ -4542,7 +4550,8 @@ fn setup_music_row(
         });
     }
     more.set_visible(style.more_size > 0);
-    row.append(&more);
+    actions.append(&more);
+    row.append(&actions);
 
     // Double-click anywhere on the row plays it.
     //
