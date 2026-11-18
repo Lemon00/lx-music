@@ -252,7 +252,7 @@ impl AppState {
             self.toast("文件已存在，已跳过");
             return;
         }
-        if self.db.downloads().iter().any(|t| t.save_path == path.to_string_lossy()) {
+        if self.db.has_download_path(&path.to_string_lossy()) {
             self.toast("已在下载队列中");
             return;
         }

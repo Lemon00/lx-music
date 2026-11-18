@@ -33,7 +33,7 @@ impl DownloadWorker {
                 if flag.load(Ordering::Relaxed) {
                     break;
                 }
-                let rev = db.revision();
+                let rev = db.download_revision();
                 if rev == last_rev {
                     thread::sleep(Duration::from_secs(2));
                     continue;

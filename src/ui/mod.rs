@@ -3112,7 +3112,7 @@ fn build_download_page(state: &Arc<AppState>) -> GtkBox {
             *last_downloads_c.borrow_mut() = (tab, revision);
         }
         let tab = state_l.download_tab.lock().clone();
-        let revision = state_l.db.revision();
+        let revision = state_l.db.download_revision();
         if *last_downloads_c.borrow() == (tab.clone(), revision) {
             return;
         }

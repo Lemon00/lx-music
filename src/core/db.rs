@@ -12,8 +12,10 @@ pub struct Db {
     conn: Mutex<Connection>,
     /// Separate reader so list refreshes are not blocked by a long write under WAL.
     reader: Mutex<Connection>,
-    /// Bumped on any mutating write so the UI can skip reloading large lists.
+    /// Library / playlist mutations (favorites, lists, …).
     revision: AtomicU64,
+    /// Download-queue mutations only — kept apart so a favorite cannot reload downloads.
+    download_revision: AtomicU64,
     dislikes: Mutex<Option<Vec<String>>>,
 }
 
@@ -103,6 +105,7 @@ impl Db {
             conn: Mutex::new(conn),
             reader: Mutex::new(reader),
             revision: AtomicU64::new(1),
+            download_revision: AtomicU64::new(1),
             dislikes: Mutex::new(None),
         };
         db.ensure_builtin_lists()?;
@@ -113,15 +116,19 @@ impl Db {
         self.revision.load(Ordering::Relaxed)
     }
 
+    pub fn download_revision(&self) -> u64 {
+        self.download_revision.load(Ordering::Relaxed)
+    }
+
     /// Library / playlist mutations that the visible page must reload.
     fn bump(&self) {
         self.revision.fetch_add(1, Ordering::Relaxed);
         crate::ui::bus::emit(crate::ui::bus::UiWake::Data);
     }
 
-    /// Download-list mutations — only the Download page refreshes.
+    /// Download-list mutations — only the Download page / worker care.
     fn bump_download(&self) {
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        self.download_revision.fetch_add(1, Ordering::Relaxed);
         crate::ui::bus::emit(crate::ui::bus::UiWake::Download);
     }
 
@@ -517,6 +524,17 @@ impl Db {
         )
         .map(|n| n as usize)
         .unwrap_or(0)
+    }
+
+    /// Cheap enqueue dedupe: path match only, no `music_json` deserialize.
+    pub fn has_download_path(&self, save_path: &str) -> bool {
+        let conn = self.reader.lock().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM download_list WHERE save_path = ?1 LIMIT 1",
+            params![save_path],
+            |_| Ok(()),
+        )
+        .is_ok()
     }
 
     pub fn download_status(&self, id: &str) -> Option<DownloadStatus> {
