@@ -16,16 +16,7 @@ const DESIGN_FONT_PX: f32 = 20.0;
 /// keep the design geometry.
 const TYPE_BOOST: f32 = 1.22;
 
-/// Which mock-up a theme follows. The design package ships two families:
-/// Apple "Liquid Glass" and Android 17 Material Expressive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Family {
-    /// Flat translucent sidebar, segmented control, glass dock, round transport.
-    Ios,
-    /// Floating nav rail, tonal chips, squircle art, fluid media card.
-    Android,
-}
-
+/// Single visual language: Apple-style liquid glass (default 苍岭绿).
 #[derive(Debug, Clone)]
 pub struct Theme {
     pub id: &'static str,
@@ -33,7 +24,6 @@ pub struct Theme {
     pub is_dark: bool,
     pub primary: (u8, u8, u8),
     pub font: (u8, u8, u8),
-    pub family: Family,
 }
 
 impl Theme {
@@ -45,8 +35,9 @@ impl Theme {
         let normalized = match id {
             "green" => "ios_alpine_light",
             "black" => "ios_alpine_dark",
-            "lemon" | "bamboo" => "android_m3e_light",
-            "jade_dark" => "android_m3e_dark",
+            // Retired Android M3E themes map onto the default iOS pair.
+            "lemon" | "bamboo" | "android_m3e_light" => "ios_alpine_light",
+            "jade_dark" | "android_m3e_dark" => "ios_alpine_dark",
             // Legacy dark themes stay dark after the pool was trimmed.
             "harmonoid_dark" => "ios_alpine_dark",
             "blue2" | "mist" => "blue",
@@ -64,7 +55,6 @@ impl Theme {
     }
 
     pub fn css(&self, font_size: i32, font_family: &str) -> String {
-        let android = self.family == Family::Android;
         let dark = self.is_dark;
         let p = self.primary_hex();
         let font = self.font_hex();
@@ -77,98 +67,43 @@ impl Theme {
         let space = |design: f32| scaled_space(design, size);
 
         let fs_body = fs(14.0);
-        let fs_title = fs(if android { 15.0 } else { 14.0 });
-        let fs_nav = fs(if android { 13.5 } else { 13.0 });
-        let fs_sub = fs(if android { 12.5 } else { 12.0 });
+        let fs_title = fs(14.0);
+        let fs_nav = fs(13.0);
+        let fs_sub = fs(12.0);
         let fs_cap = fs(11.0);
-        let fs_tab = fs(if android { 12.5 } else { 11.5 });
-        let fs_badge = fs(if android { 10.5 } else { 9.0 });
-        let fs_pill = fs(if android { 12.0 } else { 11.5 });
-        let fs_logo = fs(if android { 16.5 } else { 14.5 });
-        let fs_section = fs(if android { 11.0 } else { 10.5 });
-        let fs_lyric = fs(if android { 13.5 } else { 13.0 });
-        let fs_dock_title = fs(if android { 16.0 } else { 14.5 });
-        let fs_glyph = fs(if android { 14.0 } else { 13.0 });
-        let fs_time = fs(if android { 11.0 } else { 11.0 });
-        let fs_heading = soft_px(if android { 24.0 } else { 22.0 }, size, TYPE_BOOST);
+        let fs_tab = fs(11.5);
+        let fs_badge = fs(9.0);
+        let fs_logo = fs(14.5);
+        let fs_section = fs(10.5);
+        let fs_lyric = fs(13.0);
+        let fs_dock_title = fs(14.5);
+        let fs_glyph = fs(13.0);
+        let fs_time = fs(11.0);
+        let fs_heading = soft_px(22.0, size, TYPE_BOOST);
 
         // ---------------------------------------------------------------- colours
-        // Straight from the four mock-ups: Cupertino greys for iOS, the Material
-        // tone ladder for Android.
-        let (app, chrome, sidebar, main, border, divider) = if android {
-            if dark {
-                ("#111317", "#111317", "#171920", "#171920", "#262b34", "transparent")
-            } else {
-                ("#f4f7f2", "#f4f7f2", "#e9eee6", "#ffffff", "#e2e8df", "transparent")
-            }
-        } else if dark {
+        // Cupertino greys for the iOS / Liquid Glass mock-ups.
+        let (app, chrome, sidebar, main, border, divider) = if dark {
             ("#161618", "#1c1c1e", "#121214", "#161618", "#2c2c2e", "#242426")
         } else {
             ("#f2f2f7", "#f2f2f7", "#f8f8fa", "#ffffff", "#e5e5ea", "#e5e5ea")
         };
 
-        let panel = match (android, dark) {
-            (true, true) => "#20232a",
-            (true, false) => "#f0f4ee",
-            (false, true) => "#242426",
-            (false, false) => "#f2f2f7",
-        };
-        let muted = match (android, dark) {
-            (true, true) => "#90939b",
-            (true, false) => "#5f6960",
-            (false, _) => "#8e8e93",
-        };
-        let subtle = match (android, dark) {
-            (true, true) => "#90939b",
-            (true, false) => "#5f6960",
-            (false, true) => "#636366",
-            (false, false) => "#a1a1aa",
-        };
-        let nav_fg = match (android, dark) {
-            (true, true) => "#c2c6d2",
-            (true, false) => "#404941",
-            (false, true) => "#aeaeb2",
-            (false, false) => "#48484a",
-        };
-        let section_fg = match (android, dark) {
-            (true, true) => "#90939b",
-            (true, false) => "#5f6960",
-            (false, true) => "#636366",
-            (false, false) => "#8e8e93",
-        };
-        let chip_bg = match (android, dark) {
-            (true, true) => "#20232a",
-            (true, false) => "#f0f4ee",
-            (false, true) => "#242426",
-            (false, false) => "#e5e5ea",
-        };
+        let panel = if dark { "#242426" } else { "#f2f2f7" };
+        let muted = "#8e8e93";
+        let subtle = if dark { "#636366" } else { "#a1a1aa" };
+        let nav_fg = if dark { "#aeaeb2" } else { "#48484a" };
+        let section_fg = if dark { "#636366" } else { "#8e8e93" };
+        let chip_bg = if dark { "#242426" } else { "#e5e5ea" };
         let chip_fg = nav_fg;
-        let chip_bar_bg = if android { "transparent" } else { chip_bg };
-        let search_bg = match (android, dark) {
-            (true, true) => "#1b1e24",
-            (true, false) => "#e5eae2",
-            (false, true) => "#2c2c2e",
-            (false, false) => "#e5e5ea",
+        let chip_bar_bg = chip_bg;
+        let search_bg = if dark { "#2c2c2e" } else { "#e5e5ea" };
+        let icon_btn = if dark { "#2c2c2e" } else { "#f2f2f7" };
+        let (badge_bg, badge_fg) = if dark {
+            ("#2c2c2e", "#aeaeb2")
+        } else {
+            ("#f2f2f7", "#48484a")
         };
-        let icon_btn = match (android, dark) {
-            (true, true) => "#252932",
-            (true, false) => "#f0f4ee",
-            (false, true) => "#2c2c2e",
-            (false, false) => "#f2f2f7",
-        };
-        let (badge_bg, badge_fg) = match (android, dark) {
-            (true, true) => ("#252932", "#c2c6d2"),
-            (true, false) => ("#f0f4ee", "#5f6960"),
-            (false, true) => ("#2c2c2e", "#aeaeb2"),
-            (false, false) => ("#f2f2f7", "#48484a"),
-        };
-        let (pill_idle_bg, pill_idle_fg) = match (android, dark) {
-            (true, true) => ("#252932", "#c2c6d2"),
-            (true, false) => ("#f0f4ee", "#404941"),
-            (false, true) => ("#2c2c2e", "#aeaeb2"),
-            (false, false) => ("#f2f2f7", "#48484a"),
-        };
-
         let alpha = |a: f32| {
             format!(
                 "rgba({},{},{},{:.2})",
@@ -177,109 +112,26 @@ impl Theme {
         };
         let focus_ring = alpha(0.18);
         let selected_bg = alpha(0.12);
-        // Tonal accents: Material uses a fixed tone pair, Apple uses primary alpha.
-        let (tone_bg, tone_fg) = if android {
-            if dark {
-                ("#233a2e".to_string(), p.clone())
-            } else {
-                ("#bbf7d0".to_string(), "#065f46".to_string())
-            }
-        } else if dark {
-            (alpha(0.16), p.clone())
-        } else {
-            (alpha(0.14), p.clone())
-        };
-        let (chip_sel_bg, chip_sel_fg) = if android {
-            (tone_bg.clone(), tone_fg.clone())
-        } else if dark {
+        let (chip_sel_bg, chip_sel_fg) = if dark {
             ("#636366".to_string(), "#ffffff".to_string())
         } else {
             ("#ffffff".to_string(), "#1c1c1e".to_string())
         };
-        let (pill_active_bg, pill_active_fg, pill_active_border) = if android {
-            if dark {
-                ("#2a3f33".to_string(), p.clone(), alpha(0.40))
-            } else {
-                ("#dcfce7".to_string(), "#047857".to_string(), "#10b981".to_string())
-            }
-        } else {
-            (alpha(0.14), p.clone(), alpha(0.30))
-        };
-        let row_active = if android {
-            if dark { "#1f2722".to_string() } else { "#eaf7ee".to_string() }
-        } else {
-            alpha(0.08)
-        };
-        let nav_active = if android {
-            tone_bg.clone()
-        } else if dark {
-            alpha(0.15)
-        } else {
-            alpha(0.14)
-        };
+        let (pill_active_bg, pill_active_fg, pill_active_border) =
+            (alpha(0.14), p.clone(), alpha(0.30));
+        let row_active = alpha(0.08);
+        let nav_active = if dark { alpha(0.15) } else { alpha(0.14) };
         let hover = if dark { "rgba(255,255,255,0.06)" } else { "rgba(0,0,0,0.035)" };
-        let row_cover_bg = if android {
-            if dark { "#262a32" } else { "#e9eee6" }
-        } else if dark {
-            "#1c1c1e"
-        } else {
-            "#f2f2f7"
-        };
-        // Active-state accents: Material keeps a darker "on-container" tone,
-        // Apple simply uses the primary colour.
-        let title_active_fg = if android {
-            if dark { p.clone() } else { "#047857".to_string() }
-        } else {
-            p.clone()
-        };
-        let nav_active_fg = if android { tone_fg.clone() } else { p.clone() };
-        let (badge_active_bg, badge_active_fg) = if android {
-            (tone_bg.clone(), tone_fg.clone())
-        } else {
-            (badge_bg.to_string(), badge_fg.to_string())
-        };
-        let row_cover_active_bg = if android {
-            tone_bg.clone()
-        } else {
-            row_cover_bg.to_string()
-        };
-        let (lyric_bg, lyric_fg) = if android {
-            if dark {
-                ("#1f2722".to_string(), p.clone())
-            } else {
-                ("#eaf7ee".to_string(), "#047857".to_string())
-            }
-        } else {
-            (alpha(0.12), p.clone())
-        };
-        let play_fg = if android && dark { "#0c2317" } else { "#ffffff" };
-        let heart_fg = if android {
-            if dark { "#ff5370" } else { "#e11d48" }
-        } else {
-            p.as_str()
-        };
-        let progress_track = if android {
-            if dark { "#262b34" } else { "#e2e8df" }
-        } else if dark {
-            "#3a3a3c"
-        } else {
-            "#e5e5ea"
-        };
-        let (dock_bg, dock_border, dock_shadow) = if android {
-            if dark {
-                (
-                    "#171920",
-                    "#262b34",
-                    "0 16px 32px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3)",
-                )
-            } else {
-                (
-                    "#ffffff",
-                    "#e2e8df",
-                    "0 12px 20px rgba(0, 0, 0, 0.08), 0 2px 6px rgba(0, 0, 0, 0.04)",
-                )
-            }
-        } else if dark {
+        let row_cover_bg = if dark { "#1c1c1e" } else { "#f2f2f7" };
+        let title_active_fg = p.clone();
+        let nav_active_fg = p.clone();
+        let (badge_active_bg, badge_active_fg) = (badge_bg.to_string(), badge_fg.to_string());
+        let row_cover_active_bg = row_cover_bg.to_string();
+        let (lyric_bg, lyric_fg) = (alpha(0.12), p.clone());
+        let play_fg = "#ffffff";
+        let heart_fg = p.as_str();
+        let progress_track = if dark { "#3a3a3c" } else { "#e5e5ea" };
+        let (dock_bg, dock_border, dock_shadow) = if dark {
             (
                 "linear-gradient(to bottom, #242426, #1c1c1e)",
                 "#3a3a3c",
@@ -292,207 +144,89 @@ impl Theme {
                 "0 16px 24px rgba(0, 0, 0, 0.08), 0 2px 6px rgba(40, 167, 69, 0.18)",
             )
         };
-        let page_bg = if android { "transparent" } else { main };
-        let thumb_border = if android { border } else if dark { "#1c1c1e" } else { "#ffffff" };
+        let page_bg = main;
+        let thumb_border = if dark { "#1c1c1e" } else { "#ffffff" };
 
         // ---------------------------------------------------------------- geometry
-        let (r_sm, r_md, r_lg) = if android {
-            (space(8.0), space(14.0), space(20.0))
-        } else {
-            (space(6.0), space(10.0), space(18.0))
-        };
-        let (mh_nav, r_nav, pad_nav, gap_nav) = if android {
-            (space(48.0), space(24.0), format!("0 {}", space(14.0)), space(3.0))
-        } else {
-            (space(34.0), space(8.0), format!("0 {}", space(12.0)), space(2.0))
-        };
-        let mh_header = if android { space(70.0) } else { space(52.0) };
+        let (r_sm, r_md, r_lg) = (space(6.0), space(10.0), space(18.0));
+        let (mh_nav, r_nav, pad_nav, gap_nav) =
+            (space(34.0), space(8.0), format!("0 {}", space(12.0)), space(2.0));
+        let mh_header = space(52.0);
         // GTK's CSS min-width/min-height describe the *content* box, so paddings are
         // subtracted here to land on the mock-up's outer dimensions.
-        let w_sidebar = if android { space(160.0) } else { space(166.0) };
-        let pad_side = if android {
-            format!("{} {}", space(16.0), space(12.0))
-        } else {
-            format!("{} {}", space(12.0), space(12.0))
-        };
-        let (w_search, mh_search, pad_search, r_search) = if android {
-            (space(400.0), space(46.0), space(20.0), space(23.0))
-        } else {
-            (space(328.0), space(32.0), space(16.0), space(16.0))
-        };
-        let (mh_chip, r_chip, pad_chip) = if android {
-            (space(36.0), space(18.0), space(16.0))
-        } else {
-            (space(26.0), space(6.0), space(10.0))
-        };
+        let w_sidebar = space(166.0);
+        let pad_side = format!("{} {}", space(12.0), space(12.0));
+        let (w_search, mh_search, pad_search, r_search) =
+            (space(328.0), space(32.0), space(16.0), space(16.0));
+        let (mh_chip, r_chip, pad_chip) = (space(26.0), space(6.0), space(10.0));
         // "播放全部" is a standalone capsule, a touch taller than a segment.
-        let mh_play_all = if android { space(34.0) } else { space(30.0) };
+        let mh_play_all = space(30.0);
         // Band under the title bar that carries the chips and the actions.
-        let (band_pad, band_border, band_gap) = if android {
-            (space(14.0), "none".to_string(), space(16.0))
-        } else {
-            (
-                space(11.0),
-                format!("1px solid {divider}"),
-                space(14.0),
-            )
-        };
-        let (r_chip_bar, chip_bar_pad) = if android {
-            ("0".to_string(), "0".to_string())
-        } else {
-            (space(8.0), space(2.0))
-        };
-        let (mh_row, r_row, pad_row, row_margin, sz_cover, r_cover) = if android {
-            (
-                space(46.0),
-                space(18.0),
-                format!("{} {}", space(10.0), space(12.0)),
-                format!("{} 0", space(4.0)),
-                space(46.0),
-                space(14.0),
-            )
-        } else {
-            (
-                space(45.0),
-                space(10.0),
-                format!("{} {}", space(8.0), space(12.0)),
-                format!("{} {}", space(3.0), space(6.0)),
-                space(42.0),
-                space(8.0),
-            )
-        };
-        let (r_badge, badge_pad) = if android {
-            (space(6.0), format!("2px {}", space(8.0)))
-        } else {
-            (space(4.0), format!("2px {}", space(8.0)))
-        };
-        // Row tail: download pill height matches the circular fav/more (28), so the
-        // heart / download / overflow cluster shares one visual scale.
-        let (mh_pill, pad_pill, sz_icon) = if android {
-            (space(34.0), space(14.0), space(34.0))
-        } else {
-            // 30 matches Adwaita's default button floor once padding is cleared.
-            (space(30.0), space(14.0), space(30.0))
-        };
-        let (mh_playbar, r_dock, dock_margin, dock_pad) = if android {
-            (
-                space(88.0),
-                space(26.0),
-                format!("{} {} {} {}", space(4.0), space(18.0), space(18.0), space(18.0)),
-                format!("0 0 {}", space(6.0)),
-            )
-        } else {
-            (
-                space(82.0),
-                space(22.0),
-                format!("{} {} {} {}", space(2.0), space(20.0), space(18.0), space(20.0)),
-                format!("0 0 {}", space(4.0)),
-            )
-        };
-        let (sz_play, r_play, sz_ctrl) = if android {
-            (space(46.0), space(18.0), space(36.0))
-        } else {
-            (space(44.0), "999px".to_string(), space(32.0))
-        };
+        let (band_pad, band_border, band_gap) = (
+            space(11.0),
+            format!("1px solid {divider}"),
+            space(14.0),
+        );
+        let (r_chip_bar, chip_bar_pad) = (space(8.0), space(2.0));
+        let (mh_row, r_row, pad_row, row_margin, sz_cover, r_cover) = (
+            space(45.0),
+            space(10.0),
+            format!("{} {}", space(8.0), space(12.0)),
+            format!("{} {}", space(3.0), space(6.0)),
+            space(42.0),
+            space(8.0),
+        );
+        let (r_badge, badge_pad) = (space(4.0), format!("2px {}", space(8.0)));
+        let (mh_playbar, r_dock, dock_margin, dock_pad) = (
+            space(82.0),
+            space(22.0),
+            format!("{} {} {} {}", space(2.0), space(20.0), space(18.0), space(20.0)),
+            format!("0 0 {}", space(4.0)),
+        );
+        let (sz_play, r_play, sz_ctrl) = (space(44.0), "999px".to_string(), space(32.0));
         // Dock accessory sizes: heart/volume are smaller than the transport buttons,
         // and the lyric toggle is a compact pill.
         // Keep compact dock controls ≥ Adwaita's ~30px effective button floor
         // (24px content min + padding). Smaller CSS mins trigger measure warnings.
-        let (sz_ctrl_sm, w_lyric_btn, mh_lyric_btn, r_lyric_btn) = if android {
-            (space(30.0), space(34.0), space(30.0), space(15.0))
-        } else {
-            (space(30.0), space(30.0), space(30.0), space(15.0))
-        };
+        let (sz_ctrl_sm, w_lyric_btn, mh_lyric_btn, r_lyric_btn) =
+            (space(30.0), space(30.0), space(30.0), space(15.0));
         let lyric_btn_bg = alpha(0.16);
         let cover_dot = if dark { "#2c2c2e" } else { "#e5e5ea" };
-        let badge_h = space(if android { 16.0 } else { 14.0 });
-        let (mh_lyric, r_lyric) = if android {
-            (space(38.0), space(19.0))
-        } else {
-            (space(36.0), space(18.0))
-        };
-        // The dock artwork is bigger than the list artwork in both mock-ups.
-        let (sz_dock_cover, r_dock_cover) = if android {
-            (space(54.0), space(18.0))
-        } else {
-            (space(48.0), space(10.0))
-        };
-        let (progress_h, r_progress, thumb_w, thumb_h, r_thumb) = if android {
-            (
-                space(2.0),
-                "999px".to_string(),
-                space(10.0),
-                space(12.0),
-                space(6.0),
-            )
-        } else {
-            (
-                space(1.0),
-                "0".to_string(),
-                space(10.0),
-                space(10.0),
-                "999px".to_string(),
-            )
-        };
+        let badge_h = space(14.0);
+        let (mh_lyric, r_lyric) = (space(36.0), space(18.0));
+        // The dock artwork is bigger than the list artwork.
+        let (sz_dock_cover, r_dock_cover) = (space(48.0), space(10.0));
+        let (progress_h, r_progress, thumb_w, thumb_h, r_thumb) = (
+            space(1.0),
+            "0".to_string(),
+            space(10.0),
+            space(10.0),
+            "999px".to_string(),
+        );
         let pad_play_ctrl = format!("{} {} {}", space(4.0), space(12.0), space(6.0));
-        let pad_page = if android {
-            format!("{} {} {}", space(16.0), space(20.0), space(16.0))
-        } else {
-            format!("{} {} {}", space(10.0), space(24.0), space(12.0))
-        };
+        let pad_page = format!("{} {} {}", space(10.0), space(24.0), space(12.0));
         let gap_xs = space(4.0);
         let gap_sm = space(8.0);
 
-        // Weights: Apple relies on medium/regular, Material on bold display text.
-        let logo_weight = if android { "800" } else { "700" };
-        let nav_weight = if android { "600" } else { "500" };
-        let nav_active_weight = if android { "800" } else { "700" };
-        let title_weight = if android { "600" } else { "600" };
-        let sub_weight_dock = if android { "500" } else { "500" };
-        let title_active_weight = if android { "800" } else { "700" };
-        let sub_weight = if android { "500" } else { "400" };
-        let tab_weight = if android { "600" } else { "500" };
-        let tab_active_weight = if android { "800" } else { "700" };
-        let pill_weight = if android { "700" } else { "600" };
-        let pill_active_weight = if android { "800" } else { "700" };
-        let dock_title_weight = if android { "800" } else { "700" };
-        let section_weight = if android { "500" } else { "700" };
+        // Weights: Apple relies on medium/regular.
+        let logo_weight = "700";
+        let nav_weight = "500";
+        let nav_active_weight = "700";
+        let title_weight = "600";
+        let sub_weight_dock = "500";
+        let title_active_weight = "700";
+        let sub_weight = "400";
+        let tab_weight = "500";
+        let tab_active_weight = "700";
+        let pill_weight = "600";
+        let dock_title_weight = "700";
+        let section_weight = "700";
 
-        // Structural rules that differ per family.
-        let header_rule = if android {
-            "border-bottom: none;".to_string()
-        } else {
-            format!("border-bottom: 1px solid {border};")
-        };
-        let sidebar_rule = if android {
-            format!(
-                "border-radius: {}; margin: {} {} {} {};",
-                space(24.0),
-                space(18.0),
-                0,
-                space(18.0),
-                space(18.0)
-            )
-        } else {
-            format!("border-right: 1px solid {border};")
-        };
-        let main_rule = if android {
-            format!(
-                "border-radius: {}; border: 1px solid {border}; margin: {} {} {} {};",
-                space(24.0),
-                space(14.0),
-                space(18.0),
-                space(18.0),
-                space(16.0)
-            )
-        } else {
-            String::new()
-        };
-        // The iOS family follows the shipped mock-ups pixel for pixel; Android keeps
-        // its own Material layout. Tokens below are the mock-ups' design values.
-        let spec = if android {
-            String::new()
-        } else if dark {
+        let header_rule = format!("border-bottom: 1px solid {border};");
+        let sidebar_rule = format!("border-right: 1px solid {border};");
+        let main_rule = String::new();
+        // The iOS family follows the shipped mock-ups pixel for pixel.
+        let spec = if dark {
             IOS_SPEC
                 .replace("@P@", &p)
                 .replace("@BORDER@", "#2c2c2e")
@@ -971,7 +705,7 @@ scrolledwindow > viewport {{
 }}
 .lx-row.active .lx-row-cover {{
   background: {row_cover_active_bg};
-  color: {tone_fg};
+  color: {p};
 }}
 /* Alternating stripes are gone in the mock-ups; hover/active tint replaces them. */
 .lx-row:hover {{
@@ -1004,67 +738,80 @@ scrolledwindow > viewport {{
   min-width: {w_dur};
   font-variant-numeric: tabular-nums;
 }}
-/* Only the download pill uses horizontal padding — never the circular fav/more. */
-.lx-row-actions button.lx-btn-download {{
-  min-height: {mh_pill};
-  min-width: 0;
-  padding: 0 {pad_pill};
-  font-size: {fs_pill};
-  font-weight: {pill_weight};
+/* Song-row floating capsule: four equal 30×30 hits (Adwaita floor). */
+.lx-action-capsule {{
+  background: {main};
+  border: 1px solid {border};
   border-radius: 999px;
-  background: {pill_idle_bg};
+  padding: 2px;
+  min-height: 34px;
+  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.06);
+}}
+.lx-row.active .lx-action-capsule {{
+  border-color: {pill_active_border};
+  box-shadow: 0 2px 4px {focus_ring};
+}}
+.lx-action-capsule button.lx-row-play,
+.lx-action-capsule button.lx-row-fav,
+.lx-action-capsule button.lx-btn-download,
+.lx-action-capsule button.lx-row-more,
+.lx-action-capsule menubutton.lx-row-more,
+.lx-action-capsule menubutton.lx-row-more > button,
+.lx-action-capsule button.lx-btn-icon {{
+  min-width: 30px;
+  min-height: 30px;
+  max-width: 30px;
+  max-height: 30px;
+  border-radius: 999px;
+  background: transparent;
   border: none;
   outline: none;
   box-shadow: none;
-  color: {pill_idle_fg};
-}}
-.lx-row-actions button.lx-btn-download:hover {{
-  background: {p};
-  color: {play_fg};
-}}
-.lx-row.active .lx-row-actions button.lx-btn-download {{
-  background: {pill_active_bg};
-  color: {pill_active_fg};
-  box-shadow: inset 0 0 0 1px {pill_active_border};
-  font-weight: {pill_active_weight};
-}}
-.lx-row-actions button.lx-row-fav,
-.lx-row-actions button.lx-row-more,
-.lx-row-actions button.lx-btn-icon {{
-  min-width: {sz_icon};
-  min-height: {sz_icon};
-  border-radius: 999px;
-  background: {icon_btn};
-  /* `border: none` — a 1px transparent border adds 2px and fights set sizes
-     (Adwaita 24 content + pad → 30; warning: adjusted 24/28 below 30). */
-  border: none;
-  outline: none;
-  box-shadow: none;
-  color: {nav_fg};
+  color: {muted};
   font-size: {fs_glyph};
   padding: 0;
   margin: 0;
 }}
-.lx-row-actions button.lx-row-fav {{
-  background: transparent;
-  color: #cbd5e1;
+.lx-action-capsule button.lx-row-play {{
+  background: {pill_active_bg};
+  color: {pill_active_fg};
 }}
-.lx-row-actions button.lx-row-fav > label {{
-  /* Font size comes from the spec layer (15px); only clear GTK button padding. */
+.lx-action-capsule button.lx-row-play:hover {{
+  background: {p};
+  color: {play_fg};
+}}
+.lx-row.active .lx-action-capsule button.lx-row-play {{
+  background: {p};
+  color: {play_fg};
+}}
+.lx-action-capsule button.lx-row-fav {{
+  color: #94a3b8;
+}}
+.lx-action-capsule button.lx-row-fav > label {{
   padding: 0;
+  margin: 0;
+  font-size: 14px;
+  line-height: 1;
 }}
-.lx-row-actions button.lx-row-fav:hover {{
+.lx-action-capsule button.lx-row-fav:hover {{
   background: #fee2e2;
   color: #ef4444;
 }}
-.lx-row-actions button.lx-row-fav.loved,
-.lx-row-actions button.lx-btn-icon.active {{
+.lx-action-capsule button.lx-row-fav.loved,
+.lx-action-capsule button.lx-btn-icon.active {{
   color: {heart_fg};
   background: #fee2e2;
 }}
-.lx-row-actions button.lx-row-more:hover,
-.lx-row-actions button.lx-btn-icon:hover {{
+.lx-action-capsule button.lx-btn-download:hover,
+.lx-action-capsule button.lx-row-more:hover,
+.lx-action-capsule menubutton.lx-row-more:hover,
+.lx-action-capsule menubutton.lx-row-more > button:hover,
+.lx-action-capsule button.lx-btn-icon:hover {{
   background: {hover};
+  color: {p};
+}}
+.lx-row.active .lx-action-capsule button.lx-btn-download.done,
+.lx-action-capsule button.lx-btn-download.done {{
   color: {p};
 }}
 .lx-badge {{
@@ -1082,37 +829,40 @@ scrolledwindow > viewport {{
   color: {badge_active_fg};
 }}
 .lx-page.lx-settings-page {{
-  padding: 0;
-  background: {main};
+  padding: 10px 12px 12px 12px;
+  background: {app};
 }}
 .lx-setting-nav-scroll,
 scrolledwindow.lx-setting-nav-scroll,
 scrolledwindow.lx-setting-nav-scroll > viewport,
 .lx-setting-nav {{
-  background: {sidebar};
-  background-color: {sidebar};
+  background: {main};
+  background-color: {main};
   color: {font};
 }}
 .lx-setting-nav-scroll {{
-  min-width: {w_subnav};
-  border-right: 1px solid {border};
+  min-width: 172px;
+  max-width: 172px;
+  border: 1px solid {border};
+  border-radius: 18px;
+  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.05);
 }}
 .lx-setting-nav {{
-  padding: {pad_subnav};
+  padding: 10px;
 }}
 .lx-setting-nav-group {{
-  color: {subtle};
+  color: {muted};
   font-size: {fs_badge};
-  font-weight: 500;
+  font-weight: 700;
   padding: {gap_sm} {gap_sm} {gap_xs};
 }}
 .lx-setting-nav button {{
   background: transparent;
-  border: none;
+  border: 1px solid transparent;
   box-shadow: none;
-  border-radius: {r_nav};
+  border-radius: 999px;
   min-height: {mh_set_nav};
-  padding: {gap_xs} {gap_sm};
+  padding: 0 14px;
   margin: 1px 0;
   color: {nav_fg};
   font-size: {fs_nav};
@@ -1120,18 +870,21 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
 }}
 .lx-setting-nav button:hover {{
   background: {hover};
-  color: {p};
+  color: {font};
+  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.05);
 }}
 .lx-setting-nav button.active {{
   background: {nav_active};
   color: {nav_active_fg};
   font-weight: {nav_active_weight};
+  border-color: {pill_active_border};
+  box-shadow: 0 2px 4px {focus_ring};
 }}
 .lx-setting-canvas {{
-  background: {main};
+  background: transparent;
 }}
 .lx-setting-panel {{
-  padding: {pad_setting};
+  padding: 0 {gap_sm} 0 0;
 }}
 .lx-setting-heading {{
   font-size: {fs_heading};
@@ -1141,74 +894,160 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
   margin: {gap_xs} {gap_xs} {gap_sm};
 }}
 .lx-setting-card {{
-  background: {panel};
+  background: {main};
   border: 1px solid {border};
-  border-radius: {r_md};
-  padding: 2px 0;
-  margin: 0 0 {gap_sm};
-  box-shadow: none;
+  border-radius: 18px;
+  padding: 16px 18px;
+  margin: 0 0 14px;
+  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.05);
 }}
 .lx-setting-card-title {{
-  font-size: {fs_sub};
-  font-weight: {tab_weight};
-  color: {muted};
-  padding: {gap_sm} {gap_xs} {gap_xs};
+  font-size: {fs_title};
+  font-weight: 700;
+  color: {font};
+  padding: 0 0 10px;
 }}
 .lx-setting-hint {{
   color: {muted};
   font-size: {fs_sub};
   line-height: 1.4;
-  padding: 0 {gap_xs} {gap_sm};
+  padding: 0 0 {gap_sm};
 }}
 .lx-setting-card .lx-setting-hint {{
-  padding: 2px 16px 10px;
+  padding: 0 0 10px;
 }}
 .lx-setting-actions {{
-  padding: {gap_sm};
+  padding: {gap_sm} 0 0;
 }}
-.lx-setting-actions button {{
-  min-height: {mh_btn};
-  padding: 0 {pad_btn_x};
+.lx-setting-actions button,
+.lx-setting-controls > button,
+.lx-setting-source-row button {{
+  min-height: 32px;
+  padding: 0 14px;
   border-radius: 999px;
   font-size: {fs_sub};
+  font-weight: 600;
+  background: {main};
+  border: 1px solid {border};
+  color: {nav_fg};
+  box-shadow: none;
+}}
+.lx-setting-actions button:hover,
+.lx-setting-controls > button:hover,
+.lx-setting-source-row button:hover {{
+  border-color: {p};
+  color: {p};
+  background: {main};
 }}
 .lx-setting-row {{
-  padding: {gap_sm} 0;
-  margin: 0 16px;
+  padding: 10px 0;
+  margin: 0;
   border-bottom: 1px solid {border};
   min-height: {mh_set_row};
 }}
 .lx-setting-card .lx-setting-row:last-child {{
   border-bottom: none;
+  padding-bottom: 0;
 }}
 .lx-setting-label {{
   color: {font};
   font-size: {fs_nav};
-  font-weight: 400;
+  font-weight: 600;
   min-width: {w_set_label};
 }}
 .lx-setting-controls {{
   min-width: 0;
 }}
 .lx-setting-controls entry {{
-  min-width: 120px;
-  font-size: {fs_body};
-  min-height: {mh_search};
-}}
-.lx-setting-row dropdown {{
   min-width: 140px;
+  font-size: {fs_body};
+  min-height: 32px;
+  border-radius: 999px;
+  border: 1px solid {border};
+  background: {main};
+  padding: 0 12px;
+  box-shadow: none;
+}}
+.lx-setting-controls entry:focus {{
+  border-color: {p};
+}}
+.lx-setting-row dropdown.lx-setting-dropdown,
+.lx-setting-controls dropdown.lx-setting-dropdown {{
+  min-width: 160px;
+}}
+.lx-setting-dropdown > button {{
+  min-height: 32px;
+  min-width: 160px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid {border};
+  background: {main};
+  color: {font};
+  font-size: {fs_sub};
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}}
+.lx-setting-dropdown > button:hover {{
+  border-color: {p};
+  color: {p};
+}}
+.lx-setting-segment {{
+  background: {panel};
+  border: 1px solid {border};
+  border-radius: 999px;
+  padding: 3px;
+  min-height: 32px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}}
+.lx-setting-segment button {{
+  min-height: 26px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: {fs_sub};
+  font-weight: 600;
+  color: {nav_fg};
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}}
+.lx-setting-segment button:hover {{
+  background: {main};
+  color: {font};
+}}
+.lx-setting-segment button.active {{
+  background: {main};
+  color: {p};
+  font-weight: 700;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
 }}
 .lx-setting-source-row button {{
   min-width: 64px;
 }}
-.lx-setting-theme {{
-  padding: {gap_sm};
+.lx-setting-theme-grid {{
+  padding: 0;
 }}
-.lx-setting-theme button {{
-  min-height: {mh_chip};
-  padding: 0 {pad_chip};
-  border-radius: {r_chip};
+button.lx-setting-theme {{
+  min-height: 40px;
+  padding: 0 12px;
+  border-radius: 14px;
   font-size: {fs_tab};
+  border: 1px solid {border};
+  background: {panel};
+  box-shadow: none;
+  color: {nav_fg};
+  font-weight: 600;
+}}
+button.lx-setting-theme:hover {{
+  border-color: {p};
+  background: {main};
+  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.05);
+}}
+button.lx-setting-theme.active {{
+  border-color: {p};
+  background: {nav_active};
+  color: {nav_active_fg};
+  font-weight: 700;
+  box-shadow: 0 2px 4px {focus_ring};
 }}
 .lx-card .lx-row-title {{
   font-size: {fs_title};
@@ -1316,33 +1155,30 @@ listview row:selected .lx-row .lx-badge {{
   background: {badge_bg};
   color: {badge_fg};
 }}
-listview row:selected .lx-row button.lx-btn-download {{
-  background: {pill_idle_bg};
-  color: {pill_idle_fg};
-  font-weight: {pill_weight};
-  border-radius: 999px;
+listview row:selected .lx-row .lx-action-capsule button.lx-btn-download,
+listview row:selected .lx-row .lx-action-capsule button.lx-row-more,
+listview row:selected .lx-row .lx-action-capsule button.lx-btn-icon {{
+  background: transparent;
+  color: {muted};
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
 }}
-listview row:selected .lx-row button.lx-btn-download:hover {{
+listview row:selected .lx-row .lx-action-capsule button.lx-row-fav {{
+  background: transparent;
+  color: #94a3b8;
+}}
+listview row:selected .lx-row .lx-action-capsule button.lx-row-fav.loved {{
+  color: {heart_fg};
+  background: #fee2e2;
+}}
+listview row:selected .lx-row .lx-action-capsule button.lx-row-play {{
+  background: {pill_active_bg};
+  color: {pill_active_fg};
+}}
+listview row:selected .lx-row.active .lx-action-capsule button.lx-row-play {{
   background: {p};
   color: {play_fg};
-}}
-listview row:selected .lx-row button.lx-row-fav {{
-  background: transparent;
-  color: #cbd5e1;
-}}
-listview row:selected .lx-row button.lx-row-fav.loved {{
-  color: {heart_fg};
-  background: #fee2e2;
-}}
-listview row:selected .lx-row button.lx-row-more,
-listview row:selected .lx-row button.lx-btn-icon {{
-  border-radius: 999px;
-  background: {icon_btn};
-  color: {nav_fg};
-}}
-listview row:selected .lx-row button.lx-btn-icon.active {{
-  color: {heart_fg};
-  background: #fee2e2;
 }}
 listview .lx-row {{
   margin: {row_margin};
@@ -1392,6 +1228,8 @@ popover contents {{
 }}
 popover contents button {{
   border-radius: {r_sm};
+  /* GTK/Adwaita buttons default to Bold; keep menus on Regular/Medium. */
+  font-weight: 500;
 }}
 {spec}"#,
             spec = spec,
@@ -1417,9 +1255,6 @@ popover contents button {{
             icon_btn = icon_btn,
             badge_bg = badge_bg,
             badge_fg = badge_fg,
-            tone_fg = tone_fg,
-            pill_idle_bg = pill_idle_bg,
-            pill_idle_fg = pill_idle_fg,
             pill_active_bg = pill_active_bg,
             pill_active_fg = pill_active_fg,
             pill_active_border = pill_active_border,
@@ -1454,7 +1289,6 @@ popover contents button {{
             fs_cap = fs_cap,
             fs_tab = fs_tab,
             fs_badge = fs_badge,
-            fs_pill = fs_pill,
             fs_logo = fs_logo,
             fs_section = fs_section,
             fs_lyric = fs_lyric,
@@ -1496,9 +1330,6 @@ popover contents button {{
             sz_cover = sz_cover,
             sz_dock_cover = sz_dock_cover,
             r_dock_cover = r_dock_cover,
-            mh_pill = mh_pill,
-            pad_pill = pad_pill,
-            sz_icon = sz_icon,
             mh_playbar = mh_playbar,
             dock_margin = dock_margin,
             dock_pad = dock_pad,
@@ -1531,7 +1362,6 @@ popover contents button {{
             tab_weight = tab_weight,
             tab_active_weight = tab_active_weight,
             pill_weight = pill_weight,
-            pill_active_weight = pill_active_weight,
             dock_title_weight = dock_title_weight,
             section_weight = section_weight,
             gap_xs = gap_xs,
@@ -1543,12 +1373,9 @@ popover contents button {{
             pad_board_row = format!("{} {}", space(8.0), space(10.0)),
             w_index = space(24.0),
             w_dur = space(48.0),
-            mh_btn = space(30.0),
-            pad_btn_x = space(10.0),
             mh_set_nav = space(32.0),
             mh_set_row = space(42.0),
             w_set_label = space(160.0),
-            pad_setting = format!("{} {} {}", space(18.0), space(20.0), space(32.0)),
             pad_card = space(12.0),
             w_card = space(168.0),
             mh_toast = space(22.0),
@@ -1864,10 +1691,10 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
   padding: 22px 40px 120px 30px;
 }
 .lx-page-title {
-  font-size: 22px;
+  font-size: 18px;
   font-weight: 700;
   color: @FONT@;
-  letter-spacing: -0.5px;
+  letter-spacing: -0.3px;
 }
 .lx-page-count {
   font-size: 13px;
@@ -1886,17 +1713,17 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
   color: #94a3b8;
 }
 
-/* ---------- song rows: 56px, 12px radius, fixed columns ---------- */
+/* ---------- song rows: 52px capsule row + floating action cluster ---------- */
 .lx-row {
   background: @CARD@;
   border: 1px solid transparent;
   border-radius: 12px;
-  min-height: 56px;
-  padding: 0 16px;
-  margin-bottom: 6px;
+  min-height: 52px;
+  padding: 0 12px;
+  margin-bottom: 4px;
 }
 .lx-row:hover {
-  background: @CARD@;
+  background: #f8fafc;
   border-color: @BORDER@;
 }
 .lx-row.active {
@@ -1914,12 +1741,19 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
   min-width: 44px;
   min-height: 44px;
 }
+.lx-playing-dot {
+  min-width: 10px;
+  min-height: 10px;
+  border-radius: 999px;
+  background: @P@;
+  padding: 0;
+}
 .lx-row-title {
   font-size: 14px;
   font-weight: 600;
   color: @FONT@;
 }
-.lx-row.active .lx-row-title { font-weight: 700; }
+.lx-row.active .lx-row-title { font-weight: 700; color: @P@; }
 .lx-row-sub {
   font-size: 12px;
   font-weight: 400;
@@ -1933,7 +1767,7 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
 .lx-row-artist {
   font-size: 13px;
   font-weight: 500;
-  color: @FONT@;
+  color: #475569;
 }
 .lx-row-album {
   font-size: 13px;
@@ -1947,80 +1781,76 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
 .lx-sq-badge {
   background: #fee2e2;
   color: #ef4444;
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 700;
-  border-radius: 3px;
-  padding: 1px 5px;
-  min-height: 15px;
+  border-radius: 999px;
+  padding: 1px 7px;
+  min-height: 16px;
 }
 .lx-hq-badge {
   background: #e0f2fe;
   color: #0284c7;
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 700;
-  border-radius: 3px;
-  padding: 1px 5px;
-  min-height: 15px;
-}
-button.lx-btn-download {
-  /* ~44px label/icon + 14px pad each side ≈ 72px outer, height matches fav (28). */
-  min-width: 44px;
-  min-height: 28px;
-  padding: 0 14px;
-  border: none;
   border-radius: 999px;
-  background: @SOFT@;
-  color: @P@;
-  font-size: 12px;
-  font-weight: 600;
-  box-shadow: none;
+  padding: 1px 7px;
+  min-height: 16px;
 }
-button.lx-btn-download:hover {
-  background-image: linear-gradient(to bottom right, #34c759, #28a745);
-  color: #ffffff;
+.lx-action-capsule {
+  background: #ffffff;
+  border: 1px solid @BORDER@;
+  border-radius: 999px;
+  padding: 2px;
+  min-height: 34px;
+  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.06);
 }
-.lx-row.active button.lx-btn-download,
-button.lx-btn-download.done {
-  background-image: linear-gradient(to bottom right, #34c759, #28a745);
-  color: #ffffff;
+.lx-row.active .lx-action-capsule {
+  border-color: @SOFTBORDER@;
+  box-shadow: 0 2px 4px rgba(40, 167, 69, 0.12);
 }
-button.lx-row-more,
-menubutton.lx-row-more,
-menubutton.lx-row-more > button {
+.lx-action-capsule button.lx-row-play,
+.lx-action-capsule button.lx-row-fav,
+.lx-action-capsule button.lx-btn-download,
+.lx-action-capsule button.lx-row-more,
+.lx-action-capsule menubutton.lx-row-more,
+.lx-action-capsule menubutton.lx-row-more > button {
   min-width: 30px;
   min-height: 30px;
-  padding: 0;
-  margin: 0;
-  border: none;
-  outline: none;
-  border-radius: 999px;
-  background: @ICONBTN@;
-  color: #94a3b8;
-  box-shadow: none;
-}
-button.lx-row-more:hover,
-menubutton.lx-row-more:hover,
-menubutton.lx-row-more > button:hover {
-  background: @SOFT@;
-  color: @P@;
-}
-/* Per-row 收藏: same circle as the overflow button. */
-button.lx-row-fav {
-  min-width: 30px;
-  min-height: 30px;
+  max-width: 30px;
+  max-height: 30px;
   padding: 0;
   margin: 0;
   border: none;
   outline: none;
   border-radius: 999px;
   background: transparent;
-  color: #cbd5e1;
+  color: #64748b;
   box-shadow: none;
 }
-button.lx-row-fav:hover { background: #fee2e2; color: #ef4444; }
-button.lx-row-fav.loved { color: #ef4444; background: #fee2e2; }
-/* Glyph from the label («♡» / «♥») — keep weight with the 28px hit target. */
-button.lx-row-fav > label { font-size: 15px; line-height: 1; }
+.lx-action-capsule button.lx-row-play {
+  background: @SOFT@;
+  color: @P@;
+}
+.lx-action-capsule button.lx-row-play:hover {
+  background: @P@;
+  color: #ffffff;
+}
+.lx-row.active .lx-action-capsule button.lx-row-play {
+  background: @P@;
+  color: #ffffff;
+}
+.lx-action-capsule button.lx-btn-download:hover,
+.lx-action-capsule button.lx-row-more:hover,
+.lx-action-capsule menubutton.lx-row-more:hover,
+.lx-action-capsule menubutton.lx-row-more > button:hover {
+  background: #f1f4f8;
+  color: @P@;
+}
+.lx-action-capsule button.lx-btn-download.done { color: @P@; }
+.lx-action-capsule button.lx-row-fav { color: #94a3b8; }
+.lx-action-capsule button.lx-row-fav:hover { background: #fee2e2; color: #ef4444; }
+.lx-action-capsule button.lx-row-fav.loved { color: #ef4444; background: #fee2e2; }
+.lx-action-capsule button.lx-row-fav > label { font-size: 14px; line-height: 1; padding: 0; margin: 0; }
 
 /* ---------- shared pills / segments / chips ---------- */
 button.lx-pill-primary {
@@ -2030,9 +1860,9 @@ button.lx-pill-primary {
   border-radius: 999px;
   font-size: 13px;
   font-weight: 700;
-  padding: 0 20px;
-  min-height: 38px;
-  box-shadow: none;
+  padding: 0 18px;
+  min-height: 34px;
+  box-shadow: 0 2px 4px rgba(40, 167, 69, 0.18);
 }
 button.lx-pill-primary:hover {
   background-image: linear-gradient(to bottom right, #2fbe52, #228b3b);
@@ -2044,57 +1874,111 @@ button.lx-pill-soft {
   border-radius: 999px;
   font-size: 13px;
   font-weight: 700;
-  padding: 0 20px;
-  min-height: 38px;
-  box-shadow: none;
+  padding: 0 18px;
+  min-height: 34px;
+  box-shadow: 0 2px 4px rgba(40, 167, 69, 0.10);
 }
 button.lx-pill-soft:hover {
   background: @P@;
   color: #ffffff;
   border-color: @P@;
 }
+button.lx-btn-back {
+  min-height: 32px;
+  padding: 0 14px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
 button.lx-pill-white {
   background: @CARD@;
   color: #334155;
   border: 1px solid @BORDER@;
   border-radius: 999px;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
-  padding: 0 18px;
-  min-height: 38px;
-  box-shadow: none;
-}
-button.lx-pill-white:hover { border-color: @P@; color: @P@; }
-.lx-segmented {
-  background: #e2e8f0;
-  border-radius: 16px;
-  padding: 2px;
+  padding: 0 16px;
   min-height: 32px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+button.lx-pill-white:hover { border-color: @P@; color: @P@; background: #ffffff; }
+.lx-setting-actions button.lx-pill-soft,
+.lx-setting-controls > button.lx-pill-soft,
+.lx-setting-source-row button.lx-pill-soft {
+  background: @SOFT@;
+  color: @P@;
+  border-color: @SOFTBORDER@;
+}
+.lx-setting-actions button.lx-pill-primary,
+.lx-setting-controls > button.lx-pill-primary {
+  background-image: linear-gradient(to bottom right, #34c759, #28a745);
+  color: #ffffff;
+  border: none;
+}
+.lx-segmented {
+  background: #f1f4f8;
+  border: 1px solid @BORDER@;
+  border-radius: 999px;
+  padding: 3px;
+  min-height: 32px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
 }
 .lx-segmented button {
   background: transparent;
   border: none;
-  border-radius: 14px;
+  border-radius: 999px;
   color: #64748b;
-  font-size: 12px;
-  font-weight: 500;
-  padding: 0 18px;
-  min-height: 28px;
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 0 12px;
+  min-height: 26px;
   box-shadow: none;
 }
 .lx-segmented button.active {
   background: #ffffff;
-  color: @FONT@;
-  font-weight: 600;
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+  color: @P@;
+  font-weight: 700;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
 }
 .lx-segmented menubutton button { padding: 0 10px; color: @MUTED@; }
+.lx-setting-segment {
+  background: #f8fafc;
+  border: 1px solid @BORDER@;
+  border-radius: 999px;
+  padding: 3px;
+  min-height: 32px;
+}
+.lx-setting-dropdown > button {
+  min-height: 32px;
+  min-width: 160px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid @BORDER@;
+  background: @CARD@;
+  color: @FONT@;
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+.lx-setting-dropdown > button:hover {
+  border-color: @P@;
+  color: @P@;
+}
+.lx-setting-controls entry {
+  min-height: 32px;
+  min-width: 140px;
+  border-radius: 999px;
+  border: 1px solid @BORDER@;
+  background: @CARD@;
+  padding: 0 12px;
+  box-shadow: none;
+}
 button.lx-menu-item {
   background: transparent;
   border: none;
   border-radius: 8px;
   padding: 6px 14px;
   font-size: 12px;
+  font-weight: 500;
   color: @NAVFG@;
   box-shadow: none;
 }
@@ -2288,51 +2172,138 @@ button.lx-btn-play-pill {
 }
 button.lx-btn-play-pill:hover { background: @P@; color: #ffffff; }
 
-/* ---------- settings inset grouped cards & toggles ---------- */
-.lx-setting-card {
+/* ---------- settings: floating capsule rail + white cards ---------- */
+.lx-settings-page {
+  background: @CANVAS@;
+  padding: 10px 12px 12px 12px;
+}
+scrolledwindow.lx-setting-nav-scroll,
+.lx-setting-nav-scroll {
+  min-width: 172px;
+  max-width: 172px;
+  border: 1px solid @BORDER@;
+  border-radius: 18px;
   background: @CARD@;
-  border: 1px solid @BORDER@;
-  border-radius: 16px;
-  padding: 20px;
-  margin-bottom: 16px;
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.03);
+  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.05);
 }
-.lx-setting-theme {
-  min-width: 128px;
-  min-height: 40px;
-  border-radius: 12px;
-  border: 1px solid @BORDER@;
-  background: #f8fafc;
+.lx-setting-nav {
+  background: @CARD@;
+  padding: 10px;
+}
+.lx-setting-nav-group {
+  color: @MUTED@;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 8px 12px 6px;
+}
+.lx-setting-nav button {
+  border-radius: 999px;
+  min-height: 36px;
+  padding: 0 14px;
+  margin: 1px 0;
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 500;
   color: @NAVFG@;
-  padding: 0 12px;
+  background: transparent;
+  border: 1px solid transparent;
+  box-shadow: none;
 }
-.lx-setting-theme:hover { border-color: @P@; }
-.lx-setting-theme.active {
-  border: 2px solid @P@;
+.lx-setting-nav button:hover {
+  background: #ffffff;
+  color: @FONT@;
+  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.05);
+}
+.lx-setting-nav button.active {
   background: @SOFT@;
   color: @P@;
   font-weight: 700;
+  border-color: @SOFTBORDER@;
+  box-shadow: 0 2px 4px rgba(40, 167, 69, 0.12);
+}
+.lx-setting-canvas { background: transparent; }
+.lx-setting-panel { padding: 0 0 0 4px; }
+.lx-setting-heading {
+  font-size: 18px;
+  font-weight: 700;
+  color: @FONT@;
+  margin: 0 0 12px;
+}
+.lx-setting-card {
+  background: @CARD@;
+  border: 1px solid @BORDER@;
+  border-radius: 18px;
+  padding: 16px 18px;
+  margin-bottom: 14px;
+  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.05);
+}
+.lx-setting-card-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: @FONT@;
+  padding: 0 0 10px;
+}
+.lx-setting-hint {
+  color: @MUTED@;
+  font-size: 12.5px;
+  padding: 0 0 10px;
+}
+.lx-setting-row {
+  padding: 10px 0;
+  margin: 0;
+  border-bottom: 1px solid #f1f4f8;
+  min-height: 44px;
+}
+.lx-setting-card .lx-setting-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+.lx-setting-label {
+  font-size: 14px;
+  font-weight: 600;
+  color: @FONT@;
+}
+button.lx-setting-theme {
+  min-width: 128px;
+  min-height: 40px;
+  border-radius: 14px;
+  border: 1px solid @BORDER@;
+  background: #f8fafc;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: @NAVFG@;
+  padding: 0 12px;
+  box-shadow: none;
+}
+button.lx-setting-theme:hover {
+  border-color: @P@;
+  background: #ffffff;
+  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.05);
+}
+button.lx-setting-theme.active {
+  border: 1px solid @SOFTBORDER@;
+  background: @SOFT@;
+  color: @P@;
+  font-weight: 700;
+  box-shadow: 0 2px 4px rgba(40, 167, 69, 0.12);
 }
 switch {
-  border-radius: 14px;
-  min-width: 50px;
-  min-height: 28px;
+  border-radius: 999px;
+  min-width: 44px;
+  min-height: 26px;
   background: #e2e8f0;
   border: none;
   box-shadow: none;
 }
 switch:checked {
-  background: #34c759;
+  background: @P@;
 }
 switch slider {
   border-radius: 999px;
-  min-width: 24px;
-  min-height: 24px;
-  margin: 2px;
+  min-width: 20px;
+  min-height: 20px;
+  margin: 3px;
   background: #ffffff;
-  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.15);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.18);
 }
 scale trough {
   min-height: 6px;
@@ -2501,22 +2472,13 @@ scale.lx-dock-progress slider {
 .lx-page { padding: 22px 40px 20px 30px; }
 .lx-list-page { padding: 12px 40px 20px 0; }
 .lx-table-head { padding: 0; }
-button.lx-btn-download {
-  min-width: 44px;
-  min-height: 30px;
-  padding: 0 14px;
-  border: none;
-  outline: none;
-  box-shadow: none;
-}
-.lx-row-actions button.lx-row-fav,
-.lx-row-actions button.lx-row-more,
-.lx-row-actions menubutton.lx-row-more,
-.lx-row-actions menubutton.lx-row-more > button {
+/* Keep capsule download icon-only; do not re-widen to the old text-pill size. */
+.lx-action-capsule button.lx-btn-download {
   min-width: 30px;
   min-height: 30px;
+  max-width: 30px;
+  max-height: 30px;
   padding: 0;
-  margin: 0;
   border: none;
   outline: none;
   box-shadow: none;
@@ -2636,23 +2598,22 @@ button.lx-menu-item {
   border-radius: 8px;
   padding: 6px 14px;
   font-size: 12px;
+  font-weight: 500;
   color: @NAVFG@;
   box-shadow: none;
 }
 button.lx-menu-item:hover { background: @SOFT@; color: @P@; }
 "#;
 
-const THEMES: [Theme; 10] = [
-    Theme { id: "ios_alpine_light", name: "苍岭绿 (浅色)", is_dark: false, primary: (40, 167, 69), font: (28, 28, 30), family: Family::Ios },
-    Theme { id: "ios_alpine_dark", name: "苍岭绿 (深色)", is_dark: true, primary: (48, 209, 88), font: (245, 245, 247), family: Family::Ios },
-    Theme { id: "android_m3e_light", name: "草木绿 (浅色)", is_dark: false, primary: (16, 185, 129), font: (24, 28, 25), family: Family::Android },
-    Theme { id: "android_m3e_dark", name: "曜石绿 (深色)", is_dark: true, primary: (128, 241, 176), font: (240, 241, 245), family: Family::Android },
-    Theme { id: "blue", name: "晴空湛蓝", is_dark: false, primary: (0, 122, 255), font: (28, 28, 30), family: Family::Ios },
-    Theme { id: "orange", name: "暮色落日", is_dark: false, primary: (245, 158, 11), font: (31, 31, 36), family: Family::Ios },
-    Theme { id: "purple", name: "星河鸢尾", is_dark: false, primary: (139, 92, 246), font: (28, 28, 32), family: Family::Ios },
-    Theme { id: "pink", name: "浅樱珊瑚", is_dark: false, primary: (244, 63, 94), font: (30, 27, 29), family: Family::Ios },
-    Theme { id: "canghai", name: "沧海碧澜", is_dark: false, primary: (13, 148, 136), font: (25, 33, 33), family: Family::Ios },
-    Theme { id: "ink_night", name: "墨夜金粟 (深色)", is_dark: true, primary: (245, 158, 11), font: (245, 245, 247), family: Family::Ios },
+const THEMES: [Theme; 8] = [
+    Theme { id: "ios_alpine_light", name: "苍岭绿 (浅色)", is_dark: false, primary: (40, 167, 69), font: (28, 28, 30) },
+    Theme { id: "ios_alpine_dark", name: "苍岭绿 (深色)", is_dark: true, primary: (48, 209, 88), font: (245, 245, 247) },
+    Theme { id: "blue", name: "晴空湛蓝", is_dark: false, primary: (0, 122, 255), font: (28, 28, 30) },
+    Theme { id: "orange", name: "暮色落日", is_dark: false, primary: (245, 158, 11), font: (31, 31, 36) },
+    Theme { id: "purple", name: "星河鸢尾", is_dark: false, primary: (139, 92, 246), font: (28, 28, 32) },
+    Theme { id: "pink", name: "浅樱珊瑚", is_dark: false, primary: (244, 63, 94), font: (30, 27, 29) },
+    Theme { id: "canghai", name: "沧海碧澜", is_dark: false, primary: (13, 148, 136), font: (25, 33, 33) },
+    Theme { id: "ink_night", name: "墨夜金粟 (深色)", is_dark: true, primary: (245, 158, 11), font: (245, 245, 247) },
 ];
 
 #[cfg(test)]

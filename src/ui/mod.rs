@@ -1501,7 +1501,7 @@ fn make_play_all_button(
     store: gio::ListStore,
 ) -> Button {
     let btn = Button::with_label("播放全部");
-    btn.add_css_class("suggested-action");
+    btn.add_css_class("lx-pill-primary");
     btn.connect_clicked(move |_| {
         play_all_from_virtual(&state, &songs, &list_id, &store);
     });
@@ -2219,6 +2219,8 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     let (detail, detail_store, detail_songs, detail_list_id) = virtual_music_view(state);
     let detail_header = GtkBox::new(Orientation::Horizontal, 8);
     let back = Button::with_label("← 返回");
+    back.add_css_class("lx-pill-soft");
+    back.add_css_class("lx-btn-back");
     let state_back = state.clone();
     let detail_store_back = detail_store.clone();
     let detail_songs_back = detail_songs.clone();
@@ -2937,10 +2939,10 @@ fn playlist_table_head() -> GtkBox {
     head.set_margin_bottom(8);
     head.set_halign(Align::Start);
 
-    let cover_head = Label::new(Some("封面 / 歌曲名称"));
+    let cover_head = Label::new(Some("歌曲名称"));
     cover_head.add_css_class("lx-col-head");
-    cover_head.set_margin_start(104);
-    head.append(&cell_wrap(&cover_head, 236));
+    cover_head.set_margin_start(40);
+    head.append(&cell_wrap(&cover_head, 280));
 
     head.append(&head_cell("歌手", 160));
     head.append(&head_cell("时长", 96));
@@ -4326,13 +4328,13 @@ struct RowStyle {
 }
 
 impl RowStyle {
-    /// Search results and playlist details: 930px, six columns.
+    /// Search / detail lists (docs/ui-preview.html): # + title, no cover art.
     const WIDE: Self = Self {
-        lead_w: 56,
-        lead_pad: 22,
-        cover: 44,
-        cover_r: 8,
-        meta_x: 112,
+        lead_w: 40,
+        lead_pad: 12,
+        cover: 0,
+        cover_r: 0,
+        meta_x: 48,
         artist_x: 380,
         album_x: 560,
         dur_x: 740,
@@ -4343,37 +4345,37 @@ impl RowStyle {
         lead: Lead::Number,
     };
 
-    /// "我喜欢的音乐": 740px, heart + artwork + meta + singer + time + actions.
+    /// "我喜欢的音乐": heart lead + title, no cover art.
     const PLAYLIST: Self = Self {
-        lead_w: 48,
-        lead_pad: 18,
-        cover: 44,
-        cover_r: 8,
-        meta_x: 104,
+        lead_w: 40,
+        lead_pad: 12,
+        cover: 0,
+        cover_r: 0,
+        meta_x: 48,
         artist_x: 340,
         album_x: 0,
         dur_x: 500,
         dl_x: 596,
         tail_gap: 14,
         more_size: 24,
-        tail_pad: 30,
+        tail_pad: 12,
         lead: Lead::Heart,
     };
 
-    /// Rankings: big rank number, no overflow button.
+    /// Rankings: rank number + title, no cover art.
     const BOARD: Self = Self {
-        lead_w: 68,
-        lead_pad: 18,
-        cover: 44,
-        cover_r: 8,
-        meta_x: 124,
+        lead_w: 48,
+        lead_pad: 12,
+        cover: 0,
+        cover_r: 0,
+        meta_x: 56,
         artist_x: 360,
         album_x: 0,
         dur_x: 520,
         dl_x: 630,
         tail_gap: 0,
-        more_size: 0,
-        tail_pad: 34,
+        more_size: 26,
+        tail_pad: 12,
         lead: Lead::Rank,
     };
 }
@@ -4408,34 +4410,47 @@ fn setup_music_row(
     lead_cell.append(&eq);
     row.append(&lead_cell);
 
-    // Artwork.
-    let cover = CoverView::new(style.cover, style.cover_r);
-    row.append(cover.widget());
+    // Preview rows have no per-song cover — only # / ♥ / rank, then the title.
+    let cover = if style.cover > 0 {
+        let cover = CoverView::new(style.cover, style.cover_r);
+        row.append(cover.widget());
+        Some(cover)
+    } else {
+        None
+    };
 
-    // Title with its quality tag, then the subtitle line.
+    // Title + quality chip on one line (preview); optional subtitle only with cover.
     let meta = GtkBox::new(Orientation::Vertical, 1);
     meta.set_size_request(style.artist_x - style.meta_x, -1);
-    meta.set_margin_start(style.meta_x - style.lead_w - style.cover);
+    let meta_pad = if style.cover > 0 {
+        style.meta_x - style.lead_w - style.cover
+    } else {
+        style.meta_x.saturating_sub(style.lead_w).max(8)
+    };
+    meta.set_margin_start(meta_pad);
     meta.set_valign(Align::Center);
-    let title_row = GtkBox::new(Orientation::Horizontal, 4);
+    let title_row = GtkBox::new(Orientation::Horizontal, 6);
     title_row.set_halign(Align::Start);
     let title = Label::new(None);
     title.add_css_class("lx-row-title");
     title.set_xalign(0.0);
     title.set_ellipsize(EllipsizeMode::End);
-    title.set_max_width_chars(16);
+    title.set_max_width_chars(22);
     let badge = Label::new(None);
     badge.add_css_class("lx-sq-badge");
     badge.set_valign(Align::Center);
     title_row.append(&title);
     title_row.append(&badge);
+    meta.append(&title_row);
     let sub = Label::new(None);
     sub.add_css_class("lx-row-sub");
     sub.set_xalign(0.0);
     sub.set_ellipsize(EllipsizeMode::End);
     sub.set_max_width_chars(18);
-    meta.append(&title_row);
-    meta.append(&sub);
+    sub.set_visible(style.cover > 0);
+    if style.cover > 0 {
+        meta.append(&sub);
+    }
     row.append(&meta);
 
     // Singer column (and album when the style has one).
@@ -4457,21 +4472,53 @@ fn setup_music_row(
     let (dur_cell, dur) = column_label(style.dl_x - style.dur_x, "lx-row-dur");
     row.append(&dur_cell);
 
-    // Tail actions: 收藏 heart + download pill (+ overflow). Kept in one box so
-    // generic `.lx-row > button` padding cannot stretch the circular fav/more.
-    let actions = GtkBox::new(Orientation::Horizontal, 8);
+    // Floating capsule cluster: 播放 / 收藏 / 极速下载 / 更多 (docs/ui-preview.html).
+    let actions = GtkBox::new(Orientation::Horizontal, 0);
     actions.add_css_class("lx-row-actions");
     actions.set_valign(Align::Center);
     actions.set_halign(Align::End);
     actions.set_margin_end(style.tail_pad);
 
+    let cluster = GtkBox::new(Orientation::Horizontal, 2);
+    cluster.add_css_class("lx-action-capsule");
+    cluster.set_valign(Align::Center);
+    cluster.set_halign(Align::End);
+    if style.tail_gap > 0 {
+        cluster.set_margin_start(style.tail_gap.saturating_sub(8));
+    }
+
+    let play = Button::from_icon_name("media-playback-start-symbolic");
+    play.set_widget_name("play");
+    play.add_css_class("lx-row-play");
+    play.set_valign(Align::Center);
+    play.set_size_request(30, 30);
+    play.set_tooltip_text(Some("立即播放"));
+    if let Some(img) = play.child().and_downcast::<Image>() {
+        img.set_pixel_size(14);
+    }
+    {
+        let state = state.clone();
+        let songs = songs.clone();
+        let list_id = list_id.clone();
+        let list_item = list_item.clone();
+        let store = store.clone();
+        play.connect_clicked(move |_| {
+            let index = list_item.position() as usize;
+            let list = songs.borrow().clone();
+            if index < list.len() {
+                state.play_from_list(&list_id.borrow(), list, index);
+                refresh_music_list_store(&store);
+            }
+        });
+    }
+    cluster.append(&play);
+
     let fav = Button::with_label("♡");
     fav.set_widget_name("fav");
     fav.add_css_class("lx-row-fav");
     fav.set_valign(Align::Center);
+    fav.set_size_request(30, 30);
     fav.set_tooltip_text(Some("收藏到「我喜欢的音乐」"));
-    // Lists that already lead with the heart (我的收藏) do not need a second one.
-    fav.set_visible(style.lead != Lead::Heart);
     {
         let state = state.clone();
         let songs = songs.clone();
@@ -4496,24 +4543,17 @@ fn setup_music_row(
             }
         });
     }
-    actions.append(&fav);
+    cluster.append(&fav);
 
-    let dl = Button::new();
+    let dl = Button::from_icon_name("go-down-symbolic");
     dl.set_widget_name("download");
     dl.add_css_class("lx-btn-download");
     dl.set_valign(Align::Center);
-    dl.set_tooltip_text(Some("一键极速下载"));
-    let dl_box = GtkBox::new(Orientation::Horizontal, 4);
-    dl_box.set_halign(Align::Center);
-    dl_box.set_valign(Align::Center);
-    let dl_icon = Image::from_icon_name("go-down-symbolic");
-    dl_icon.set_pixel_size(12);
-    dl_icon.set_valign(Align::Center);
-    let dl_text = Label::new(Some("下载"));
-    dl_text.set_valign(Align::Center);
-    dl_box.append(&dl_icon);
-    dl_box.append(&dl_text);
-    dl.set_child(Some(&dl_box));
+    dl.set_size_request(30, 30);
+    dl.set_tooltip_text(Some("极速下载"));
+    if let Some(img) = dl.child().and_downcast::<Image>() {
+        img.set_pixel_size(14);
+    }
     {
         let state = state.clone();
         let songs = songs.clone();
@@ -4525,16 +4565,18 @@ fn setup_music_row(
             }
         });
     }
-    actions.append(&dl);
+    cluster.append(&dl);
 
     let more = Button::from_icon_name("view-more-symbolic");
     more.set_widget_name("remove");
     more.add_css_class("lx-row-more");
     more.set_valign(Align::Center);
-    if style.tail_gap > 0 {
-        more.set_margin_start(style.tail_gap.saturating_sub(8));
-    }
+    more.set_size_request(30, 30);
+    // Still removes from the current list (legacy behavior); tooltip must match.
     more.set_tooltip_text(Some("从列表移除"));
+    if let Some(img) = more.child().and_downcast::<Image>() {
+        img.set_pixel_size(14);
+    }
     {
         let state = state.clone();
         let songs = songs.clone();
@@ -4549,8 +4591,8 @@ fn setup_music_row(
             }
         });
     }
-    more.set_visible(style.more_size > 0);
-    actions.append(&more);
+    cluster.append(&more);
+    actions.append(&cluster);
     row.append(&actions);
 
     // Double-click anywhere on the row plays it.
@@ -4598,6 +4640,7 @@ fn setup_music_row(
                 artist,
                 album,
                 dur,
+                play,
                 fav,
                 download: dl,
                 more,
@@ -4622,19 +4665,18 @@ fn column_label(width: i32, class: &str) -> (GtkBox, Label) {
     (cell, label)
 }
 
-/// Three green bars marking the row that is currently playing.
+/// Green playing dot in the # column (docs/ui-preview.html).
 fn eq_indicator(margin_start: i32) -> GtkBox {
-    let eq = GtkBox::new(Orientation::Horizontal, 3);
+    let eq = GtkBox::new(Orientation::Horizontal, 0);
     eq.set_valign(Align::Center);
+    eq.set_halign(Align::Start);
     eq.set_margin_start(margin_start);
     eq.set_visible(false);
-    for height in [12, 16, 10] {
-        let bar = GtkBox::new(Orientation::Vertical, 0);
-        bar.set_size_request(3, height);
-        bar.set_valign(Align::Center);
-        bar.add_css_class("lx-eq-bar");
-        eq.append(&bar);
-    }
+    let dot = GtkBox::new(Orientation::Vertical, 0);
+    dot.add_css_class("lx-playing-dot");
+    dot.set_size_request(10, 10);
+    dot.set_valign(Align::Center);
+    eq.append(&dot);
     eq
 }
 
@@ -4695,9 +4737,13 @@ fn bind_music_row(row: &GtkBox, state: &Arc<AppState>, index: usize, music: &Mus
             }
         }
     }
-    parts.cover.set_music(music);
+    if let Some(cover) = &parts.cover {
+        cover.set_music(music);
+    }
     parts.title.set_text(&music.name);
-    parts.sub.set_text(&row_subtitle(music));
+    if parts.cover.is_some() {
+        parts.sub.set_text(&row_subtitle(music));
+    }
     parts.artist.set_text(&music.singer);
     if let Some(album) = &parts.album {
         album.set_text(&music.album);
@@ -4725,7 +4771,11 @@ fn bind_music_row(row: &GtkBox, state: &Arc<AppState>, index: usize, music: &Mus
         parts.download.remove_css_class("done");
     }
     set_fav(&parts.fav, state.db.has_in_list(LIST_LOVE, &music.id));
-    parts.more.set_visible(show_actions && parts.more_size > 0);
+    parts.play.set_visible(show_actions);
+    parts.fav.set_visible(show_actions);
+    parts.download.set_visible(show_actions);
+    parts.more.set_visible(show_actions);
+    let _ = parts.more_size;
 }
 
 /// 收藏 toggle: outline heart when not collected, filled red one when it is.
@@ -4750,13 +4800,14 @@ fn set_fav(btn: &Button, loved: bool) {
 struct MusicRowParts {
     index: Label,
     eq: GtkBox,
-    cover: CoverView,
+    cover: Option<CoverView>,
     title: Label,
     badge: Label,
     sub: Label,
     artist: Label,
     album: Option<Label>,
     dur: Label,
+    play: Button,
     fav: Button,
     download: Button,
     more: Button,

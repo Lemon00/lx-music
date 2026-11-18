@@ -95,7 +95,9 @@ pub fn build(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
         .build();
     nav_scroll.add_css_class("lx-setting-nav-scroll");
     nav_scroll.set_has_frame(false);
-    nav_scroll.set_size_request(212, -1);
+    // Preview pins the settings rail capsule to 172px.
+    nav_scroll.set_size_request(172, -1);
+    nav_scroll.set_hexpand(false);
     nav.set_hexpand(true);
     nav.set_vexpand(true);
 
@@ -156,7 +158,8 @@ pub fn build(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
         .build();
     scroll.add_css_class("lx-setting-canvas");
 
-    let split = GtkBox::new(Orientation::Horizontal, 0);
+    // Floating rail + content cards with a 12px capsule gap.
+    let split = GtkBox::new(Orientation::Horizontal, 12);
     split.set_vexpand(true);
     split.set_hexpand(true);
     split.append(&nav_scroll);
@@ -228,6 +231,7 @@ fn fill_settings(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindo
             let card = setting_card(box_, "更新");
             setting_hint(&card, "GTK 版暂不自动替换安装包，请从发布页下载。");
             let check = Button::with_label("打开发布页");
+            style_capsule(&check, false);
             check.connect_clicked(move |_| {
                 let _ = open::that("https://github.com/lyswhut/lx-music-desktop/releases");
             });
@@ -268,7 +272,7 @@ fn fill_settings(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindo
 fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) {
     let appear = setting_card(box_, "外观");
     let themes = FlowBox::new();
-    themes.add_css_class("lx-setting-theme");
+    themes.add_css_class("lx-setting-theme-grid");
     themes.set_selection_mode(SelectionMode::None);
     themes.set_max_children_per_line(6);
     themes.set_min_children_per_line(2);
@@ -277,9 +281,9 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     let current_theme = state.settings.lock().theme_id.clone();
     for t in theme::Theme::all() {
         let btn = Button::with_label(t.name);
-        btn.add_css_class("lx-tab");
+        btn.add_css_class("lx-setting-theme");
         if current_theme == t.id {
-            btn.add_css_class("suggested-action");
+            btn.add_css_class("active");
         }
         let state = state.clone();
         let id = t.id.to_string();
@@ -292,9 +296,9 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
         themes.append(&btn);
     }
     let auto = Button::with_label("跟随系统");
-    auto.add_css_class("lx-tab");
+    auto.add_css_class("lx-setting-theme");
     if current_theme == "auto" {
-        auto.add_css_class("suggested-action");
+        auto.add_css_class("active");
     }
     let state_auto = state.clone();
     auto.connect_clicked(move |_| {
@@ -390,6 +394,7 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     api.set_halign(Align::Fill);
     api.set_text(&state.settings.lock().custom_source_endpoint);
     let save = Button::with_label("保存");
+    style_capsule(&save, true);
     let save_endpoint = Rc::new({
         let state_s = state.clone();
         let api_c = api.clone();
@@ -410,6 +415,7 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     let save_act = save_endpoint.clone();
     api.connect_activate(move |_| save_act());
     let clear = Button::with_label("清除");
+    style_capsule(&clear, false);
     let state_clr = state.clone();
     let api_clr = api.clone();
     clear.connect_clicked(move |_| {
@@ -483,6 +489,7 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     source_json.set_halign(Align::Fill);
     source_json.set_placeholder_text(Some("粘贴 HTTP 地址或 user_api JSON"));
     let import_api = Button::with_label("导入粘贴");
+    style_capsule(&import_api, false);
     let state_i = state.clone();
     let source_json_entry = source_json.clone();
     import_api.connect_clicked(move |_| {
@@ -494,6 +501,7 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
         );
     });
     let import_file = Button::with_label("从文件导入");
+    style_capsule(&import_file, false);
     let state_f = state.clone();
     let win_f = window.clone();
     import_file.connect_clicked(move |_| {
@@ -547,6 +555,7 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
         } else {
             "启用"
         });
+        style_capsule(&use_btn, info.id != active_api);
         use_btn.set_sensitive(info.id != active_api);
         let state_u = state.clone();
         let api_id = info.id.clone();
@@ -566,6 +575,7 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
             }
         });
         let del = Button::with_label("删除");
+        style_capsule(&del, false);
         let state_d = state.clone();
         let id = info.id.clone();
         del.connect_clicked(move |_| {
@@ -793,6 +803,7 @@ fn fill_download(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindo
         state_path.toast("已保存下载目录");
     });
     let pick = Button::with_label("浏览…");
+    style_capsule(&pick, false);
     let state_pick = state.clone();
     let win_pick = window.clone();
     let path_entry_pick = path_entry.clone();
@@ -864,6 +875,7 @@ fn fill_other(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     setting_toggle(&card, state, "尝试检查更新", |s| &mut s.try_auto_update);
 
     let dislike = Button::with_label("打开不喜欢列表");
+    style_capsule(&dislike, false);
     let state_d = state.clone();
     let win_d = window.clone();
     dislike.connect_clicked(move |_| {
@@ -904,6 +916,7 @@ fn fill_sync(box_: &GtkBox, state: &Arc<AppState>) {
         |s, v| s.sync_client_host = v,
     );
     let pull = Button::with_label("立即从远端拉取");
+    style_capsule(&pull, true);
     let state_p = state.clone();
     pull.connect_clicked(move |_| {
         let host = state_p.settings.lock().sync_client_host.clone();
@@ -1092,6 +1105,7 @@ fn fill_sound(box_: &GtkBox, state: &Arc<AppState>) {
     );
 
     let apply_fx = Button::with_label("应用到正在播放");
+    style_capsule(&apply_fx, true);
     let state_fx = state.clone();
     apply_fx.connect_clicked(move |_| {
         let s = state_fx.settings.lock().clone();
@@ -1220,8 +1234,17 @@ fn setting_action_grid(parent: &GtkBox, buttons: Vec<Button>) {
 
 fn action_btn(label: &str, on_click: impl Fn() + 'static) -> Button {
     let btn = Button::with_label(label);
+    style_capsule(&btn, false);
     btn.connect_clicked(move |_| on_click());
     btn
+}
+
+fn style_capsule(btn: &Button, soft: bool) {
+    btn.add_css_class(if soft {
+        "lx-pill-soft"
+    } else {
+        "lx-pill-white"
+    });
 }
 
 struct SettingRow {
@@ -1288,15 +1311,63 @@ fn setting_choice(
     set: impl Fn(&mut crate::core::settings::Settings, String) + 'static,
 ) {
     let row = setting_row(box_, label);
-    let labels: Vec<&str> = options.iter().map(|(_, l)| *l).collect();
     let values: Vec<String> = options.iter().map(|(v, _)| (*v).to_string()).collect();
     let current = get(&state.settings.lock());
     let selected = values
         .iter()
         .position(|v| v == &current)
-        .unwrap_or(0) as u32;
+        .unwrap_or(0);
+    let get = Rc::new(get);
+    let set = Rc::new(set);
+
+    // Short enums → capsule segment (unified with the rest of settings chrome).
+    // Longer lists keep a styled DropDown so the row stays compact.
+    if options.len() <= 5 {
+        let bar = GtkBox::new(Orientation::Horizontal, 2);
+        bar.add_css_class("lx-segmented");
+        bar.add_css_class("lx-setting-segment");
+        bar.set_valign(Align::Center);
+        bar.set_halign(Align::End);
+        let buttons: Rc<RefCell<Vec<Button>>> = Rc::new(RefCell::new(Vec::new()));
+        for (idx, (_, text)) in options.iter().enumerate() {
+            let btn = Button::with_label(*text);
+            btn.set_has_frame(false);
+            if idx == selected {
+                btn.add_css_class("active");
+            }
+            let state_c = state.clone();
+            let values_c = values.clone();
+            let buttons_c = buttons.clone();
+            let get_c = get.clone();
+            let set_c = set.clone();
+            btn.connect_clicked(move |_| {
+                let Some(value) = values_c.get(idx) else {
+                    return;
+                };
+                if get_c(&state_c.settings.lock()) == *value {
+                    return;
+                }
+                set_c(&mut state_c.settings.lock(), value.clone());
+                state_c.persist();
+                for (i, b) in buttons_c.borrow().iter().enumerate() {
+                    if i == idx {
+                        b.add_css_class("active");
+                    } else {
+                        b.remove_css_class("active");
+                    }
+                }
+            });
+            buttons.borrow_mut().push(btn.clone());
+            bar.append(&btn);
+        }
+        row.controls.append(&bar);
+        return;
+    }
+
+    let labels: Vec<&str> = options.iter().map(|(_, l)| *l).collect();
     let dropdown = DropDown::from_strings(&labels);
-    dropdown.set_selected(selected);
+    dropdown.add_css_class("lx-setting-dropdown");
+    dropdown.set_selected(selected as u32);
     dropdown.set_valign(Align::Center);
     dropdown.set_halign(Align::End);
     let state_c = state.clone();
