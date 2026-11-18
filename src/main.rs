@@ -11,24 +11,8 @@ use gtk::prelude::*;
 use std::sync::{Arc, Mutex};
 
 fn main() -> anyhow::Result<()> {
-    // Must happen before GTK/GIO init so portable schemas and loaders resolve.
+    // Must happen before any GTK/GIO init so portable schemas and loaders resolve.
     core::paths::prepare_runtime_env();
-    gtk::init().map_err(|e| {
-        anyhow::anyhow!(
-            "无法初始化 GTK4：{e}\n请在图形桌面会话中运行，并确认已安装 GTK4 运行库（libgtk-4）。"
-        )
-    })?;
-    ui::icon::install();
-    gtk::glib::ThreadPool::set_max_unused_threads(Some(2));
-    gtk::glib::ThreadPool::set_max_idle_time(2_000);
-    if std::env::var("GSK_RENDERER")
-        .unwrap_or_default()
-        .eq_ignore_ascii_case("cairo")
-    {
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_gtk_enable_animations(false);
-        }
-    }
 
     let state = core::state::AppState::new()?;
     core::scheme::apply_startup_args(&state);
@@ -40,10 +24,26 @@ fn main() -> anyhow::Result<()> {
 
     // NON_UNIQUE avoids D-Bus single-instance register timeouts when a previous
     // process is hung / zombie, or the session bus is slow / broken.
+    // Application::run initializes GTK once — do not also call gtk::init().
     let app = gtk::Application::builder()
         .application_id("org.lxmusic.gtk")
         .flags(ApplicationFlags::NON_UNIQUE)
         .build();
+
+    app.connect_startup(|_| {
+        ui::icon::install();
+        gtk::glib::ThreadPool::set_max_unused_threads(Some(2));
+        gtk::glib::ThreadPool::set_max_idle_time(2_000);
+        if std::env::var("GSK_RENDERER")
+            .unwrap_or_default()
+            .eq_ignore_ascii_case("cairo")
+        {
+            if let Some(settings) = gtk::Settings::default() {
+                settings.set_gtk_enable_animations(false);
+            }
+        }
+    });
+
     let state_ui = state.clone();
     let openapi_ui = openapi_slot.clone();
     let sync_ui = sync_slot.clone();
@@ -79,6 +79,7 @@ fn main() -> anyhow::Result<()> {
             }
             if settings.sync_enable && settings.sync_mode == "server" {
                 let port = settings.sync_server_port.parse().unwrap_or(23332);
+                // false → 127.0.0.1 only; LAN bind requires an explicit setting.
                 let sync = services::sync::SyncService::spawn_server(state.db.clone(), port, false);
                 *sync_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(sync);
             }
@@ -99,6 +100,5 @@ fn main() -> anyhow::Result<()> {
     if let Some(sync) = sync_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
         sync.stop();
     }
-    state.persist_now();
     Ok(())
 }

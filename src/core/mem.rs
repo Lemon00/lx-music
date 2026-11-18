@@ -19,8 +19,11 @@ pub const BOARD_CACHE_TTL: Duration = Duration::from_secs(300);
 pub const SEARCH_PARALLEL: usize = 2;
 
 /// Fixed pool size for non-urgent background IO (cover download, …).
-/// Page fetches use dedicated threads via `spawn_urgent`, not this pool.
 pub const WORKER_POOL_SIZE: usize = 4;
+
+/// Fixed pool for UI-critical page/search/lyric fetches (`spawn_urgent`).
+/// Caps short-lived OS threads that used to spawn unbounded.
+pub const FETCH_POOL_SIZE: usize = 8;
 
 /// Ask glibc to return unused heap pages after dropping large buffers.
 /// Other allocators ignore this. Debounced so list refreshes don't spike CPU.

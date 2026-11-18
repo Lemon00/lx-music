@@ -6,8 +6,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiWake {
     Page,
-    /// State changed; refresh the visible page without rebuilding the stack.
+    /// User-visible list / library mutations — refresh the current page.
     Data,
+    /// Download-list only; ignored unless the Download page is visible.
+    Download,
     Toast,
     Search,
     Lyric,
@@ -21,10 +23,12 @@ const BIT_DATA: u8 = 1;
 const BIT_SEARCH: u8 = 2;
 const BIT_LYRIC: u8 = 4;
 const BIT_SETTINGS: u8 = 8;
+const BIT_DOWNLOAD: u8 = 16;
 
 fn coalesce_bit(ev: UiWake) -> Option<u8> {
     match ev {
         UiWake::Data => Some(BIT_DATA),
+        UiWake::Download => Some(BIT_DOWNLOAD),
         UiWake::Search => Some(BIT_SEARCH),
         UiWake::Lyric => Some(BIT_LYRIC),
         UiWake::Settings => Some(BIT_SETTINGS),

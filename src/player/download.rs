@@ -11,7 +11,6 @@ use lofty::tag::{ItemKey, ItemValue, Tag, TagItem};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use crate::ui::bus::UiWake;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -58,8 +57,8 @@ impl DownloadWorker {
                 };
                 task.status = DownloadStatus::Run;
                 task.status_text = "下载中".into();
+                // save_download emits UiWake::Download (page-scoped); no extra Data wake.
                 let _ = db.save_download(&task);
-                crate::ui::bus::emit(UiWake::Data);
                 match run_one(&db, &sources, &mut task) {
                     Ok(()) => {
                         let paused =
@@ -78,7 +77,6 @@ impl DownloadWorker {
                     }
                 }
                 let _ = db.save_download(&task);
-                crate::ui::bus::emit(UiWake::Data);
             })
             .ok();
         Self { stop }

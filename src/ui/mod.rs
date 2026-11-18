@@ -75,6 +75,12 @@ impl MainUi {
         match ev {
             UiWake::Page => self.show_current_page(),
             UiWake::Data => self.refresh_visible(),
+            UiWake::Download => {
+                self.refresh_download_badge();
+                if *self.state.page.lock() == Page::Download {
+                    self.refresh_visible();
+                }
+            }
             UiWake::Toast => {
                 let msg = self.state.toast.lock().clone();
                 if msg.is_empty() {
@@ -106,6 +112,18 @@ impl MainUi {
         }
         if let Some(refresh) = self.search_refresh.borrow().clone() {
             refresh();
+        }
+    }
+
+    fn refresh_download_badge(&self) {
+        let count = pending_download_count(&self.state);
+        for (page, btn) in self.nav_buttons.borrow().iter() {
+            if *page != Page::Download {
+                continue;
+            }
+            if let Some(badge) = named_widget::<Label>(btn, "nav-badge") {
+                badge.set_text(&count.to_string());
+            }
         }
     }
 
@@ -190,8 +208,7 @@ fn spawn_fetch<T: Send + 'static>(
 ) {
     let gen = gen.clone();
     let pending = pending.clone();
-    // Dedicated thread: must not share the cover/background pool or page
-    // switches queue behind in-flight pic downloads.
+    // Fetch pool (not the cover pool): page switches stay ahead of pic downloads.
     crate::core::worker::spawn_urgent(move || {
         let data = work();
         if gen.load(Ordering::Relaxed) != my_gen {
@@ -753,18 +770,7 @@ fn build_sidebar(state: &Arc<AppState>) -> (GtkBox, Rc<RefCell<Vec<(Page, Button
 }
 
 fn pending_download_count(state: &Arc<AppState>) -> usize {
-    state
-        .db
-        .downloads()
-        .iter()
-        .filter(|t| {
-            matches!(
-                t.status,
-                crate::core::models::DownloadStatus::Waiting
-                    | crate::core::models::DownloadStatus::Run
-            )
-        })
-        .count()
+    state.db.pending_download_count()
 }
 
 fn build_toolbar(state: &Arc<AppState>) -> (GtkBox, Entry) {
@@ -3118,7 +3124,7 @@ fn build_download_page(state: &Arc<AppState>) -> GtkBox {
             &dl_gen,
             my_gen,
             &dl_pending,
-            UiWake::Data,
+            UiWake::Download,
             move || (tab, revision, state_w.db.downloads()),
         );
     });

@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub struct Db {
+    /// Writer connection (schema + mutations).
     conn: Mutex<Connection>,
+    /// Separate reader so list refreshes are not blocked by a long write under WAL.
+    reader: Mutex<Connection>,
     /// Bumped on any mutating write so the UI can skip reloading large lists.
     revision: AtomicU64,
     dislikes: Mutex<Option<Vec<String>>>,
@@ -19,14 +22,20 @@ impl Db {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)?;
-        conn.execute_batch(
-            "
+        let open_pragmas = "
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
             PRAGMA cache_size = -1024;
             PRAGMA mmap_size = 0;
             PRAGMA temp_store = FILE;
+            PRAGMA synchronous = NORMAL;
+        ";
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(open_pragmas)?;
+        let reader = Connection::open(&path)?;
+        reader.execute_batch(open_pragmas)?;
+        conn.execute_batch(
+            "
             CREATE TABLE IF NOT EXISTS my_list (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -92,6 +101,7 @@ impl Db {
         let _ = conn.execute("ALTER TABLE my_list_music_info ADD COLUMN meta TEXT", []);
         let db = Self {
             conn: Mutex::new(conn),
+            reader: Mutex::new(reader),
             revision: AtomicU64::new(1),
             dislikes: Mutex::new(None),
         };
@@ -103,9 +113,16 @@ impl Db {
         self.revision.load(Ordering::Relaxed)
     }
 
+    /// Library / playlist mutations that the visible page must reload.
     fn bump(&self) {
         self.revision.fetch_add(1, Ordering::Relaxed);
         crate::ui::bus::emit(crate::ui::bus::UiWake::Data);
+    }
+
+    /// Download-list mutations — only the Download page refreshes.
+    fn bump_download(&self) {
+        self.revision.fetch_add(1, Ordering::Relaxed);
+        crate::ui::bus::emit(crate::ui::bus::UiWake::Download);
     }
 
     fn ensure_builtin_lists(&self) -> anyhow::Result<()> {
@@ -126,7 +143,7 @@ impl Db {
     }
 
     pub fn lists(&self) -> anyhow::Result<Vec<Playlist>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, name, source, source_list_id, position FROM my_list ORDER BY position, name",
         )?;
@@ -185,7 +202,7 @@ impl Db {
 
     pub fn list_musics(&self, list_id: &str) -> anyhow::Result<Vec<MusicInfo>> {
         // UI / queue paths do not need SDK meta JSON; playback hydrates via enrich_meta.
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT m.id, m.name, m.singer, m.album, m.source, m.interval, m.duration_ms,
                     m.pic_url, m.file_path, m.song_id, m.qualitys
@@ -261,7 +278,7 @@ impl Db {
 
     /// Non-blocking `has_in_list` for per-frame / per-row UI checks.
     pub fn try_has_in_list(&self, list_id: &str, music_id: &str) -> Option<bool> {
-        let conn = self.conn.try_lock().ok()?;
+        let conn = self.reader.try_lock().ok()?;
         let mut stmt = conn
             .prepare("SELECT 1 FROM my_list_music_info WHERE list_id = ?1 AND id = ?2 LIMIT 1")
             .ok()?;
@@ -272,7 +289,7 @@ impl Db {
     }
 
     pub fn has_in_list(&self, list_id: &str, music_id: &str) -> bool {
-        self.conn
+        self.reader
             .lock()
             .unwrap()
             .query_row(
@@ -284,7 +301,7 @@ impl Db {
     }
 
     pub fn get_music_meta(&self, id: &str) -> Option<serde_json::Value> {
-        self.conn
+        self.reader
             .lock()
             .unwrap()
             .query_row(
@@ -308,7 +325,7 @@ impl Db {
     }
 
     pub fn get_lyric(&self, id: &str) -> Option<LyricInfo> {
-        self.conn
+        self.reader
             .lock()
             .unwrap()
             .query_row(
@@ -337,7 +354,7 @@ impl Db {
     }
 
     pub fn get_url(&self, id: &str) -> Option<String> {
-        self.conn
+        self.reader
             .lock()
             .unwrap()
             .query_row(
@@ -358,7 +375,7 @@ impl Db {
     }
 
     pub fn get_kv(&self, k: &str) -> Option<String> {
-        self.conn
+        self.reader
             .lock()
             .unwrap()
             .query_row("SELECT v FROM kv WHERE k = ?1", params![k], |r| r.get(0))
@@ -379,7 +396,7 @@ impl Db {
     /// Non-blocking: returns `None` while another thread holds the connection
     /// instead of stalling the GTK main loop.
     pub fn try_history(&self, limit: usize) -> Option<Vec<String>> {
-        let conn = self.conn.try_lock().ok()?;
+        let conn = self.reader.try_lock().ok()?;
         let mut stmt = conn
             .prepare("SELECT keyword FROM search_history ORDER BY ts DESC LIMIT ?1")
             .ok()?;
@@ -404,7 +421,7 @@ impl Db {
         if let Some(cached) = self.dislikes.lock().unwrap().as_ref() {
             return cached.clone();
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader.lock().unwrap();
         let mut stmt = match conn.prepare("SELECT rule FROM dislike ORDER BY rule") {
             Ok(s) => s,
             Err(_) => return Vec::new(),
@@ -481,23 +498,29 @@ impl Db {
                 serde_json::to_string(&task.music)?
             ],
         )?;
-        self.bump();
+        self.bump_download();
         Ok(())
     }
 
     /// Cheap busy check for startup: no `music_json` deserialize.
     pub fn has_pending_downloads(&self) -> bool {
-        let conn = self.conn.lock().unwrap();
+        self.pending_download_count() > 0
+    }
+
+    /// Sidebar badge / wake path — COUNT only, never touches `music_json`.
+    pub fn pending_download_count(&self) -> usize {
+        let conn = self.reader.lock().unwrap();
         conn.query_row(
-            "SELECT 1 FROM download_list WHERE status IN ('Waiting', 'Run') LIMIT 1",
+            "SELECT COUNT(*) FROM download_list WHERE status IN ('Waiting', 'Run')",
             [],
-            |_| Ok(()),
+            |row| row.get::<_, i64>(0),
         )
-        .is_ok()
+        .map(|n| n as usize)
+        .unwrap_or(0)
     }
 
     pub fn download_status(&self, id: &str) -> Option<DownloadStatus> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader.lock().unwrap();
         conn.query_row(
             "SELECT status FROM download_list WHERE id = ?1",
             params![id],
@@ -516,7 +539,7 @@ impl Db {
     }
 
     pub fn downloads(&self) -> Vec<DownloadTask> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader.lock().unwrap();
         let mut stmt = match conn.prepare(
             "SELECT id, status, status_text, downloaded, total, quality, save_path, music_json FROM download_list",
         ) {
@@ -554,7 +577,7 @@ impl Db {
             .lock()
             .unwrap()
             .execute("DELETE FROM download_list WHERE id = ?1", params![id]);
-        self.bump();
+        self.bump_download();
     }
 
     pub fn set_download_status(&self, id: &str, status: DownloadStatus, text: &str) {
@@ -562,7 +585,7 @@ impl Db {
             "UPDATE download_list SET status = ?1, status_text = ?2 WHERE id = ?3",
             params![format!("{:?}", status), text, id],
         );
-        self.bump();
+        self.bump_download();
     }
 
     pub fn export_lists_json(&self) -> anyhow::Result<String> {

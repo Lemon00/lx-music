@@ -82,27 +82,27 @@ impl Theme {
         let fs_heading = soft_px(22.0, size, TYPE_BOOST);
 
         // ---------------------------------------------------------------- colours
-        // Cupertino greys for the iOS / Liquid Glass mock-ups.
+        // Light tokens follow AGENTS.md 苍岭绿; dark stays Cupertino night.
         let (app, chrome, sidebar, main, border, divider) = if dark {
             ("#161618", "#1c1c1e", "#121214", "#161618", "#2c2c2e", "#242426")
         } else {
-            ("#f2f2f7", "#f2f2f7", "#f8f8fa", "#ffffff", "#e5e5ea", "#e5e5ea")
+            ("#f1f4f8", "#f1f4f8", "#ffffff", "#f1f4f8", "#dfe4ea", "#dfe4ea")
         };
 
-        let panel = if dark { "#242426" } else { "#f2f2f7" };
-        let muted = "#8e8e93";
-        let subtle = if dark { "#636366" } else { "#a1a1aa" };
-        let nav_fg = if dark { "#aeaeb2" } else { "#48484a" };
-        let section_fg = if dark { "#636366" } else { "#8e8e93" };
-        let chip_bg = if dark { "#242426" } else { "#e5e5ea" };
+        let panel = if dark { "#242426" } else { "#ffffff" };
+        let muted = if dark { "#8e8e93" } else { "#64748b" };
+        let subtle = if dark { "#636366" } else { "#94a3b8" };
+        let nav_fg = if dark { "#aeaeb2" } else { "#64748b" };
+        let section_fg = if dark { "#636366" } else { "#64748b" };
+        let chip_bg = if dark { "#242426" } else { "#f1f4f8" };
         let chip_fg = nav_fg;
         let chip_bar_bg = chip_bg;
-        let search_bg = if dark { "#2c2c2e" } else { "#e5e5ea" };
-        let icon_btn = if dark { "#2c2c2e" } else { "#f2f2f7" };
+        let search_bg = if dark { "#2c2c2e" } else { "#f1f4f8" };
+        let icon_btn = if dark { "#2c2c2e" } else { "#f1f4f8" };
         let (badge_bg, badge_fg) = if dark {
             ("#2c2c2e", "#aeaeb2")
         } else {
-            ("#f2f2f7", "#48484a")
+            ("#dcfce7", "#15803d")
         };
         let alpha = |a: f32| {
             format!(
@@ -122,7 +122,7 @@ impl Theme {
         let row_active = alpha(0.08);
         let nav_active = if dark { alpha(0.15) } else { alpha(0.14) };
         let hover = if dark { "rgba(255,255,255,0.06)" } else { "rgba(0,0,0,0.035)" };
-        let row_cover_bg = if dark { "#1c1c1e" } else { "#f2f2f7" };
+        let row_cover_bg = if dark { "#1c1c1e" } else { "#f1f4f8" };
         let title_active_fg = p.clone();
         let nav_active_fg = p.clone();
         let (badge_active_bg, badge_active_fg) = (badge_bg.to_string(), badge_fg.to_string());
@@ -130,7 +130,7 @@ impl Theme {
         let (lyric_bg, lyric_fg) = (alpha(0.12), p.clone());
         let play_fg = "#ffffff";
         let heart_fg = p.as_str();
-        let progress_track = if dark { "#3a3a3c" } else { "#e5e5ea" };
+        let progress_track = if dark { "#3a3a3c" } else { "#dfe4ea" };
         let (dock_bg, dock_border, dock_shadow) = if dark {
             (
                 "linear-gradient(to bottom, #242426, #1c1c1e)",
@@ -152,10 +152,10 @@ impl Theme {
         let (mh_nav, r_nav, pad_nav, gap_nav) =
             (space(34.0), space(8.0), format!("0 {}", space(12.0)), space(2.0));
         let mh_header = space(52.0);
-        // GTK's CSS min-width/min-height describe the *content* box, so paddings are
-        // subtracted here to land on the mock-up's outer dimensions.
-        let w_sidebar = space(166.0);
-        let pad_side = format!("{} {}", space(12.0), space(12.0));
+        // Sidebar outer width is locked at 200px in Rust; keep CSS padding L/R at 0
+        // so the content box is not squeezed below the AGENTS.md budget.
+        let w_sidebar = space(200.0);
+        let pad_side = format!("{} 0", space(12.0));
         let (w_search, mh_search, pad_search, r_search) =
             (space(328.0), space(32.0), space(16.0), space(16.0));
         let (mh_chip, r_chip, pad_chip) = (space(26.0), space(6.0), space(10.0));
@@ -191,7 +191,7 @@ impl Theme {
         let (sz_ctrl_sm, w_lyric_btn, mh_lyric_btn, r_lyric_btn) =
             (space(30.0), space(30.0), space(30.0), space(15.0));
         let lyric_btn_bg = alpha(0.16);
-        let cover_dot = if dark { "#2c2c2e" } else { "#e5e5ea" };
+        let cover_dot = if dark { "#2c2c2e" } else { "#dfe4ea" };
         let badge_h = space(14.0);
         let (mh_lyric, r_lyric) = (space(36.0), space(18.0));
         // The dock artwork is bigger than the list artwork.
@@ -245,19 +245,19 @@ impl Theme {
         } else {
             IOS_SPEC
                 .replace("@P@", &p)
-                .replace("@BORDER@", "#e2e8f0")
-                .replace("@CANVAS@", "#f8fafc")
+                .replace("@BORDER@", "#dfe4ea")
+                .replace("@CANVAS@", "#f1f4f8")
                 .replace("@CARD@", "#ffffff")
-                .replace("@SIDEBARBG@", "#fcfcfd")
+                .replace("@SIDEBARBG@", "#ffffff")
                 .replace("@HEADERBG@", "#ffffff")
-                .replace("@SOFT@", "#e8f5e9")
+                .replace("@SOFT@", "#dcfce7")
                 .replace("@SOFTBORDER@", "#bbf7d0")
                 .replace("@FONT@", &font)
                 .replace("@SUBTLE@", "#94a3b8")
                 .replace("@MUTED@", "#64748b")
-                .replace("@NAVFG@", "#475569")
-                .replace("@SEARCHBG@", "#f1f5f9")
-                .replace("@ICONBTN@", "#f1f5f9")
+                .replace("@NAVFG@", "#64748b")
+                .replace("@SEARCHBG@", "#f1f4f8")
+                .replace("@ICONBTN@", "#f1f4f8")
         };
         // The spec layer hard-codes the mock-up's pixel type sizes; scale them with
         // the same factor the generated layer uses so one knob resizes everything.
@@ -758,10 +758,9 @@ scrolledwindow > viewport {{
 .lx-action-capsule menubutton.lx-row-more,
 .lx-action-capsule menubutton.lx-row-more > button,
 .lx-action-capsule button.lx-btn-icon {{
+  /* GTK4 has no max-width; Rust set_size_request(30,30) locks the size. */
   min-width: 30px;
   min-height: 30px;
-  max-width: 30px;
-  max-height: 30px;
   border-radius: 999px;
   background: transparent;
   border: none;
@@ -841,8 +840,8 @@ scrolledwindow.lx-setting-nav-scroll > viewport,
   color: {font};
 }}
 .lx-setting-nav-scroll {{
+  /* GTK4 ignores max-width; Rust set_size_request(172,-1) caps the rail. */
   min-width: 172px;
-  max-width: 172px;
   border: 1px solid {border};
   border-radius: 18px;
   box-shadow: 0 2px 4px rgba(15, 23, 42, 0.05);
@@ -1639,6 +1638,7 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
 .lx-sidebar {
   background: @SIDEBARBG@;
   min-width: 200px;
+  /* L/R padding stays 0 so the 200px size_request is the full rail width. */
   padding: 24px 0 12px 0;
   border-right: 1px solid @BORDER@;
 }
@@ -1702,7 +1702,7 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
   color: #94a3b8;
 }
 .lx-table-head {
-  background: #f8fafc;
+  background: #f1f4f8;
   border-radius: 8px;
   min-height: 32px;
   padding: 0;
@@ -1723,7 +1723,7 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
   margin-bottom: 4px;
 }
 .lx-row:hover {
-  background: #f8fafc;
+  background: #f1f4f8;
   border-color: @BORDER@;
 }
 .lx-row.active {
@@ -1816,8 +1816,6 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
 .lx-action-capsule menubutton.lx-row-more > button {
   min-width: 30px;
   min-height: 30px;
-  max-width: 30px;
-  max-height: 30px;
   padding: 0;
   margin: 0;
   border: none;
@@ -1941,7 +1939,7 @@ button.lx-pill-white:hover { border-color: @P@; color: @P@; background: #ffffff;
 }
 .lx-segmented menubutton button { padding: 0 10px; color: @MUTED@; }
 .lx-setting-segment {
-  background: #f8fafc;
+  background: #f1f4f8;
   border: 1px solid @BORDER@;
   border-radius: 999px;
   padding: 3px;
@@ -2180,7 +2178,6 @@ button.lx-btn-play-pill:hover { background: @P@; color: #ffffff; }
 scrolledwindow.lx-setting-nav-scroll,
 .lx-setting-nav-scroll {
   min-width: 172px;
-  max-width: 172px;
   border: 1px solid @BORDER@;
   border-radius: 18px;
   background: @CARD@;
@@ -2267,7 +2264,7 @@ button.lx-setting-theme {
   min-height: 40px;
   border-radius: 14px;
   border: 1px solid @BORDER@;
-  background: #f8fafc;
+  background: #f1f4f8;
   font-size: 12.5px;
   font-weight: 600;
   color: @NAVFG@;
@@ -2290,7 +2287,7 @@ switch {
   border-radius: 999px;
   min-width: 44px;
   min-height: 26px;
-  background: #e2e8f0;
+  background: #dfe4ea;
   border: none;
   box-shadow: none;
 }
@@ -2308,7 +2305,7 @@ switch slider {
 scale trough {
   min-height: 6px;
   border-radius: 999px;
-  background: #e2e8f0;
+  background: #dfe4ea;
 }
 scale highlight {
   border-radius: 999px;
@@ -2357,7 +2354,7 @@ button.lx-dock-ctrl {
   padding: 0;
   border: none;
   border-radius: 999px;
-  background: #f8fafc;
+  background: #f1f4f8;
   color: #334155;
   box-shadow: none;
 }
@@ -2386,7 +2383,7 @@ menubutton.lx-dock-ctrl {
   padding: 0;
   border: none;
   border-radius: 999px;
-  background: #f8fafc;
+  background: #f1f4f8;
 }
 menubutton.lx-dock-ctrl > button {
   min-width: 0;
@@ -2434,7 +2431,7 @@ button.lx-dock-ctrl > image { -gtk-icon-size: 18px; }
 scale.lx-dock-progress trough {
   min-height: 5px;
   border-radius: 999px;
-  background: #e2e8f0;
+  background: #dfe4ea;
 }
 scale.lx-dock-progress highlight {
   border-radius: 999px;
@@ -2476,8 +2473,6 @@ scale.lx-dock-progress slider {
 .lx-action-capsule button.lx-btn-download {
   min-width: 30px;
   min-height: 30px;
-  max-width: 30px;
-  max-height: 30px;
   padding: 0;
   border: none;
   outline: none;
