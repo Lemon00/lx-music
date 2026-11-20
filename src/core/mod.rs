@@ -1,5 +1,6 @@
 pub mod db;
 pub mod error;
+pub mod http;
 pub mod mem;
 pub mod models;
 pub mod paths;

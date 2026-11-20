@@ -75,6 +75,12 @@ fn main() -> anyhow::Result<()> {
                     settings.open_api_port,
                     settings.open_api_bind_lan,
                 );
+                if api.bind_failed() {
+                    state.toast(format!(
+                        "本地接口端口 {} 绑定失败，请检查端口占用",
+                        settings.open_api_port
+                    ));
+                }
                 *openapi_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(api);
             }
             if settings.sync_enable && settings.sync_mode == "server" {
@@ -89,6 +95,9 @@ fn main() -> anyhow::Result<()> {
         });
     });
     app.run();
+    // The last settings write is debounced by 400 ms; flush it before exit so
+    // the final toggle is not lost.
+    state.persist_now();
     state.stop_download_worker();
     if let Some(api) = openapi_slot
         .lock()

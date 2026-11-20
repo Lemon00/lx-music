@@ -368,7 +368,7 @@ impl SourceHub {
         if apis.len() >= 20 {
             anyhow::bail!("最多导入 20 个自定义源");
         }
-        let info = if has_script_extension(filename) || looks_like_js_user_api(raw) {
+        let mut info = if has_script_extension(filename) || looks_like_js_user_api(raw) {
             install_js_user_api(raw, &apis)?
         } else {
             parse_user_api(raw)?
@@ -377,6 +377,13 @@ impl SourceHub {
             .iter_mut()
             .find(|a| a.id == info.id || (!info.endpoint.is_empty() && a.endpoint == info.endpoint))
         {
+            // Re-saving the same endpoint must keep its id: the enable button
+            // and the `api_source` kv hold that id, so a fresh UUID used to
+            // make activation fail silently. JS scripts keep their own id
+            // because the installed script path is derived from it.
+            if !info.is_js() {
+                info.id = existing.id.clone();
+            }
             *existing = info.clone();
         } else {
             apis.push(info.clone());

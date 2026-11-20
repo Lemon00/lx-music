@@ -7,74 +7,94 @@ use tiny_http::{Header, Response, Server};
 
 pub struct OpenApi {
     stop: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
 }
 
 impl OpenApi {
     pub fn spawn(player: Arc<Player>, port: u16, bind_lan: bool) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let bind = if bind_lan { "0.0.0.0" } else { "127.0.0.1" };
         let addr = format!("{bind}:{port}");
-        thread::Builder::new()
+        // Bind synchronously so a port conflict is visible to the caller
+        // instead of silently ending the thread.
+        let server = match Server::http(&addr) {
+            Ok(server) => server,
+            Err(e) => {
+                eprintln!("openapi: cannot bind {addr}: {e}");
+                failed.store(true, Ordering::Relaxed);
+                return Self { stop, failed };
+            }
+        };
+        let _ = thread::Builder::new()
             .name("lx-openapi".into())
             .stack_size(crate::core::mem::WORKER_STACK)
             .spawn(move || {
-            let Ok(server) = Server::http(&addr) else {
-                return;
-            };
-            while !flag.load(Ordering::Relaxed) {
-                let Ok(Some(req)) = server.try_recv() else {
-                    thread::sleep(std::time::Duration::from_millis(80));
-                    continue;
-                };
-                let (path, query) = split_url(req.url());
-                let body = match path.as_str() {
-                    "/status" | "/api/status" => status_json(&player),
-                    "/lyric" | "/api/lyric" => lyric_json(&player),
-                    "/queue" | "/api/queue" => queue_json(&player),
-                    "/play" | "/api/play" => {
-                        player.resume();
-                        status_json(&player)
-                    }
-                    "/pause" | "/api/pause" => {
-                        player.pause();
-                        status_json(&player)
-                    }
-                    "/toggle" | "/api/toggle" => {
-                        player.toggle();
-                        status_json(&player)
-                    }
-                    "/next" | "/api/next" => {
-                        player.next();
-                        status_json(&player)
-                    }
-                    "/prev" | "/api/prev" => {
-                        player.prev();
-                        status_json(&player)
-                    }
-                    "/volume" | "/api/volume" => {
-                        if let Some(value) = query.get("value").and_then(|v| v.parse::<f32>().ok()) {
-                            player.set_volume(if value > 1.0 { value / 100.0 } else { value });
+                while !flag.load(Ordering::Relaxed) {
+                    let Ok(Some(req)) = server.try_recv() else {
+                        thread::sleep(std::time::Duration::from_millis(80));
+                        continue;
+                    };
+                    let (path, query) = split_url(req.url());
+                    let (code, body) = if req.method() != &tiny_http::Method::Get {
+                        (405, serde_json::json!({"ok": false, "error": "method not allowed"}).to_string())
+                    } else {
+                        match path.as_str() {
+                            "/status" | "/api/status" => (200, status_json(&player)),
+                            "/lyric" | "/api/lyric" => (200, lyric_json(&player)),
+                            "/queue" | "/api/queue" => (200, queue_json(&player)),
+                            "/play" | "/api/play" => {
+                                player.resume();
+                                (200, status_json(&player))
+                            }
+                            "/pause" | "/api/pause" => {
+                                player.pause();
+                                (200, status_json(&player))
+                            }
+                            "/toggle" | "/api/toggle" => {
+                                player.toggle();
+                                (200, status_json(&player))
+                            }
+                            "/next" | "/api/next" => {
+                                player.next();
+                                (200, status_json(&player))
+                            }
+                            "/prev" | "/api/prev" => {
+                                player.prev();
+                                (200, status_json(&player))
+                            }
+                            "/volume" | "/api/volume" => {
+                                if let Some(value) =
+                                    query.get("value").and_then(|v| v.parse::<f32>().ok())
+                                {
+                                    player.set_volume(if value > 1.0 { value / 100.0 } else { value });
+                                }
+                                (200, status_json(&player))
+                            }
+                            _ => (
+                                404,
+                                serde_json::json!({"ok": false, "error": "not found"}).to_string(),
+                            ),
                         }
-                        status_json(&player)
-                    }
-                    _ => serde_json::json!({
-                        "ok": true,
-                        "endpoints": [
-                            "/status", "/lyric", "/queue", "/play", "/pause",
-                            "/toggle", "/next", "/prev", "/volume?value=0.5"
-                        ]
-                    })
-                    .to_string(),
-                };
-                let header = Header::from_bytes(b"Content-Type", b"application/json; charset=utf-8")
-                    .unwrap();
-                let cors = Header::from_bytes(b"Access-Control-Allow-Origin", b"*").unwrap();
-                let _ = req.respond(Response::from_string(body).with_header(header).with_header(cors));
-            }
-        })
-        .ok();
-        Self { stop }
+                    };
+                    let header =
+                        Header::from_bytes(b"Content-Type", b"application/json; charset=utf-8")
+                            .unwrap();
+                    // No wildcard CORS header: an unrelated web page must not
+                    // be able to read player state or drive playback.
+                    let _ = req.respond(
+                        Response::from_string(body)
+                            .with_status_code(tiny_http::StatusCode(code))
+                            .with_header(header),
+                    );
+                }
+            });
+        Self { stop, failed }
+    }
+
+    pub fn bind_failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
     }
 
     pub fn stop(&self) {

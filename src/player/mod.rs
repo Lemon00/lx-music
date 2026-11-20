@@ -3,7 +3,7 @@ pub mod sound_effect;
 
 use crate::core::db::Db;
 use crate::source::lyric::active_lines;
-use crate::core::models::{LyricInfo, LyricLine, MusicInfo, PlayMode, Source as MusicSource, LIST_DEFAULT, LIST_TEMP};
+use crate::core::models::{LyricInfo, LyricLine, MusicInfo, PlayMode, Quality, Source as MusicSource, LIST_DEFAULT, LIST_TEMP};
 use crate::core::paths::cache_dir;
 use crate::player::sound_effect::{apply_fx, SharedFx};
 use crate::source::SourceHub;
@@ -28,6 +28,9 @@ enum AudioCmd {
         path: String,
         volume: f32,
         speed: f32,
+        /// One-shot result channel: the audio thread confirms that the device,
+        /// file and decoder were really opened (or reports why they were not).
+        reply: StdSender<std::result::Result<(), String>>,
     },
     Pause,
     Resume,
@@ -101,7 +104,15 @@ pub struct Player {
     meta_cache: Mutex<HashMap<String, serde_json::Value>>,
     /// Bumped on each `load`/`stop` so stale URL resolves are ignored.
     load_gen: AtomicU64,
+    /// Failure reason handed to the existing 500 ms tick, which owns the
+    /// error state and the auto-skip decision. No new timer/thread is added.
+    load_error: Mutex<Option<String>>,
+    /// Stops an endless skip loop when every track in the queue fails.
+    consecutive_errors: AtomicU64,
 }
+
+/// How many consecutive load failures may auto-skip before we give up.
+const MAX_CONSECUTIVE_ERRORS: u64 = 3;
 
 const META_CACHE_MAX: usize = 96;
 const MAX_PLAYED: usize = 128;
@@ -147,6 +158,8 @@ impl Player {
             list_add_to_top: AtomicBool::new(true),
             meta_cache: Mutex::new(HashMap::new()),
             load_gen: AtomicU64::new(0),
+            load_error: Mutex::new(None),
+            consecutive_errors: AtomicU64::new(0),
         });
         player
     }
@@ -570,7 +583,14 @@ impl Player {
         self.emit(PlayerEvent::Pause);
     }
 
-    pub fn resume(&self) {
+    /// External services (OpenAPI/MPRIS) must use the same entry point as the
+    /// UI: without a loaded decoder, "play" has to reload the current track
+    /// instead of flipping the bar to 播放中 while staying silent.
+    pub fn resume(self: &Arc<Self>) {
+        if !self.loaded.load(Ordering::Relaxed) {
+            self.toggle();
+            return;
+        }
         self.send_audio(AudioCmd::Resume);
         *self.started_at.lock() = Some(Instant::now());
         self.playing.store(true, Ordering::Relaxed);
@@ -648,16 +668,37 @@ impl Player {
         // Resolve + optional cache download off the UI thread — previously
         // blocked GTK for the whole HTTP round-trip (felt like a freeze).
         crate::core::worker::spawn_urgent(move || {
-            let result = resolve_playable(&player.db, &player.sources, &music_r);
+            let path = match resolve_playable(&player.db, &player.sources, &music_r) {
+                Ok(path) => path,
+                Err(e) => {
+                    player.report_load_error(my_gen, e);
+                    return;
+                }
+            };
             if player.load_gen.load(Ordering::Relaxed) != my_gen {
                 return;
             }
-            match result {
-                Ok(path) => {
-                    // Re-read mute/volume/speed here — user may have toggled
-                    // mute while the URL was still resolving.
-                    let volume = player.output_volume();
-                    let speed = player.playback_rate();
+            // Re-read mute/volume/speed here — user may have toggled mute
+            // while the URL was still resolving.
+            let volume = player.output_volume();
+            let speed = player.playback_rate();
+            let (reply_tx, reply_rx) = mpsc::channel();
+            player.send_audio(AudioCmd::Play {
+                path,
+                volume,
+                speed,
+                reply: reply_tx,
+            });
+            // This is a dedicated worker, never the GTK thread: wait for the
+            // audio thread to confirm the device/file/decoder really opened.
+            let outcome = reply_rx
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap_or_else(|_| Err("音频线程未响应".into()));
+            if player.load_gen.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+            match outcome {
+                Ok(()) => {
                     player.ended.store(false, Ordering::Relaxed);
                     player
                         .duration_ms
@@ -666,19 +707,12 @@ impl Player {
                     *player.started_at.lock() = Some(Instant::now());
                     player.loaded.store(true, Ordering::Relaxed);
                     player.playing.store(true, Ordering::Relaxed);
-                    player.send_audio(AudioCmd::Play {
-                        path,
-                        volume,
-                        speed,
-                    });
+                    player.consecutive_errors.store(0, Ordering::Relaxed);
+                    *player.load_error.lock() = None;
                     player.set_status(format!("播放中 · {}", music_r.display_title()));
                     player.emit(PlayerEvent::Play);
                 }
-                Err(e) => {
-                    // Keep the reason on the console too; the dock label elides it.
-                    eprintln!("playback: {e}");
-                    player.set_status(e);
-                }
+                Err(e) => player.report_load_error(my_gen, e),
             }
         });
         // Lyric fetch off the play path so URL resolve isn't blocked by lyric HTTP.
@@ -707,7 +741,41 @@ impl Player {
         self.emit(PlayerEvent::QueueChange);
     }
 
+    /// Publish a real error state for URL, cache, device, file and decoder
+    /// failures alike. The existing 500 ms tick consumes `load_error` and
+    /// decides whether to auto-skip, so no extra timer/thread is introduced.
+    fn report_load_error(&self, my_gen: u64, reason: String) {
+        if self.load_gen.load(Ordering::Relaxed) != my_gen {
+            return;
+        }
+        eprintln!("playback: {reason}");
+        self.loaded.store(false, Ordering::Relaxed);
+        self.playing.store(false, Ordering::Relaxed);
+        self.ended.store(false, Ordering::Relaxed);
+        *self.started_at.lock() = None;
+        self.consecutive_errors.fetch_add(1, Ordering::Relaxed);
+        self.set_status(format!("播放失败: {reason}"));
+        self.emit(PlayerEvent::Stop);
+        self.emit(PlayerEvent::QueueChange);
+        *self.load_error.lock() = Some(reason);
+    }
+
     pub fn maybe_auto_next(self: &Arc<Self>) {
+        let pending_error = self.load_error.lock().take();
+        if let Some(reason) = pending_error {
+            let failures = self.consecutive_errors.load(Ordering::Relaxed);
+            let queue_len = self.queue.lock().len();
+            if self.auto_skip_on_error.load(Ordering::Relaxed)
+                && failures <= MAX_CONSECUTIVE_ERRORS
+                && queue_len > 1
+            {
+                self.next();
+            } else {
+                self.consecutive_errors.store(0, Ordering::Relaxed);
+                self.set_status(format!("播放失败: {reason}（已停止自动跳过）"));
+            }
+            return;
+        }
         if !self.ended.load(Ordering::Relaxed) && !self.playing.load(Ordering::Relaxed) {
             return;
         }
@@ -747,35 +815,51 @@ fn resolve_playable(db: &Db, sources: &SourceHub, music: &MusicInfo) -> std::res
         }
         return Err("本地文件不存在".into());
     }
+    let quality = crate::core::settings::Settings::load().play_quality;
     if let Some(url) = db.get_url(&music.id) {
+        // A file downloaded by the download manager is already local.
         if Path::new(&url).exists() {
             return Ok(url);
         }
         if url.starts_with("http") {
-            return cache_remote(db, &music.id, &url);
+            match cache_remote(music, &url, quality) {
+                Ok(path) => return Ok(path),
+                Err(e) => {
+                    // Expired signature or a transient network error: drop the
+                    // row so the fresh resolve below succeeds on this very play
+                    // instead of retrying the dead link forever.
+                    eprintln!("playback cache: {e}");
+                    db.delete_url(&music.id);
+                }
+            }
         }
     }
     match sources.music_url(music) {
         Ok(url) if !url.is_empty() => {
-            db.save_url(&music.id, &url).ok();
-            if url.starts_with("http") {
-                cache_remote(db, &music.id, &url)
-            } else if Path::new(&url).exists() {
-                Ok(url)
-            } else {
-                Err("源返回的地址无效".into())
+            if Path::new(&url).exists() {
+                db.save_url(&music.id, &url).ok();
+                return Ok(url);
             }
+            if url.starts_with("http") {
+                let path = cache_remote(music, &url, quality)?;
+                // Store the remote URL, not the cache path: a quality switch
+                // must resolve a different cache entry instead of reusing this.
+                db.save_url(&music.id, &url).ok();
+                return Ok(path);
+            }
+            Err("源返回的地址无效".into())
         }
         Ok(_) => Err("未配置可用音源，无法在线播放".into()),
         Err(e) => Err(format!("获取播放地址失败: {e}")),
     }
 }
 
-fn cache_remote(db: &Db, id: &str, url: &str) -> std::result::Result<String, String> {
+fn cache_remote(music: &MusicInfo, url: &str, quality: Quality) -> std::result::Result<String, String> {
     // Music ids come from remote APIs and may carry separators (`tx/0039...`,
     // `kw:1234`). Using them verbatim made `File::create` fail with "file not
     // found" because it pointed at a non-existent subdirectory.
-    let safe_id: String = id
+    let safe_id: String = music
+        .id
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -785,7 +869,9 @@ fn cache_remote(db: &Db, id: &str, url: &str) -> std::result::Result<String, Str
             }
         })
         .collect();
-    let dest = cache_dir().join(format!("{safe_id}.audio"));
+    // Quality belongs in the key: switching 128k -> FLAC must never replay the
+    // cached low-bitrate file.
+    let dest = cache_dir().join(format!("{safe_id}_{}.audio", quality.as_str()));
     if dest.exists() {
         return Ok(dest.to_string_lossy().into());
     }
@@ -793,7 +879,7 @@ fn cache_remote(db: &Db, id: &str, url: &str) -> std::result::Result<String, Str
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("无法创建缓存目录 {}: {e}", parent.display()))?;
     }
-    let mut resp = reqwest::blocking::get(url).map_err(|e| format!("请求音频失败: {e}"))?;
+    let mut resp = crate::core::http::get(url).map_err(|e| format!("请求音频失败: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -821,8 +907,7 @@ fn cache_remote(db: &Db, id: &str, url: &str) -> std::result::Result<String, Str
             }
         }
     }
-    db.save_url(id, &dest.to_string_lossy()).ok();
-    prune_audio_cache();
+    prune_audio_cache(&dest);
     crate::core::mem::trim_rss_now();
     Ok(dest.to_string_lossy().into())
 }
@@ -830,7 +915,7 @@ fn cache_remote(db: &Db, id: &str, url: &str) -> std::result::Result<String, Str
 /// Keep the on-disk audio cache from growing without bound on low-RAM machines.
 const MAX_AUDIO_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 
-fn prune_audio_cache() {
+fn prune_audio_cache(keep: &Path) {
     let dir = cache_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
@@ -838,6 +923,11 @@ fn prune_audio_cache() {
     let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = entries
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+        // Never reap a half-written file or the one we are about to decode.
+        .filter(|e| {
+            e.path().extension().and_then(|s| s.to_str()) != Some("part")
+                && e.path().as_path() != keep
+        })
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
             let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
@@ -1030,6 +1120,7 @@ fn spawn_audio_thread(
                             path,
                             volume,
                             speed,
+                            reply,
                         } => {
                             ended.store(false, Ordering::Relaxed);
                             if let Some(old) = sink.take() {
@@ -1040,39 +1131,48 @@ fn spawn_audio_thread(
                                     Ok(opened) => output = Some(opened),
                                     Err(e) => {
                                         eprintln!("open audio output: {e}");
+                                        let _ = reply.send(Err(format!("音频设备打开失败: {e}")));
                                         continue;
                                     }
                                 }
                             }
                             let Some(out) = output.as_ref() else {
+                                let _ = reply.send(Err("音频输出不可用".into()));
                                 continue;
                             };
-                            if let Ok(file) = File::open(&path) {
-                                if let Ok(decoder) =
-                                    Decoder::new(BufReader::with_capacity(16 * 1024, file))
-                                {
-                                    if let Some(next) = out.attach_sink() {
-                                        next.set_volume(volume);
-                                        next.set_speed(speed);
-                                        let samples = decoder.convert_samples::<f32>();
-                                        // Skip EQ/reverb/spectrum wrappers when
-                                        // every effect is off — they still cost
-                                        // per-sample work and allocate reverb
-                                        // buffers even in the passthrough path.
-                                        if fx.needs_chain() {
-                                            next.append(apply_fx(
-                                                samples,
-                                                fx.clone(),
-                                                spectrum.clone(),
-                                            ));
-                                        } else {
-                                            next.append(samples);
-                                        }
-                                        next.play();
-                                        sink = Some(next);
-                                    }
+                            let file = match File::open(&path) {
+                                Ok(file) => file,
+                                Err(e) => {
+                                    let _ = reply.send(Err(format!("无法打开音频文件: {e}")));
+                                    continue;
                                 }
+                            };
+                            let decoder =
+                                match Decoder::new(BufReader::with_capacity(16 * 1024, file)) {
+                                    Ok(decoder) => decoder,
+                                    Err(e) => {
+                                        let _ = reply.send(Err(format!("解码失败: {e}")));
+                                        continue;
+                                    }
+                                };
+                            let Some(next) = out.attach_sink() else {
+                                let _ = reply.send(Err("无法创建播放通道".into()));
+                                continue;
+                            };
+                            next.set_volume(volume);
+                            next.set_speed(speed);
+                            let samples = decoder.convert_samples::<f32>();
+                            // Skip EQ/reverb/spectrum wrappers when every
+                            // effect is off — they still cost per-sample work
+                            // and allocate reverb buffers in passthrough mode.
+                            if fx.needs_chain() {
+                                next.append(apply_fx(samples, fx.clone(), spectrum.clone()));
+                            } else {
+                                next.append(samples);
                             }
+                            next.play();
+                            sink = Some(next);
+                            let _ = reply.send(Ok(()));
                         }
                         AudioCmd::Pause => {
                             if let Some(s) = sink.as_ref() {

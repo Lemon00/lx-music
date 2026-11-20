@@ -4256,6 +4256,11 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
                 PlayerEvent::Play => start_progress(),
                 PlayerEvent::Pause | PlayerEvent::Stop => stop_progress(),
                 PlayerEvent::TrackEnded => state_tick.player.maybe_auto_next(),
+                // Auto-next, hotkeys, OpenAPI and MPRIS all emit TrackChange;
+                // rebind visible lists so the active-row highlight follows.
+                PlayerEvent::TrackChange(_) => {
+                    crate::ui::bus::emit(crate::ui::bus::UiWake::Data);
+                }
                 _ => {}
             }
             paint();
@@ -4767,10 +4772,8 @@ fn bind_music_row(row: &GtkBox, state: &Arc<AppState>, index: usize, music: &Mus
         }
         None => parts.badge.set_visible(false),
     }
-    let downloaded = matches!(
-        state.db.download_status(&music.id),
-        Some(crate::core::models::DownloadStatus::Completed)
-    );
+    // Download task ids are UUIDs; song rows must query by song id instead.
+    let downloaded = state.db.has_completed_download(&music.id);
     if downloaded {
         parts.download.add_css_class("done");
     } else {
@@ -4858,8 +4861,10 @@ fn pick_local_files(window: &ApplicationWindow, state: Arc<AppState>) {
                 let n = musics.len();
                 let _ = state.db.add_musics(LIST_DEFAULT, &musics, false);
                 state.bump_settings_ui();
-                state.goto_page(Page::List);
+                // The page wake is dispatched synchronously, so the target
+                // list must be set before goto_page reads it.
                 *state.current_list_id.lock() = LIST_DEFAULT.into();
+                state.goto_page(Page::List);
                 state.toast(format!("已导入 {n} 首到试听列表"));
             }
             Err(e) => {

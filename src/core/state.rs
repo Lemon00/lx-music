@@ -6,6 +6,8 @@ use crate::core::settings::Settings;
 use crate::source::SourceHub;
 use crate::ui::bus::UiWake;
 use parking_lot::Mutex;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -124,9 +126,11 @@ impl AppState {
 
     pub fn set_custom_source(&self, endpoint: &str) -> anyhow::Result<String> {
         let normalized = normalize_endpoint(endpoint);
+        let previous = self.settings.lock().custom_source_endpoint.clone();
         self.sources.set_endpoint(&normalized)?;
         self.settings.lock().custom_source_endpoint = normalized.clone();
-        if !normalized.is_empty() {
+        // Saving an unchanged endpoint must not re-import and churn the id.
+        if !normalized.is_empty() && normalized != previous {
             let _ = self.sources.import_user_api(&normalized, None);
         }
         self.persist();
@@ -184,6 +188,30 @@ impl AppState {
         self.flush_settings();
     }
 
+    /// Apply an imported settings snapshot to every runtime module before
+    /// saving it. Using `persist()` here would let its debounced flush put
+    /// stale Player/UI values back over the imported ones.
+    pub fn apply_settings(&self, settings: Settings) {
+        self.player.set_volume(settings.volume);
+        self.player.set_playback_rate(settings.playback_rate);
+        self.player.set_mode(settings.play_mode);
+        if self.player.is_muted() != settings.is_mute {
+            self.player.toggle_mute();
+        }
+        self.player
+            .set_list_add_to_top(settings.list_add_location == "top");
+        *self.current_list_id.lock() = settings.last_list_id.clone();
+        *self.search_source.lock() = settings.last_search_source.clone();
+        *self.search_type.lock() = settings.last_search_type.clone();
+        *self.songlist_source.lock() = settings.last_songlist_source.clone();
+        *self.songlist_sort.lock() = settings.last_songlist_sort.clone();
+        *self.board_source.lock() = settings.last_leaderboard_source.clone();
+        *self.selected_board_id.lock() = settings.last_leaderboard_id.clone();
+        *self.settings.lock() = settings;
+        self.persist_now();
+        self.bump_settings_ui();
+    }
+
     fn flush_settings(&self) {
         let mut s = self.settings.lock();
         s.volume = self.player.volume();
@@ -234,20 +262,47 @@ impl AppState {
             self.toast("下载未启用，请先在设置里打开");
             return;
         }
-        let file_name = settings
+        // Remote metadata is sanitized *before* substitution so it can never
+        // introduce a new path segment. Template separators (e.g. 歌手/歌名)
+        // stay as explicit segments and are sanitized individually.
+        let name = sanitize_path_segment(&music.name, "未知歌曲");
+        let singer = sanitize_path_segment(&music.singer, "未知歌手");
+        let template = settings
             .download_file_name
-            .replace("歌名", &music.name)
-            .replace("歌手", &music.singer);
-        let mut dir = std::path::PathBuf::from(&settings.download_save_path);
+            .replace("歌名", &name)
+            .replace("歌手", &singer);
+        let root = std::path::PathBuf::from(&settings.download_save_path);
+        let mut dir = root.clone();
         if settings.download_save_group {
-            dir.push(self.current_list_id.lock().as_str());
+            dir.push(sanitize_path_segment(self.current_list_id.lock().as_str(), "列表"));
+        }
+        let mut relative = std::path::PathBuf::new();
+        for segment in template.split(|c| c == '/' || c == '\\') {
+            if !segment.trim().is_empty() {
+                relative.push(sanitize_path_segment(segment, "歌曲"));
+            }
+        }
+        if relative.as_os_str().is_empty() {
+            relative.push("歌曲");
         }
         let ext = match settings.play_quality {
-            crate::core::models::Quality::Flac => "flac",
-            crate::core::models::Quality::Wav => "wav",
+            crate::core::models::Quality::Flac | crate::core::models::Quality::Wav => "flac",
             _ => "mp3",
         };
-        let path = dir.join(format!("{file_name}.{ext}"));
+        // Stable short hash keeps two different songs with the same title from
+        // overwriting each other's file.
+        let mut hasher = DefaultHasher::new();
+        music.id.hash(&mut hasher);
+        let tag = format!("{:08x}", hasher.finish() as u32);
+        let stem = relative
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("歌曲");
+        let path = dir.join(relative.with_file_name(format!("{stem}_{tag}.{ext}")));
+        if !path.starts_with(&root) {
+            self.toast("下载路径无效，已取消");
+            return;
+        }
         if settings.download_skip_exist && path.exists() {
             self.toast("文件已存在，已跳过");
             return;
@@ -276,7 +331,9 @@ impl AppState {
             return;
         }
         let mut slot = self.download_worker.lock();
-        if slot.is_some() {
+        // A worker whose thread died must be recreated; keeping a dead `Some`
+        // slot used to leave the queue stalled forever.
+        if slot.as_ref().is_some_and(|w| w.is_alive()) {
             return;
         }
         *slot = Some(DownloadWorker::spawn(
@@ -321,4 +378,33 @@ pub fn normalize_endpoint(raw: &str) -> String {
         v = format!("http://{v}");
     }
     v
+}
+
+/// Make one path segment safe on Windows and POSIX. Remote titles must never
+/// be able to escape the configured download directory or produce an invalid
+/// / reserved / over-long file name.
+fn sanitize_path_segment(raw: &str, fallback: &str) -> String {
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(|c: char| c == '.' || c == ' ');
+    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let mut segment = if trimmed.is_empty() || RESERVED.contains(&stem.as_str()) {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if segment.chars().count() > 120 {
+        segment = segment.chars().take(120).collect();
+    }
+    segment
 }

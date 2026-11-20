@@ -8,119 +8,253 @@ use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::{Accessor, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, ItemValue, Tag, TagItem};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct DownloadWorker {
     stop: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
 }
 
 impl DownloadWorker {
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
+    /// Scheduler loop plus up to `max_jobs` real concurrent transfers. Each
+    /// job reports back on a channel; the scheduler owns every DB write-back.
     pub fn spawn(db: Arc<Db>, sources: Arc<SourceHub>, max_jobs: u32) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
         let flag = stop.clone();
-        let jobs = max_jobs.max(1) as usize;
-        let mut last_rev = u64::MAX;
-        thread::Builder::new()
+        let alive_thread = alive.clone();
+        // A `Run` row left behind by a killed process is not actually running.
+        db.recover_downloads();
+        let jobs = (max_jobs.max(1) as usize).min(8);
+        let enabled = Arc::new(AtomicBool::new(true));
+        let spawned = thread::Builder::new()
             .name("lx-download".into())
             .stack_size(crate::core::mem::WORKER_STACK)
-            .spawn(move || loop {
-                if flag.load(Ordering::Relaxed) {
-                    break;
-                }
-                let rev = db.download_revision();
-                if rev == last_rev {
-                    thread::sleep(Duration::from_secs(2));
-                    continue;
-                }
-                let tasks = db.downloads();
-                let running = tasks
-                    .iter()
-                    .filter(|t| t.status == DownloadStatus::Run)
-                    .count();
-                if running >= jobs {
-                    thread::sleep(Duration::from_millis(400));
-                    continue;
-                }
-                let Some(mut task) = tasks
-                    .into_iter()
-                    .find(|t| t.status == DownloadStatus::Waiting)
-                else {
-                    last_rev = rev;
-                    thread::sleep(Duration::from_secs(2));
-                    continue;
-                };
-                task.status = DownloadStatus::Run;
-                task.status_text = "下载中".into();
-                // save_download emits UiWake::Download (page-scoped); no extra Data wake.
-                let _ = db.save_download(&task);
-                match run_one(&db, &sources, &mut task) {
-                    Ok(()) => {
-                        let paused =
-                            matches!(db.download_status(&task.id), Some(DownloadStatus::Pause));
-                        if paused {
-                            task.status = DownloadStatus::Pause;
-                            task.status_text = "已暂停（当前文件已完成，可继续播放）".into();
-                        } else {
-                            task.status = DownloadStatus::Completed;
-                            task.status_text = "已完成".into();
+            .spawn(move || {
+                let (result_tx, result_rx) = mpsc::channel::<JobResult>();
+                let mut inflight: HashSet<String> = HashSet::new();
+                let mut last_settings: Option<Instant> = None;
+                loop {
+                    while let Ok(finished) = result_rx.try_recv() {
+                        inflight.remove(&finished.task.id);
+                        finalize_download(&db, finished);
+                    }
+                    if flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if last_settings.map_or(true, |t| t.elapsed() >= Duration::from_secs(1)) {
+                        enabled.store(Settings::load().download_enable, Ordering::Relaxed);
+                        last_settings = Some(Instant::now());
+                    }
+                    let free = jobs.saturating_sub(inflight.len());
+                    if !enabled.load(Ordering::Relaxed) || free == 0 {
+                        thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+                    let mut started = 0usize;
+                    for mut task in db.downloads() {
+                        if started >= free {
+                            break;
+                        }
+                        if task.status != DownloadStatus::Waiting || inflight.contains(&task.id) {
+                            continue;
+                        }
+                        task.status = DownloadStatus::Run;
+                        task.status_text = "下载中".into();
+                        let _ = db.save_download(&task);
+                        inflight.insert(task.id.clone());
+                        started += 1;
+                        let tx: Sender<JobResult> = result_tx.clone();
+                        let db_c = db.clone();
+                        let sources_c = sources.clone();
+                        let enabled_c = enabled.clone();
+                        let failed = task.clone();
+                        if thread::Builder::new()
+                            .name("lx-download-job".into())
+                            .stack_size(crate::core::mem::WORKER_STACK)
+                            .spawn(move || {
+                                let outcome = run_one(&db_c, &sources_c, &mut task, &enabled_c);
+                                let _ = tx.send(JobResult { task, outcome });
+                            })
+                            .is_err()
+                        {
+                            // Spawn failed after the row was marked Run. Report
+                            // it so the slot is freed and the UI shows an error.
+                            let _ = result_tx.send(JobResult {
+                                task: failed,
+                                outcome: JobOutcome::Failed("无法创建下载线程".into()),
+                            });
                         }
                     }
-                    Err(e) => {
-                        task.status = DownloadStatus::Error;
-                        task.status_text = e;
-                    }
+                    thread::sleep(Duration::from_millis(if started == 0 { 400 } else { 100 }));
                 }
-                let _ = db.save_download(&task);
-            })
-            .ok();
-        Self { stop }
+                alive_thread.store(false, Ordering::Relaxed);
+            });
+        if spawned.is_err() {
+            alive.store(false, Ordering::Relaxed);
+        }
+        Self { stop, alive }
     }
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.alive.store(false, Ordering::Relaxed);
     }
 }
 
-fn run_one(db: &Db, sources: &SourceHub, task: &mut DownloadTask) -> Result<(), String> {
+enum JobOutcome {
+    Done,
+    Cancelled(String),
+    Failed(String),
+}
+
+struct JobResult {
+    task: DownloadTask,
+    outcome: JobOutcome,
+}
+
+/// Every late write-back is a guarded `UPDATE`, so a pause or removal issued
+/// while the transfer was in flight always wins and cannot be undone.
+fn finalize_download(db: &Db, result: JobResult) {
+    let JobResult { mut task, outcome } = result;
+    match outcome {
+        JobOutcome::Done => {
+            task.status = DownloadStatus::Completed;
+            task.status_text = "已完成".into();
+            let _ = db.finish_download(&task);
+        }
+        JobOutcome::Failed(reason) => {
+            task.status = DownloadStatus::Error;
+            task.status_text = reason;
+            let _ = db.finish_download(&task);
+        }
+        JobOutcome::Cancelled(reason) => {
+            db.pause_download_if_running(&task.id, &format!("已暂停（{reason}）"));
+        }
+    }
+}
+
+fn cancellation(db: &Db, task: &DownloadTask, enabled: &AtomicBool) -> Option<String> {
+    if !enabled.load(Ordering::Relaxed) {
+        return Some("下载已被禁用".into());
+    }
+    if !matches!(db.download_status(&task.id), Some(DownloadStatus::Run)) {
+        return Some("任务已暂停或被移除".into());
+    }
+    None
+}
+
+fn discard_part(save_path: &str) {
+    let _ = fs::remove_file(format!("{save_path}.part"));
+}
+
+fn run_one(
+    db: &Db,
+    sources: &SourceHub,
+    task: &mut DownloadTask,
+    enabled: &AtomicBool,
+) -> JobOutcome {
     // One settings snapshot per job — helpers must not re-read the config file.
     let settings = Settings::load();
     if let Some(parent) = Path::new(&task.save_path).parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if let Err(e) = fs::create_dir_all(parent) {
+            return JobOutcome::Failed(e.to_string());
+        }
     }
     if Path::new(&task.save_path).exists() {
         task.downloaded = fs::metadata(&task.save_path).map(|m| m.len()).unwrap_or(0);
         task.total = task.downloaded;
-        return Ok(());
+        return JobOutcome::Done;
     }
 
-    let url = resolve_download_url(sources, task, &settings)?;
+    let url = match resolve_download_url(sources, task, &settings) {
+        Ok(url) => url,
+        Err(e) => return JobOutcome::Failed(e),
+    };
+    if let Some(reason) = cancellation(db, task, enabled) {
+        return JobOutcome::Cancelled(reason);
+    }
     if Path::new(&url).exists() {
-        fs::copy(&url, &task.save_path).map_err(|e| e.to_string())?;
-        task.downloaded = fs::metadata(&task.save_path).map(|m| m.len()).unwrap_or(0);
-        task.total = task.downloaded;
+        match fs::copy(&url, &task.save_path) {
+            Ok(n) => {
+                task.downloaded = n;
+                task.total = n;
+            }
+            Err(e) => return JobOutcome::Failed(e.to_string()),
+        }
     } else {
-        let mut resp = reqwest::blocking::get(&url).map_err(|e| e.to_string())?;
+        let mut resp = match crate::core::http::get(&url) {
+            Ok(resp) => resp,
+            Err(e) => return JobOutcome::Failed(e),
+        };
         if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status()));
+            return JobOutcome::Failed(format!("HTTP {}", resp.status()));
         }
         task.total = resp.content_length().unwrap_or(0);
-        // Stream to a `.part` file so a large flac never sits in memory.
+        // Stream to a `.part` file so a large flac never sits in memory, and
+        // check cancellation + persist progress on a slow cadence (not per chunk).
         let tmp = format!("{}.part", task.save_path);
-        let written = {
-            let file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-            let mut file = io::BufWriter::new(file);
-            let n = resp.copy_to(&mut file).map_err(|e| e.to_string())?;
-            file.flush().map_err(|e| e.to_string())?;
-            n
+        let file = match fs::File::create(&tmp) {
+            Ok(file) => file,
+            Err(e) => return JobOutcome::Failed(e.to_string()),
         };
-        fs::rename(&tmp, &task.save_path).map_err(|e| e.to_string())?;
-        task.downloaded = written;
+        let mut file = io::BufWriter::new(file);
+        let mut buf = [0u8; 64 * 1024];
+        let mut written = 0u64;
+        let mut last_tick = Instant::now();
+        loop {
+            if last_tick.elapsed() >= Duration::from_millis(400) {
+                if let Some(reason) = cancellation(db, task, enabled) {
+                    drop(file);
+                    discard_part(&task.save_path);
+                    return JobOutcome::Cancelled(reason);
+                }
+                db.set_download_progress(&task.id, written, task.total);
+                last_tick = Instant::now();
+            }
+            let n = match resp.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    drop(file);
+                    discard_part(&task.save_path);
+                    return JobOutcome::Failed(format!("下载中断: {e}"));
+                }
+            };
+            if let Err(e) = file.write_all(&buf[..n]) {
+                drop(file);
+                discard_part(&task.save_path);
+                return JobOutcome::Failed(e.to_string());
+            }
+            written += n as u64;
+            task.downloaded = written;
+        }
+        if let Err(e) = file.flush() {
+            drop(file);
+            discard_part(&task.save_path);
+            return JobOutcome::Failed(e.to_string());
+        }
+        drop(file);
+        if let Some(reason) = cancellation(db, task, enabled) {
+            discard_part(&task.save_path);
+            return JobOutcome::Cancelled(reason);
+        }
+        if let Err(e) = fs::rename(&tmp, &task.save_path) {
+            discard_part(&task.save_path);
+            return JobOutcome::Failed(e.to_string());
+        }
         if task.total == 0 {
             task.total = written;
         }
@@ -128,7 +262,7 @@ fn run_one(db: &Db, sources: &SourceHub, task: &mut DownloadTask) -> Result<(), 
     write_sidecars(sources, task, &settings);
     embed_metadata(sources, task, &settings);
     let _ = db.save_url(&task.music.id, &task.save_path);
-    Ok(())
+    JobOutcome::Done
 }
 
 /// Resolve a download URL, optionally retrying alternate user APIs when
@@ -329,7 +463,7 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
         }
         return fs::read(url).map_err(|e| e.to_string());
     }
-    let resp = reqwest::blocking::get(url).map_err(|e| e.to_string())?;
+    let resp = crate::core::http::get(url)?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }

@@ -81,11 +81,17 @@ pub fn pitch_to_rate(semitones: f32) -> f32 {
 }
 
 pub fn apply_pitch_to_player(player: &crate::player::Player, settings: &Settings) {
-    if !settings.sound_effect_pitch_enable {
-        player.set_playback_rate(1.0);
-        return;
+    let target = if settings.sound_effect_pitch_enable {
+        pitch_to_rate(settings.sound_effect_pitch_semitones)
+    } else {
+        // Restoring the saved rate (not a hard-coded 1.0) keeps startup and a
+        // plain "apply EQ" from clobbering the persisted playback speed.
+        settings.playback_rate
+    };
+    // Avoid an unnecessary audio command + event when nothing changed.
+    if (player.playback_rate() - target).abs() > f32::EPSILON {
+        player.set_playback_rate(target);
     }
-    player.set_playback_rate(pitch_to_rate(settings.sound_effect_pitch_semitones));
 }
 
 pub fn bands_for_preset(name: &str) -> Option<[f32; 10]> {

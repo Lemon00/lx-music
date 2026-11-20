@@ -66,7 +66,20 @@ pub fn pull_snapshot(db: &Db, host: &str) -> anyhow::Result<(usize, usize)> {
     } else {
         format!("http://{host}/sync/export")
     };
-    let snapshot: Value = reqwest::blocking::get(url)?.error_for_status()?.json()?;
+    // Shared client (connect + total timeout, proxy) and a bounded read so a
+    // broken peer cannot make the GTK thread hang or allocate unbounded memory.
+    use std::io::Read;
+    const MAX_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024;
+    let mut body = Vec::new();
+    crate::core::http::get(&url)
+        .map_err(anyhow::Error::msg)?
+        .error_for_status()?
+        .take(MAX_SNAPSHOT_BYTES + 1)
+        .read_to_end(&mut body)?;
+    if body.len() as u64 > MAX_SNAPSHOT_BYTES {
+        anyhow::bail!("同步响应过大");
+    }
+    let snapshot: Value = serde_json::from_slice(&body)?;
     let lists = snapshot
         .get("lists")
         .ok_or_else(|| anyhow::anyhow!("同步响应缺少 lists"))?;

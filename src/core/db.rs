@@ -32,7 +32,7 @@ impl Db {
             PRAGMA temp_store = FILE;
             PRAGMA synchronous = NORMAL;
         ";
-        let conn = Connection::open(&path)?;
+        let mut conn = Connection::open(&path)?;
         conn.execute_batch(open_pragmas)?;
         let reader = Connection::open(&path)?;
         reader.execute_batch(open_pragmas)?;
@@ -84,7 +84,8 @@ impl Db {
                 total INTEGER NOT NULL,
                 quality TEXT NOT NULL,
                 save_path TEXT NOT NULL,
-                music_json TEXT NOT NULL
+                music_json TEXT NOT NULL,
+                music_id TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS kv (
                 k TEXT PRIMARY KEY,
@@ -101,6 +102,12 @@ impl Db {
         )?;
         // Added after the first release; ignore the error when it already exists.
         let _ = conn.execute("ALTER TABLE my_list_music_info ADD COLUMN meta TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE download_list ADD COLUMN music_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        Self::backfill_download_music_ids(&conn);
+        Self::migrate_music_order(&mut conn);
         let db = Self {
             conn: Mutex::new(conn),
             reader: Mutex::new(reader),
@@ -110,6 +117,88 @@ impl Db {
         };
         db.ensure_builtin_lists()?;
         Ok(db)
+    }
+
+    /// Older rows only carry the song inside `music_json`; backfill the indexed
+    /// id so song rows can look up completion without deserializing every task.
+    fn backfill_download_music_ids(conn: &Connection) {
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT id, music_json FROM download_list WHERE music_id = ''")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            })
+            .unwrap_or_default();
+        for (id, raw) in rows {
+            if let Ok(music) = serde_json::from_str::<MusicInfo>(&raw) {
+                let _ = conn.execute(
+                    "UPDATE download_list SET music_id = ?1 WHERE id = ?2",
+                    params![music.id, id],
+                );
+            }
+        }
+    }
+
+    /// One-time repair for legacy order rows.
+    ///
+    /// The old `add_musics` used `MIN(ord)` for both prepend and append, so a
+    /// later batch collided with existing positions. The order table also had
+    /// no uniqueness, so re-importing a song appended a second order row and
+    /// `list_musics` returned that song twice. This keeps the earliest row,
+    /// renumbers each list into a stable 1..N sequence, then adds the unique
+    /// index that makes the existing `INSERT OR REPLACE` a real upsert.
+    fn migrate_music_order(conn: &mut Connection) {
+        const INDEX_SQL: &str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_list_music_order \
+                                 ON my_list_music_info_order (list_id, music_info_id);";
+        let migrated = conn
+            .query_row("SELECT 1 FROM kv WHERE k = 'order_migration_v2'", [], |_| Ok(()))
+            .is_ok();
+        if migrated {
+            let _ = conn.execute_batch(INDEX_SQL);
+            return;
+        }
+        let tx = match conn.transaction() {
+            Ok(tx) => tx,
+            Err(e) => {
+                eprintln!("db: music order migration could not start: {e}");
+                return;
+            }
+        };
+        let result = tx.execute_batch(
+            "
+            DELETE FROM my_list_music_info_order
+             WHERE rowid NOT IN (
+                   SELECT MIN(rowid) FROM my_list_music_info_order
+                    GROUP BY list_id, music_info_id);
+            CREATE TEMP TABLE _lx_order_fix (rid INTEGER PRIMARY KEY, ord INTEGER NOT NULL);
+            INSERT INTO _lx_order_fix (rid, ord)
+                 SELECT a.rowid,
+                        1 + (SELECT COUNT(*) FROM my_list_music_info_order b
+                              WHERE b.list_id = a.list_id
+                                AND (b.ord < a.ord
+                                     OR (b.ord = a.ord AND b.music_info_id < a.music_info_id)))
+                   FROM my_list_music_info_order a;
+            UPDATE my_list_music_info_order
+               SET ord = (SELECT f.ord FROM _lx_order_fix f
+                           WHERE f.rid = my_list_music_info_order.rowid)
+             WHERE EXISTS (SELECT 1 FROM _lx_order_fix f
+                            WHERE f.rid = my_list_music_info_order.rowid);
+            DROP TABLE _lx_order_fix;
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_list_music_order
+                ON my_list_music_info_order (list_id, music_info_id);
+            INSERT OR REPLACE INTO kv (k, v) VALUES ('order_migration_v2', '1');
+            ",
+        );
+        match result {
+            Ok(()) => {
+                if let Err(e) = tx.commit() {
+                    eprintln!("db: music order migration commit failed: {e}");
+                }
+            }
+            Err(e) => eprintln!("db: music order migration failed: {e}"),
+        }
     }
 
     pub fn revision(&self) -> u64 {
@@ -223,14 +312,37 @@ impl Db {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    /// Full-fidelity variant for backups: unlike `list_musics` it keeps the
+    /// SDK `meta` payload that custom JS sources need to resolve a URL after
+    /// an export -> clear -> import round trip.
+    fn list_musics_full(&self, list_id: &str) -> anyhow::Result<Vec<MusicInfo>> {
+        let conn = self.reader.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.name, m.singer, m.album, m.source, m.interval, m.duration_ms,
+                    m.pic_url, m.file_path, m.song_id, m.qualitys, m.meta
+             FROM my_list_music_info m
+             LEFT JOIN my_list_music_info_order o
+               ON o.list_id = m.list_id AND o.music_info_id = m.id
+             WHERE m.list_id = ?1
+             ORDER BY COALESCE(o.ord, 0), m.name",
+        )?;
+        let rows = stmt.query_map(params![list_id], map_music)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
     pub fn add_musics(&self, list_id: &str, musics: &[MusicInfo], to_top: bool) -> anyhow::Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let start: i64 = tx.query_row(
-            "SELECT COALESCE(MIN(ord), 0) FROM my_list_music_info_order WHERE list_id = ?1",
-            params![list_id],
-            |r| r.get(0),
-        )?;
+        // Append continues from the tail; only prepend needs the head. With a
+        // unique (list_id, music_info_id) index the REPLACE below is an upsert,
+        // so re-importing a song moves it instead of duplicating it.
+        let base_sql = if to_top {
+            "SELECT COALESCE(MIN(ord), 0) FROM my_list_music_info_order WHERE list_id = ?1"
+        } else {
+            "SELECT COALESCE(MAX(ord), 0) FROM my_list_music_info_order WHERE list_id = ?1"
+        };
+        let start: i64 = tx.query_row(base_sql, params![list_id], |r| r.get(0))?;
+        let batch_len = musics.len() as i64;
         for (i, music) in musics.iter().enumerate() {
             tx.execute(
                 "INSERT OR REPLACE INTO my_list_music_info
@@ -252,8 +364,10 @@ impl Db {
                     music.meta.as_ref().map(|m| m.to_string()),
                 ],
             )?;
+            // A prepended batch must keep its input order: the first item gets
+            // the smallest ordinal, not the largest.
             let ord = if to_top {
-                start - 1 - i as i64
+                start - batch_len + i as i64
             } else {
                 start + 1 + i as i64
             };
@@ -358,6 +472,15 @@ impl Db {
             params![id, url],
         )?;
         Ok(())
+    }
+
+    /// Invalidate a stale signed URL so the next play resolves a fresh one.
+    pub fn delete_url(&self, id: &str) {
+        let _ = self
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM music_url WHERE id = ?1", params![id]);
     }
 
     pub fn get_url(&self, id: &str) -> Option<String> {
@@ -492,8 +615,8 @@ impl Db {
     pub fn save_download(&self, task: &DownloadTask) -> anyhow::Result<()> {
         self.conn.lock().unwrap().execute(
             "INSERT OR REPLACE INTO download_list
-             (id, status, status_text, downloaded, total, quality, save_path, music_json)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+             (id, status, status_text, downloaded, total, quality, save_path, music_json, music_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 task.id,
                 format!("{:?}", task.status),
@@ -502,7 +625,8 @@ impl Db {
                 task.total as i64,
                 task.quality.as_str(),
                 task.save_path,
-                serde_json::to_string(&task.music)?
+                serde_json::to_string(&task.music)?,
+                task.music.id
             ],
         )?;
         self.bump_download();
@@ -532,6 +656,17 @@ impl Db {
         conn.query_row(
             "SELECT 1 FROM download_list WHERE save_path = ?1 LIMIT 1",
             params![save_path],
+            |_| Ok(()),
+        )
+        .is_ok()
+    }
+
+    /// Song rows know `music.id`, not the UUID of the download task.
+    pub fn has_completed_download(&self, music_id: &str) -> bool {
+        let conn = self.reader.lock().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM download_list WHERE music_id = ?1 AND status = 'Completed' LIMIT 1",
+            params![music_id],
             |_| Ok(()),
         )
         .is_ok()
@@ -606,11 +741,76 @@ impl Db {
         self.bump_download();
     }
 
+    /// A process killed mid-transfer leaves `Run` rows behind forever; they
+    /// also occupy the concurrency slots. Requeue them on worker startup.
+    pub fn recover_downloads(&self) {
+        let changed = self
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE download_list SET status = 'Waiting', status_text = '等待下载' WHERE status = 'Run'",
+                [],
+            )
+            .unwrap_or(0);
+        if changed > 0 {
+            self.bump_download();
+        }
+    }
+
+    /// Periodic progress write. The `status = 'Run'` guard keeps a pause or
+    /// removal issued during the transfer from being overwritten.
+    ///
+    /// No UI wake: the download page shows status text, not byte progress, and
+    /// emitting here rebuilt the whole list ~2.5×/s while a transfer ran.
+    pub fn set_download_progress(&self, id: &str, downloaded: u64, total: u64) {
+        let _ = self.conn.lock().unwrap().execute(
+            "UPDATE download_list SET downloaded = ?1, total = ?2 WHERE id = ?3 AND status = 'Run'",
+            params![downloaded as i64, total as i64, id],
+        );
+    }
+
+    /// Late result write-back. Uses `UPDATE` rather than `INSERT OR REPLACE`
+    /// so a task removed while its transfer was running can never come back.
+    pub fn finish_download(&self, task: &DownloadTask) -> anyhow::Result<()> {
+        let changed = self.conn.lock().unwrap().execute(
+            "UPDATE download_list
+             SET status = ?1, status_text = ?2, downloaded = ?3, total = ?4
+             WHERE id = ?5 AND status = 'Run'",
+            params![
+                format!("{:?}", task.status),
+                task.status_text,
+                task.downloaded as i64,
+                task.total as i64,
+                task.id,
+            ],
+        )?;
+        if changed > 0 {
+            self.bump_download();
+        }
+        Ok(())
+    }
+
+    pub fn pause_download_if_running(&self, id: &str, text: &str) {
+        let changed = self
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE download_list SET status = 'Pause', status_text = ?1 WHERE id = ?2 AND status = 'Run'",
+                params![text, id],
+            )
+            .unwrap_or(0);
+        if changed > 0 {
+            self.bump_download();
+        }
+    }
+
     pub fn export_lists_json(&self) -> anyhow::Result<String> {
         let lists = self.lists()?;
         let mut dump = Vec::new();
         for list in lists {
-            let musics = self.list_musics(&list.id)?;
+            let musics = self.list_musics_full(&list.id)?;
             dump.push(serde_json::json!({
                 "id": list.id,
                 "name": list.name,

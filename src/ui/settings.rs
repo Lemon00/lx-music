@@ -13,6 +13,7 @@ use gtk::{
 use pango::EllipsizeMode;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub fn build(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
@@ -565,11 +566,11 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
             if is_js {
                 crate::ui::activate_user_api_async(&state_u, api_id.clone());
             } else {
-                match state_u.set_custom_source(&endpoint) {
-                    Ok(v) => {
-                        let _ = state_u.sources.activate_user_api(&api_id);
-                        state_u.toast(format!("已切换自定义源: {v}"));
-                    }
+                match state_u
+                    .set_custom_source(&endpoint)
+                    .and_then(|v| state_u.sources.activate_user_api(&api_id).map(|_| v))
+                {
+                    Ok(v) => state_u.toast(format!("已切换自定义源: {v}")),
                     Err(e) => state_u.toast(format!("切换失败: {e}")),
                 }
             }
@@ -620,12 +621,9 @@ fn fill_play(box_: &GtkBox, state: &Arc<AppState>) {
         &play,
         state,
         "默认播放音质",
-        &[
-            ("128k", "128k"),
-            ("320k", "320k"),
-            ("flac", "FLAC"),
-            ("wav", "WAV"),
-        ],
+        // WAV is not offered: sources map it to FLAC, so a `.wav` download
+        // would contain FLAC data. Existing configs still resolve via FLAC.
+        &[("128k", "128k"), ("320k", "320k"), ("flac", "FLAC")],
         |s| s.play_quality.as_str().to_string(),
         |s, v| s.play_quality = Quality::from_str(&v),
     );
@@ -917,15 +915,31 @@ fn fill_sync(box_: &GtkBox, state: &Arc<AppState>) {
     );
     let pull = Button::with_label("立即从远端拉取");
     style_capsule(&pull, true);
+    let pulling = Arc::new(AtomicBool::new(false));
     let state_p = state.clone();
     pull.connect_clicked(move |_| {
-        let host = state_p.settings.lock().sync_client_host.clone();
-        match crate::services::sync::pull_snapshot(&state_p.db, &host) {
-            Ok((lists, dislikes)) => {
-                state_p.toast(format!("同步完成：{lists} 首歌曲，{dislikes} 条规则"));
-            }
-            Err(e) => state_p.toast(format!("同步失败: {e}")),
+        if pulling
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            state_p.toast("正在同步，请稍候");
+            return;
         }
+        let host = state_p.settings.lock().sync_client_host.clone();
+        let state_w = state_p.clone();
+        let done = pulling.clone();
+        state_p.toast("正在从远端拉取…");
+        // Never block the GTK main thread on DNS/HTTP/JSON/DB import.
+        crate::core::worker::spawn_urgent(move || {
+            let msg = match crate::services::sync::pull_snapshot(&state_w.db, &host) {
+                Ok((lists, dislikes)) => {
+                    format!("同步完成：{lists} 首歌曲，{dislikes} 条规则")
+                }
+                Err(e) => format!("同步失败: {e}"),
+            };
+            state_w.toast(msg);
+            done.store(false, Ordering::Release);
+        });
     });
     let actions = setting_actions(&card);
     actions.append(&pull);
@@ -952,7 +966,7 @@ fn fill_backup(box_: &GtkBox, state: &Arc<AppState>) {
                     let path = crate::core::paths::app_dir().join("lists-export.json");
                     match std::fs::read_to_string(&path) {
                         Ok(raw) => match state.db.import_lists_json(&raw) {
-                            Ok(n) => state.toast(format!("已导入 {n} 个列表")),
+                            Ok(n) => state.toast(format!("已导入 {n} 首歌曲")),
                             Err(e) => state.toast(format!("导入失败: {e}")),
                         },
                         Err(e) => state.toast(format!("读取失败: {e}")),
@@ -987,9 +1001,8 @@ fn fill_backup(box_: &GtkBox, state: &Arc<AppState>) {
                         .and_then(|raw| crate::core::settings::Settings::import_json(&raw))
                     {
                         Ok(settings) => {
-                            *state.settings.lock() = settings;
-                            state.persist();
-                            state.toast("设置已导入，网络与服务设置重启后生效");
+                            state.apply_settings(settings);
+                            state.toast("设置已导入；网络与服务设置重启后生效，其余已立即应用");
                         }
                         Err(e) => state.toast(format!("导入失败: {e}")),
                     }

@@ -5,10 +5,9 @@
 
 use crate::core::models::{format_interval, MusicInfo, SearchResult, Source};
 use anyhow::{bail, Context, Result};
-use reqwest::blocking::{Client, ClientBuilder};
+use reqwest::blocking::Client;
 use serde_json::Value;
 use std::io::Read;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 const LIMIT: u32 = 30;
@@ -89,17 +88,9 @@ fn dedupe_music(list: Vec<MusicInfo>) -> Vec<MusicInfo> {
 }
 
 fn client() -> Result<Client> {
-    static CLIENT: OnceLock<Client> = OnceLock::new();
-    if let Some(c) = CLIENT.get() {
-        return Ok(c.clone());
-    }
-    let built = ClientBuilder::new()
-        .user_agent(UA)
-        .timeout(Duration::from_secs(12))
-        .pool_max_idle_per_host(2)
-        .build()
-        .context("创建内置搜索客户端失败")?;
-    Ok(CLIENT.get_or_init(|| built).clone())
+    // Reuse the shared, proxy-aware client so built-in search / boards /
+    // lyrics / covers honor the HTTP proxy setting and rebuild on change.
+    Ok(crate::core::http::client_with(UA, Duration::from_secs(12)))
 }
 
 pub(crate) fn http_client() -> Result<Client> {
