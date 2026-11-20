@@ -132,6 +132,9 @@ pub struct Settings {
     pub open_api_enable: bool,
     pub open_api_port: u16,
     pub open_api_bind_lan: bool,
+    /// Required on every OpenAPI request (`?token=` / `X-Api-Token` / Bearer).
+    /// Auto-filled on first enable if empty.
+    pub open_api_token: String,
 
     pub theme_id: String,
     pub theme_light_id: String,
@@ -308,6 +311,7 @@ impl Default for Settings {
             open_api_enable: false,
             open_api_port: 23330,
             open_api_bind_lan: false,
+            open_api_token: String::new(),
 
             theme_id: "ios_alpine_light".into(),
             theme_light_id: "ios_alpine_light".into(),

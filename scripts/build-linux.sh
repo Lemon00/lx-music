@@ -5,6 +5,28 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-$ROOT/dist/linux}"
 BIN_NAME="lx-music-gtk"
 
+# Only allow wiping/writing under $ROOT/dist — refuse /, $HOME, repo root, etc.
+# Resolve first; do NOT mkdir the candidate outside dist before the check.
+mkdir -p "$ROOT/dist"
+DIST_ROOT="$(cd "$ROOT/dist" && pwd -P)"
+case "$OUT_DIR" in
+  /*) ;;
+  *) OUT_DIR="$ROOT/$OUT_DIR" ;;
+esac
+if ! command -v realpath >/dev/null 2>&1; then
+  echo "realpath required to validate OUT_DIR safely" >&2
+  exit 1
+fi
+OUT_ABS="$(realpath -m "$OUT_DIR")"
+case "$OUT_ABS" in
+  "$DIST_ROOT"|"$DIST_ROOT"/*) ;;
+  *)
+    echo "refusing OUT_DIR='$OUT_DIR' (resolved $OUT_ABS); must stay under $DIST_ROOT" >&2
+    exit 1
+    ;;
+esac
+OUT_DIR="$OUT_ABS"
+
 cd "$ROOT"
 
 if ! command -v pkg-config >/dev/null 2>&1; then

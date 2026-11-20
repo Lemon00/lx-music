@@ -281,7 +281,7 @@ fn resolve_download_url(
             .ok_or_else(|| "本地文件不存在".to_string());
     }
 
-    match sources.music_url(&task.music) {
+    match sources.music_url_quality(&task.music, task.quality) {
         Ok(url) if !url.is_empty() => return Ok(url),
         Ok(_) => {}
         Err(e) => {
@@ -303,7 +303,7 @@ fn resolve_download_url(
             continue;
         }
         match sources.activate_user_api(&api.id) {
-            Ok(()) => match sources.music_url(&task.music) {
+            Ok(()) => match sources.music_url_quality(&task.music, task.quality) {
                 Ok(url) if !url.is_empty() => {
                     eprintln!("download retry succeeded via {}", api.name);
                     let _ = sources.activate_user_api(&active);

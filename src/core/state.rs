@@ -285,7 +285,8 @@ impl AppState {
         if relative.as_os_str().is_empty() {
             relative.push("歌曲");
         }
-        let ext = match settings.play_quality {
+        let quality = settings.play_quality;
+        let ext = match quality {
             crate::core::models::Quality::Flac | crate::core::models::Quality::Wav => "flac",
             _ => "mp3",
         };
@@ -298,11 +299,26 @@ impl AppState {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("歌曲");
-        let path = dir.join(relative.with_file_name(format!("{stem}_{tag}.{ext}")));
-        if !path.starts_with(&root) {
+        let file_name = format!("{stem}_{tag}.{ext}");
+        // Materialize the directory then canonicalize so a symlink under the
+        // download root cannot escape outside it.
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.toast(format!("无法创建下载目录: {e}"));
+            return;
+        }
+        let Ok(root_can) = root.canonicalize() else {
+            self.toast("下载根目录无效，已取消");
+            return;
+        };
+        let Ok(dir_can) = dir.canonicalize() else {
+            self.toast("下载路径无效，已取消");
+            return;
+        };
+        if !dir_can.starts_with(&root_can) {
             self.toast("下载路径无效，已取消");
             return;
         }
+        let path = dir_can.join(file_name);
         if settings.download_skip_exist && path.exists() {
             self.toast("文件已存在，已跳过");
             return;
@@ -318,7 +334,7 @@ impl AppState {
             status_text: "等待下载".into(),
             downloaded: 0,
             total: 0,
-            quality: settings.play_quality,
+            quality,
             save_path: path.to_string_lossy().into(),
         };
         let _ = self.db.save_download(&task);

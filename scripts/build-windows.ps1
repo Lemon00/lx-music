@@ -1,4 +1,4 @@
-#Requires -Version 7
+﻿#Requires -Version 7
 param(
     [switch]$SkipBuild,
     [string]$OutDir = ""
@@ -7,6 +7,15 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 if (-not $OutDir) { $OutDir = Join-Path $Root "dist\windows" }
+# Only allow wiping/writing under <repo>\dist — refuse drive roots, home, repo root.
+$DistRoot = [System.IO.Path]::GetFullPath((Join-Path $Root "dist"))
+$OutDir = [System.IO.Path]::GetFullPath($OutDir)
+$sep = [System.IO.Path]::DirectorySeparatorChar
+$underDist = $OutDir.Equals($DistRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
+    $OutDir.StartsWith($DistRoot + $sep, [System.StringComparison]::OrdinalIgnoreCase)
+if (-not $underDist) {
+    throw "Refusing -OutDir '$OutDir'; must stay under '$DistRoot'."
+}
 $ExeName = "lx-music-gtk.exe"
 
 function Find-MsysRoot {

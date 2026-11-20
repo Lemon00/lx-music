@@ -70,10 +70,22 @@ fn main() -> anyhow::Result<()> {
             state.player.apply_fx_settings(&settings);
             state.start_download_worker_if_needed();
             if settings.open_api_enable {
+                // Never start an unauthenticated listener: mint a token if empty.
+                let mut token = settings.open_api_token.clone();
+                if token.trim().is_empty() {
+                    token = uuid::Uuid::new_v4().simple().to_string();
+                    state.settings.lock().open_api_token = token.clone();
+                    state.persist_now();
+                    state.toast("已自动生成开放 API 令牌，可在设置中查看");
+                }
+                if settings.open_api_bind_lan {
+                    state.toast("开放 API 已允许局域网访问，请保管访问令牌");
+                }
                 let api = services::openapi::OpenApi::spawn(
                     state.player.clone(),
                     settings.open_api_port,
                     settings.open_api_bind_lan,
+                    token,
                 );
                 if api.bind_failed() {
                     state.toast(format!(

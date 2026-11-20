@@ -228,8 +228,18 @@ impl SourceHub {
     }
 
     pub fn music_url(&self, music: &MusicInfo) -> anyhow::Result<String> {
-        self.ensure_js_loaded();
         let quality = Settings::load().play_quality;
+        self.music_url_quality(music, quality)
+    }
+
+    /// Resolve a play/download URL for an explicit quality (download tasks must
+    /// not re-read the global default after the user changes it mid-queue).
+    pub fn music_url_quality(
+        &self,
+        music: &MusicInfo,
+        quality: crate::core::models::Quality,
+    ) -> anyhow::Result<String> {
+        self.ensure_js_loaded();
         self.js.music_url(music, quality)
     }
 

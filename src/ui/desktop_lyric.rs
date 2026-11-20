@@ -390,7 +390,8 @@ fn draw_vertical(cr: &Context, w: f64, h: f64, snap: &LyricSnapshot) {
 
 fn parse_color(hex: &str) -> (f64, f64, f64) {
     let s = hex.trim().trim_start_matches('#');
-    if s.len() >= 6 {
+    // Only accept exact 6 hex digits. Byte slices on UTF-8 (e.g. "红色") panic.
+    if s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
         let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(255) as f64 / 255.0;
         let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(255) as f64 / 255.0;
         let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(255) as f64 / 255.0;
@@ -464,9 +465,9 @@ fn win_keep_above(on: bool) {
 fn win_tool_topmost(on: bool) {
     use windows::core::w;
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
-        SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WINDOW_EX_STYLE, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        FindWindowW, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        WINDOW_EX_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
     unsafe {
         let hwnd = FindWindowW(None, w!("桌面歌词")).unwrap_or_default();
@@ -477,12 +478,13 @@ fn win_tool_topmost(on: bool) {
         if on {
             ex |= WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
         } else {
-            ex &= !(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+            ex &= !(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE);
         }
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex.0 as _);
+        let insert = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
         let _ = SetWindowPos(
             hwnd,
-            HWND_TOPMOST,
+            insert,
             0,
             0,
             0,

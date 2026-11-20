@@ -603,6 +603,8 @@ impl Player {
         self.send_audio(AudioCmd::Stop);
         self.loaded.store(false, Ordering::Relaxed);
         self.playing.store(false, Ordering::Relaxed);
+        // Clear so maybe_auto_next cannot treat a manual stop as TrackEnded.
+        self.ended.store(false, Ordering::Relaxed);
         self.paused_at_ms.store(0, Ordering::Relaxed);
         *self.started_at.lock() = None;
         self.set_status("已停止");
@@ -776,33 +778,23 @@ impl Player {
             }
             return;
         }
-        if !self.ended.load(Ordering::Relaxed) && !self.playing.load(Ordering::Relaxed) {
+        // Only the audio sink's natural end flips `ended`. Do not cut early
+        // from metadata duration — online lengths are often short/wrong.
+        if !self.ended.load(Ordering::Relaxed) {
             return;
         }
         let ended = self.ended.swap(false, Ordering::Relaxed);
-        let near_end = {
-            let pos = self.position_ms();
-            let dur = self.duration_ms();
-            self.playing.load(Ordering::Relaxed) && dur > 1500 && pos + 350 >= dur
-        };
-        if !ended && !near_end {
+        if !ended {
             return;
         }
-        if ended {
-            self.emit(PlayerEvent::TrackEnded);
-        }
+        self.emit(PlayerEvent::TrackEnded);
         if let Some(cb) = self.on_end.lock().clone() {
             cb();
         }
-        if ended {
-            if self.auto_skip_on_error.load(Ordering::Relaxed)
-                || self.playing.load(Ordering::Relaxed)
-            {
-                self.next();
-            }
-            return;
+        if self.auto_skip_on_error.load(Ordering::Relaxed) || self.playing.load(Ordering::Relaxed)
+        {
+            self.next();
         }
-        self.next();
     }
 }
 
@@ -1185,6 +1177,7 @@ fn spawn_audio_thread(
                             }
                         }
                         AudioCmd::Stop => {
+                            ended.store(false, Ordering::Relaxed);
                             if let Some(old) = sink.take() {
                                 old.stop();
                             }

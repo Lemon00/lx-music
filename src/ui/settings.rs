@@ -242,7 +242,14 @@ fn fill_settings(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindo
         SettingTab::Sync => fill_sync(box_, state),
         SettingTab::OpenApi => {
             let card = setting_card(box_, "开放 API");
-            setting_hint(&card, "启用与端口在重启后生效。");
+            setting_hint(
+                &card,
+                "启用与端口在重启后生效。所有请求需携带令牌；播放控制仅接受 POST。",
+            );
+            setting_hint(
+                &card,
+                "局域网访问会监听 0.0.0.0，请勿在不可信网络开启，并妥善保管令牌。",
+            );
             setting_toggle(&card, state, "启用开放 API", |s| &mut s.open_api_enable);
             setting_toggle(&card, state, "允许局域网访问", |s| &mut s.open_api_bind_lan);
             settings_text(
@@ -251,6 +258,13 @@ fn fill_settings(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindo
                 "端口",
                 |s| s.open_api_port.to_string(),
                 |s, v| s.open_api_port = v.parse().unwrap_or(23330).clamp(1024, 65535),
+            );
+            settings_text(
+                &card,
+                state,
+                "访问令牌",
+                |s| s.open_api_token.clone(),
+                |s, v| s.open_api_token = v.trim().to_string(),
             );
         }
         SettingTab::Backup => fill_backup(box_, state),
