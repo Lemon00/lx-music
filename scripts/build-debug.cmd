@@ -36,5 +36,8 @@ if not exist "%PKG_CONFIG_PATH%\glib-2.0.pc" (
   exit /b 1
 )
 
+cd /d "%ROOT%"
+if errorlevel 1 exit /b 1
 cargo build %*
-endlocal
+set "EC=%ERRORLEVEL%"
+endlocal & exit /b %EC%

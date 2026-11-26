@@ -103,6 +103,17 @@ check('subarray keeps shim', run(`Buffer.from('abcd').subarray(1).toString('hex'
 check('json shape', run(`JSON.stringify(Buffer.from([1,2]))`), JSON.stringify(Buffer.from([1, 2])))
 check('write', run(`(() => { const b = Buffer.alloc(4); b.write('hi'); return b.toString('hex') })()`), (() => { const b = Buffer.alloc(4); b.write('hi'); return b.toString('hex') })())
 check('utf16le', run(`Buffer.from('ab', 'utf16le').toString('hex')`), Buffer.from('ab', 'utf16le').toString('hex'))
+for (const bytes of [[0xff], [0xe2, 0x82], [0xe2, 0x28, 0xa1], [0xed, 0xa0, 0x80], [0xf4, 0x90, 0x80, 0x80]]) {
+  check(`malformed utf8 ${bytes}`, run(`Buffer.from(${JSON.stringify(bytes)}).toString()`), Buffer.from(bytes).toString())
+}
+for (const text of ['\ud800', '\udc00', 'a\ud800b']) {
+  check('unpaired surrogate', run(`Buffer.from(${JSON.stringify(text)}).toString('hex')`), Buffer.from(text).toString('hex'))
+}
+check('slice shares storage', run(`(() => { const b = Buffer.from('ab'); b.slice(1)[0] = 99; return b.toString() })()`), 'ac')
+check('Buffer.from copies Buffer storage', run(`(() => { const b = Buffer.from('ab'); Buffer.from(b)[0] = 99; return b.toString() })()`), 'ab')
+check('concat pads explicit length', run(`Buffer.concat([Buffer.from('a')], 3).toString('hex')`), '610000')
+check('write clamps to capacity', run(`(() => { const b = Buffer.alloc(2); return b.write('abcd', 1, 4) })()`), 1)
+check('plain Uint8Array is not Buffer', run(`Buffer.isBuffer(new Uint8Array(2))`), false)
 
 /* ---- crypto/zlib bridges ---- */
 check('md5', run(`lx.utils.crypto.md5('hello')`), createHash('md5').update('hello').digest('hex'))

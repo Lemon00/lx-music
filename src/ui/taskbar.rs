@@ -5,7 +5,7 @@
 
 #![cfg(target_os = "windows")]
 
-use crate::core::state::AppState;
+use crate::application::state::AppState;
 use gtk::glib;
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
@@ -13,11 +13,18 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::{
     ITaskbarList3, TaskbarList, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED,
 };
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindow};
-use windows::core::w;
+use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
 pub struct TaskbarProgress {
-    _keep: (),
+    source: Option<glib::SourceId>,
+}
+
+impl Drop for TaskbarProgress {
+    fn drop(&mut self) {
+        if let Some(source) = self.source.take() {
+            source.remove();
+        }
+    }
 }
 
 impl TaskbarProgress {
@@ -25,8 +32,8 @@ impl TaskbarProgress {
         let state_ui = state;
         let mut hwnd = None;
         let mut taskbar = None::<ITaskbarList3>;
-        glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
-            if !state_ui.settings.lock().show_task_progress {
+        let source = glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
+            if !state_ui.settings.read().show_task_progress {
                 set_state(&mut taskbar, hwnd, ProgressKind::None);
                 return glib::ControlFlow::Continue;
             }
@@ -35,7 +42,7 @@ impl TaskbarProgress {
                 let dur = state_ui.player.duration_ms().max(1);
                 let pos = state_ui.player.position_ms().min(dur);
                 set_state(&mut taskbar, hwnd_now, ProgressKind::Playing { pos, dur });
-            } else if state_ui.player.current().is_some() {
+            } else if state_ui.player.is_loaded() {
                 set_state(&mut taskbar, hwnd_now, ProgressKind::Paused);
             } else {
                 set_state(&mut taskbar, hwnd_now, ProgressKind::None);
@@ -43,7 +50,9 @@ impl TaskbarProgress {
             glib::ControlFlow::Continue
         });
 
-        Self { _keep: () }
+        Self {
+            source: Some(source),
+        }
     }
 }
 
@@ -60,14 +69,7 @@ fn find_main_hwnd(cached: &mut Option<HWND>) -> Option<HWND> {
             return Some(hwnd);
         }
     }
-    let hwnd = unsafe {
-        let hwnd = FindWindowW(None, w!("LX Music")).ok().unwrap_or(HWND::default());
-        if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
-            None
-        } else {
-            Some(hwnd)
-        }
-    };
+    let hwnd = crate::ui::native_window::find_owned("LX Music");
     *cached = hwnd;
     hwnd
 }

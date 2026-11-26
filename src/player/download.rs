@@ -1,5 +1,6 @@
 use crate::core::db::Db;
 use crate::core::models::{DownloadStatus, DownloadTask};
+use crate::core::runtime_settings::RuntimeSettings;
 use crate::core::settings::Settings;
 use crate::source::SourceHub;
 use lofty::config::WriteOptions;
@@ -8,7 +9,7 @@ use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::{Accessor, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, ItemValue, Tag, TagItem};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant};
 pub struct DownloadWorker {
     stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl DownloadWorker {
@@ -30,87 +32,180 @@ impl DownloadWorker {
 
     /// Scheduler loop plus up to `max_jobs` real concurrent transfers. Each
     /// job reports back on a channel; the scheduler owns every DB write-back.
-    pub fn spawn(db: Arc<Db>, sources: Arc<SourceHub>, max_jobs: u32) -> Self {
+    pub fn spawn(
+        db: Arc<Db>,
+        sources: Arc<SourceHub>,
+        settings: Arc<RuntimeSettings>,
+    ) -> anyhow::Result<Self> {
+        let lease = Arc::new(db.lock_download_worker()?);
+        db.try_recover_downloads()?;
         let stop = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
         let flag = stop.clone();
         let alive_thread = alive.clone();
-        // A `Run` row left behind by a killed process is not actually running.
-        db.recover_downloads();
-        let jobs = (max_jobs.max(1) as usize).min(8);
-        let enabled = Arc::new(AtomicBool::new(true));
         let spawned = thread::Builder::new()
             .name("lx-download".into())
             .stack_size(crate::core::mem::WORKER_STACK)
             .spawn(move || {
+                let _lease = lease;
+                let _alive = AliveGuard(alive_thread);
                 let (result_tx, result_rx) = mpsc::channel::<JobResult>();
-                let mut inflight: HashSet<String> = HashSet::new();
-                let mut last_settings: Option<Instant> = None;
+                let mut inflight = Transfers {
+                    stop: flag.clone(),
+                    jobs: HashMap::new(),
+                };
+                let mut pending = Vec::new();
                 loop {
                     while let Ok(finished) = result_rx.try_recv() {
-                        inflight.remove(&finished.task.id);
-                        finalize_download(&db, finished);
+                        if let Some((_, job)) = inflight.jobs.remove(&finished.task.id) {
+                            let _ = job.join();
+                        }
+                        pending.push(finished);
                     }
+                    pending.retain(|finished| match finalize_download(&db, finished) {
+                        Ok(()) => false,
+                        Err(error) => {
+                            eprintln!("保存下载结果失败，将重试: {error}");
+                            true
+                        }
+                    });
                     if flag.load(Ordering::Relaxed) {
+                        for id in inflight.jobs.keys() {
+                            db.pause_download_if_running(id, "已暂停（下载已停止）");
+                        }
+                        // Keep ownership until every transfer has observed cancellation.
+                        // A replacement worker must not overlap the old file writers.
+                        for (_, (_, job)) in inflight.jobs.drain() {
+                            let _ = job.join();
+                        }
+                        while let Ok(finished) = result_rx.try_recv() {
+                            pending.push(finished);
+                        }
+                        for finished in &pending {
+                            if let Err(error) = finalize_download(&db, finished) {
+                                eprintln!("退出时保存下载结果失败: {error}");
+                            }
+                        }
                         break;
                     }
-                    if last_settings.map_or(true, |t| t.elapsed() >= Duration::from_secs(1)) {
-                        enabled.store(Settings::load().download_enable, Ordering::Relaxed);
-                        last_settings = Some(Instant::now());
-                    }
-                    let free = jobs.saturating_sub(inflight.len());
-                    if !enabled.load(Ordering::Relaxed) || free == 0 {
+                    let snapshot = settings.snapshot();
+                    let jobs = snapshot.download_max_num.clamp(1, 8) as usize;
+                    let free = jobs.saturating_sub(inflight.jobs.len());
+                    if !snapshot.download_enable || free == 0 || !pending.is_empty() {
                         thread::sleep(Duration::from_millis(200));
                         continue;
                     }
                     let mut started = 0usize;
-                    for mut task in db.downloads() {
+                    let tasks = match db.try_downloads() {
+                        Ok(tasks) => tasks,
+                        Err(error) => {
+                            eprintln!("读取下载任务失败: {error}");
+                            thread::sleep(Duration::from_millis(400));
+                            continue;
+                        }
+                    };
+                    for mut task in tasks {
                         if started >= free {
                             break;
                         }
-                        if task.status != DownloadStatus::Waiting || inflight.contains(&task.id) {
+                        if task.status != DownloadStatus::Waiting
+                            || inflight.jobs.contains_key(&task.id)
+                            || inflight
+                                .jobs
+                                .values()
+                                .any(|(path, _)| path == &task.save_path)
+                        {
                             continue;
                         }
                         task.status = DownloadStatus::Run;
                         task.status_text = "下载中".into();
-                        let _ = db.save_download(&task);
-                        inflight.insert(task.id.clone());
+                        match db.claim_download(&task.id) {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(error) => {
+                                eprintln!("领取下载任务失败: {error}");
+                                continue;
+                            }
+                        }
                         started += 1;
                         let tx: Sender<JobResult> = result_tx.clone();
                         let db_c = db.clone();
                         let sources_c = sources.clone();
-                        let enabled_c = enabled.clone();
+                        let settings_c = settings.clone();
+                        let stop_c = flag.clone();
                         let failed = task.clone();
-                        if thread::Builder::new()
+                        let task_id = task.id.clone();
+                        let save_path = task.save_path.clone();
+                        let job_lease = _lease.clone();
+                        match thread::Builder::new()
                             .name("lx-download-job".into())
                             .stack_size(crate::core::mem::WORKER_STACK)
                             .spawn(move || {
-                                let outcome = run_one(&db_c, &sources_c, &mut task, &enabled_c);
+                                let _lease = job_lease;
+                                let outcome = isolate_transfer(|| {
+                                    run_one(&db_c, &sources_c, &mut task, &settings_c, &stop_c)
+                                });
                                 let _ = tx.send(JobResult { task, outcome });
-                            })
-                            .is_err()
-                        {
-                            // Spawn failed after the row was marked Run. Report
-                            // it so the slot is freed and the UI shows an error.
-                            let _ = result_tx.send(JobResult {
-                                task: failed,
-                                outcome: JobOutcome::Failed("无法创建下载线程".into()),
-                            });
+                            }) {
+                            Ok(job) => {
+                                inflight.jobs.insert(task_id, (save_path, job));
+                            }
+                            Err(_) => {
+                                // Spawn failed after the row was marked Run. Report
+                                // it so the slot is freed and the UI shows an error.
+                                let _ = result_tx.send(JobResult {
+                                    task: failed,
+                                    outcome: JobOutcome::Failed("无法创建下载线程".into()),
+                                });
+                            }
                         }
                     }
                     thread::sleep(Duration::from_millis(if started == 0 { 400 } else { 100 }));
                 }
-                alive_thread.store(false, Ordering::Relaxed);
             });
-        if spawned.is_err() {
-            alive.store(false, Ordering::Relaxed);
-        }
-        Self { stop, alive }
+        let thread = spawned?;
+        Ok(Self {
+            stop,
+            alive,
+            thread: Some(thread),
+        })
     }
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.alive.store(false, Ordering::Relaxed);
+    }
+}
+
+struct AliveGuard(Arc<AtomicBool>);
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct Transfers {
+    stop: Arc<AtomicBool>,
+    jobs: HashMap<String, (String, thread::JoinHandle<()>)>,
+}
+impl Drop for Transfers {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for (_, (_, job)) in self.jobs.drain() {
+            let _ = job.join();
+        }
+    }
+}
+
+fn isolate_transfer(run: impl FnOnce() -> JobOutcome) -> JobOutcome {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .unwrap_or_else(|_| JobOutcome::Failed("下载线程发生异常".into()))
+}
+impl Drop for DownloadWorker {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -127,27 +222,35 @@ struct JobResult {
 
 /// Every late write-back is a guarded `UPDATE`, so a pause or removal issued
 /// while the transfer was in flight always wins and cannot be undone.
-fn finalize_download(db: &Db, result: JobResult) {
-    let JobResult { mut task, outcome } = result;
-    match outcome {
+fn finalize_download(db: &Db, result: &JobResult) -> anyhow::Result<()> {
+    let mut task = result.task.clone();
+    match &result.outcome {
         JobOutcome::Done => {
             task.status = DownloadStatus::Completed;
             task.status_text = "已完成".into();
-            let _ = db.finish_download(&task);
+            db.finish_download(&task)
         }
         JobOutcome::Failed(reason) => {
             task.status = DownloadStatus::Error;
-            task.status_text = reason;
-            let _ = db.finish_download(&task);
+            task.status_text = reason.clone();
+            db.finish_download(&task)
         }
         JobOutcome::Cancelled(reason) => {
-            db.pause_download_if_running(&task.id, &format!("已暂停（{reason}）"));
+            db.try_pause_download_if_running(&task.id, &format!("已暂停（{reason}）"))
         }
     }
 }
 
-fn cancellation(db: &Db, task: &DownloadTask, enabled: &AtomicBool) -> Option<String> {
-    if !enabled.load(Ordering::Relaxed) {
+fn cancellation(
+    db: &Db,
+    task: &DownloadTask,
+    runtime: &RuntimeSettings,
+    stop: &AtomicBool,
+) -> Option<String> {
+    if stop.load(Ordering::Relaxed) {
+        return Some("下载已停止".into());
+    }
+    if !runtime.read().download_enable {
         return Some("下载已被禁用".into());
     }
     if !matches!(db.download_status(&task.id), Some(DownloadStatus::Run)) {
@@ -156,112 +259,149 @@ fn cancellation(db: &Db, task: &DownloadTask, enabled: &AtomicBool) -> Option<St
     None
 }
 
-fn discard_part(save_path: &str) {
-    let _ = fs::remove_file(format!("{save_path}.part"));
+struct PartialFile(std::path::PathBuf);
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 fn run_one(
     db: &Db,
     sources: &SourceHub,
     task: &mut DownloadTask,
-    enabled: &AtomicBool,
+    runtime: &RuntimeSettings,
+    stop: &AtomicBool,
 ) -> JobOutcome {
-    // One settings snapshot per job — helpers must not re-read the config file.
-    let settings = Settings::load();
-    if let Some(parent) = Path::new(&task.save_path).parent() {
-        if let Err(e) = fs::create_dir_all(parent) {
-            return JobOutcome::Failed(e.to_string());
-        }
-    }
-    if Path::new(&task.save_path).exists() {
-        task.downloaded = fs::metadata(&task.save_path).map(|m| m.len()).unwrap_or(0);
-        task.total = task.downloaded;
-        return JobOutcome::Done;
-    }
-
-    let url = match resolve_download_url(sources, task, &settings) {
-        Ok(url) => url,
-        Err(e) => return JobOutcome::Failed(e),
-    };
-    if let Some(reason) = cancellation(db, task, enabled) {
+    if let Some(reason) = cancellation(db, task, runtime, stop) {
         return JobOutcome::Cancelled(reason);
     }
-    if Path::new(&url).exists() {
-        match fs::copy(&url, &task.save_path) {
-            Ok(n) => {
-                task.downloaded = n;
-                task.total = n;
-            }
-            Err(e) => return JobOutcome::Failed(e.to_string()),
-        }
-    } else {
-        let mut resp = match crate::core::http::get(&url) {
-            Ok(resp) => resp,
-            Err(e) => return JobOutcome::Failed(e),
-        };
-        if !resp.status().is_success() {
-            return JobOutcome::Failed(format!("HTTP {}", resp.status()));
-        }
-        task.total = resp.content_length().unwrap_or(0);
-        // Stream to a `.part` file so a large flac never sits in memory, and
-        // check cancellation + persist progress on a slow cadence (not per chunk).
-        let tmp = format!("{}.part", task.save_path);
-        let file = match fs::File::create(&tmp) {
-            Ok(file) => file,
-            Err(e) => return JobOutcome::Failed(e.to_string()),
-        };
-        let mut file = io::BufWriter::new(file);
-        let mut buf = [0u8; 64 * 1024];
-        let mut written = 0u64;
-        let mut last_tick = Instant::now();
-        loop {
-            if last_tick.elapsed() >= Duration::from_millis(400) {
-                if let Some(reason) = cancellation(db, task, enabled) {
-                    drop(file);
-                    discard_part(&task.save_path);
-                    return JobOutcome::Cancelled(reason);
-                }
-                db.set_download_progress(&task.id, written, task.total);
-                last_tick = Instant::now();
-            }
-            let n = match resp.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    drop(file);
-                    discard_part(&task.save_path);
-                    return JobOutcome::Failed(format!("下载中断: {e}"));
-                }
-            };
-            if let Err(e) = file.write_all(&buf[..n]) {
-                drop(file);
-                discard_part(&task.save_path);
-                return JobOutcome::Failed(e.to_string());
-            }
-            written += n as u64;
-            task.downloaded = written;
-        }
-        if let Err(e) = file.flush() {
-            drop(file);
-            discard_part(&task.save_path);
-            return JobOutcome::Failed(e.to_string());
-        }
-        drop(file);
-        if let Some(reason) = cancellation(db, task, enabled) {
-            discard_part(&task.save_path);
-            return JobOutcome::Cancelled(reason);
-        }
-        if let Err(e) = fs::rename(&tmp, &task.save_path) {
-            discard_part(&task.save_path);
-            return JobOutcome::Failed(e.to_string());
-        }
-        if task.total == 0 {
-            task.total = written;
+    let settings = runtime.snapshot();
+    let destination = std::path::PathBuf::from(&task.save_path);
+    if let Some(parent) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Err(error) = fs::create_dir_all(parent) {
+            return JobOutcome::Failed(error.to_string());
         }
     }
+    match existing_download(&destination, settings.download_skip_exist) {
+        Ok(Some(size)) => {
+            task.downloaded = size;
+            task.total = task.downloaded;
+            return JobOutcome::Done;
+        }
+        Ok(None) => {}
+        Err(error) => return JobOutcome::Failed(error.to_string()),
+    }
+    let url = match resolve_download_url(sources, task, &settings) {
+        Ok(url) => url,
+        Err(error) => return JobOutcome::Failed(error),
+    };
+    if let Some(reason) = cancellation(db, task, runtime, stop) {
+        return JobOutcome::Cancelled(reason);
+    }
+    // Never trust old progress when a retry starts a fresh, non-range transfer.
+    task.downloaded = 0;
+    task.total = 0;
+    let mut input: Box<dyn Read> = if Path::new(&url).is_file() {
+        match fs::File::open(&url).and_then(|file| Ok((file.metadata()?.len(), file))) {
+            Ok((len, file)) => {
+                task.total = len;
+                Box::new(file)
+            }
+            Err(error) => return JobOutcome::Failed(error.to_string()),
+        }
+    } else {
+        match sources.http().get(&url) {
+            Ok(response)
+                if response.status().is_success()
+                    && response.status() != reqwest::StatusCode::PARTIAL_CONTENT =>
+            {
+                task.total = response.content_length().unwrap_or(0);
+                Box::new(response)
+            }
+            Ok(response) => {
+                return JobOutcome::Failed(format!("HTTP {}，未收到完整音频", response.status()))
+            }
+            Err(error) => return JobOutcome::Failed(error),
+        }
+    };
+    if task.total > MAX_DOWNLOAD_BYTES {
+        return JobOutcome::Failed("音频文件超过 512 MiB 限制".into());
+    }
+    let temporary = destination.with_extension(format!("{}.part", uuid::Uuid::new_v4()));
+    let file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+    {
+        Ok(file) => file,
+        Err(error) => return JobOutcome::Failed(error.to_string()),
+    };
+    // Declared before the writer so unwinding closes the file before cleanup.
+    let partial = PartialFile(temporary);
+    let mut writer = io::BufWriter::new(file);
+    let mut buffer = [0u8; 64 * 1024];
+    let mut last_tick = Instant::now();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return JobOutcome::Cancelled("下载已停止".into());
+        }
+        if last_tick.elapsed() >= Duration::from_millis(400) {
+            if let Some(reason) = cancellation(db, task, runtime, stop) {
+                return JobOutcome::Cancelled(reason);
+            }
+            if let Err(error) = db.try_set_download_progress(&task.id, task.downloaded, task.total)
+            {
+                return JobOutcome::Failed(format!("保存下载进度失败: {error}"));
+            }
+            last_tick = Instant::now();
+        }
+        let count = match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) => return JobOutcome::Failed(format!("下载中断: {error}")),
+        };
+        if task.downloaded.saturating_add(count as u64) > MAX_DOWNLOAD_BYTES {
+            return JobOutcome::Failed("音频文件超过 512 MiB 限制".into());
+        }
+        if let Err(error) = writer.write_all(&buffer[..count]) {
+            return JobOutcome::Failed(error.to_string());
+        }
+        task.downloaded += count as u64;
+    }
+    drop(input);
+    if task.downloaded == 0 || (task.total != 0 && task.total != task.downloaded) {
+        return JobOutcome::Failed("音频文件为空或传输长度不完整".into());
+    }
+    task.total = task.downloaded;
+    if let Err(error) = writer.flush() {
+        return JobOutcome::Failed(error.to_string());
+    }
+    drop(writer);
+    if let Some(reason) = cancellation(db, task, runtime, stop) {
+        return JobOutcome::Cancelled(reason);
+    }
+    // Tag only the private staging file. A failure cannot corrupt an existing
+    // destination, and a removed task is checked again before publication.
+    if let Err(error) = embed_metadata(sources, task, &settings, &partial.0) {
+        return JobOutcome::Failed(format!("写入音频标签失败: {error}"));
+    }
+    // Tag writing can be disabled (and WAVE skips tags entirely). Completion
+    // must still mean that the staged response contains decodable audio.
+    if let Err(error) = super::resource::validate_audio(&partial.0) {
+        return JobOutcome::Failed(format!("下载内容不是有效音频: {error}"));
+    }
+    if let Some(reason) = cancellation(db, task, runtime, stop) {
+        return JobOutcome::Cancelled(reason);
+    }
+    if let Err(error) = fs::rename(&partial.0, &destination) {
+        return JobOutcome::Failed(error.to_string());
+    }
     write_sidecars(sources, task, &settings);
-    embed_metadata(sources, task, &settings);
-    let _ = db.save_url(&task.music.id, &task.save_path);
+    if let Err(error) = db.save_url(&task.music.id, &task.save_path) {
+        eprintln!("记录下载文件地址失败: {error}");
+    }
     JobOutcome::Done
 }
 
@@ -272,12 +412,12 @@ fn resolve_download_url(
     task: &DownloadTask,
     settings: &Settings,
 ) -> Result<String, String> {
-    if task.music.source == crate::core::models::Source::Local {
+    if task.music.file_path.is_some() || task.music.source == crate::core::models::Source::Local {
         return task
             .music
             .file_path
             .clone()
-            .filter(|p| Path::new(p).exists())
+            .filter(|p| Path::new(p).is_file())
             .ok_or_else(|| "本地文件不存在".to_string());
     }
 
@@ -298,25 +438,36 @@ fn resolve_download_url(
 
     let active = sources.active_api_id();
     let mut last_err = "未获取到下载地址".to_string();
-    for api in SourceHub::load_user_apis() {
-        if api.id == active {
+    for api in sources.user_apis().map_err(|error| error.to_string())? {
+        if api.id == active || !api.is_js() || !api.enabled {
             continue;
         }
-        match sources.activate_user_api(&api.id) {
-            Ok(()) => match sources.music_url_quality(&task.music, task.quality) {
-                Ok(url) if !url.is_empty() => {
-                    eprintln!("download retry succeeded via {}", api.name);
-                    let _ = sources.activate_user_api(&active);
-                    return Ok(url);
-                }
-                Ok(_) => last_err = format!("{} 返回空地址", api.name),
-                Err(e) => last_err = format!("{}: {e}", api.name),
-            },
-            Err(e) => last_err = format!("切换到 {} 失败: {e}", api.name),
+        match sources.download_url_from_api(&api, &task.music, task.quality) {
+            Ok(url) if !url.is_empty() => {
+                eprintln!("download retry succeeded via {}", api.name);
+                return Ok(url);
+            }
+            Ok(_) => last_err = format!("{} 返回空地址", api.name),
+            Err(e) => last_err = format!("{}: {e}", api.name),
         }
     }
-    let _ = sources.activate_user_api(&active);
     Err(last_err)
+}
+
+/// Both enqueue and worker execution use this policy, including after restart.
+/// A stale HTML/error file must not count as a completed audio download.
+pub(crate) fn existing_download(path: &Path, skip: bool) -> anyhow::Result<Option<u64>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            anyhow::ensure!(metadata.is_file(), "下载目标不是普通文件");
+            Ok(
+                (skip && metadata.len() > 0 && super::resource::validate_audio(path).is_ok())
+                    .then_some(metadata.len()),
+            )
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn write_sidecars(sources: &SourceHub, task: &DownloadTask, settings: &Settings) {
@@ -327,7 +478,12 @@ fn write_sidecars(sources: &SourceHub, task: &DownloadTask, settings: &Settings)
         return;
     };
     if !lyric.lyric.is_empty() {
-        write_text_sidecar(&task.save_path, "lrc", &lyric.lyric, &settings.download_lrc_format);
+        write_text_sidecar(
+            &task.save_path,
+            "lrc",
+            &lyric.lyric,
+            &settings.download_lrc_format,
+        );
     }
     if settings.download_tlrc {
         if let Some(t) = lyric.tlyric.as_deref().filter(|s| !s.is_empty()) {
@@ -356,16 +512,20 @@ fn write_text_sidecar(audio_path: &str, ext: &str, text: &str, format: &str) {
     }
 }
 
-fn embed_metadata(sources: &SourceHub, task: &DownloadTask, settings: &Settings) {
-    let path = Path::new(&task.save_path);
-    let ext = path
+fn embed_metadata(
+    sources: &SourceHub,
+    task: &DownloadTask,
+    settings: &Settings,
+    path: &Path,
+) -> Result<(), String> {
+    let ext = Path::new(&task.save_path)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     if matches!(ext.as_str(), "wav" | "pcm") {
         eprintln!("skip tag embed for unsupported container: {ext}");
-        return;
+        return Ok(());
     }
     if !(settings.download_embed_pic
         || settings.download_embed_lyric
@@ -373,13 +533,15 @@ fn embed_metadata(sources: &SourceHub, task: &DownloadTask, settings: &Settings)
         || settings.download_embed_rlyric
         || settings.download_embed_lxlyric)
     {
-        return;
+        return Ok(());
     }
 
-    let Ok(mut tagged) = Probe::open(path).and_then(|p| p.read()) else {
-        eprintln!("tag embed: cannot open {}", task.save_path);
-        return;
-    };
+    let mut tagged = Probe::open(path)
+        .map_err(|e| e.to_string())?
+        .guess_file_type()
+        .map_err(|e| e.to_string())?
+        .read()
+        .map_err(|e| e.to_string())?;
     let tag_type = tagged.primary_tag_type();
     let tag = if let Some(existing) = tagged.primary_tag_mut() {
         existing
@@ -400,21 +562,25 @@ fn embed_metadata(sources: &SourceHub, task: &DownloadTask, settings: &Settings)
 
     if settings.download_embed_pic {
         if let Some(pic_url) = sources.pic(&task.music) {
-            if let Ok(bytes) = fetch_bytes(&pic_url) {
+            if let Ok(bytes) = fetch_bytes(sources.http(), &pic_url) {
                 let mime = guess_mime(&pic_url, &bytes);
-                let picture = Picture::new_unchecked(
-                    PictureType::CoverFront,
-                    Some(mime),
-                    None,
-                    bytes,
-                );
+                let picture =
+                    Picture::new_unchecked(PictureType::CoverFront, Some(mime), None, bytes);
                 tag.remove_picture_type(PictureType::CoverFront);
                 tag.push_picture(picture);
             }
         }
     }
 
-    let lyric = sources.lyric(&task.music).unwrap_or_default();
+    let lyric = if settings.download_embed_lyric
+        || settings.download_embed_tlyric
+        || settings.download_embed_rlyric
+        || settings.download_embed_lxlyric
+    {
+        sources.lyric(&task.music).unwrap_or_default()
+    } else {
+        Default::default()
+    };
     if settings.download_embed_lyric && !lyric.lyric.is_empty() {
         insert_lyrics(tag, &lyric.lyric, "lyrics");
     }
@@ -436,9 +602,9 @@ fn embed_metadata(sources: &SourceHub, task: &DownloadTask, settings: &Settings)
         }
     }
 
-    if let Err(e) = tagged.save_to_path(path, WriteOptions::default()) {
-        eprintln!("tag embed save failed: {e}");
-    }
+    tagged
+        .save_to_path(path, WriteOptions::default())
+        .map_err(|e| e.to_string())
 }
 
 fn insert_lyrics(tag: &mut Tag, text: &str, description: &str) {
@@ -455,15 +621,16 @@ fn insert_lyrics(tag: &mut Tag, text: &str, description: &str) {
 
 const MAX_COVER_BYTES: u64 = 1024 * 1024;
 
-fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+fn fetch_bytes(http: &crate::core::http::HttpClient, url: &str) -> Result<Vec<u8>, String> {
     if Path::new(url).exists() {
-        let meta = fs::metadata(url).map_err(|e| e.to_string())?;
-        if meta.len() > MAX_COVER_BYTES {
+        let file = fs::File::open(url).map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.len() > MAX_COVER_BYTES {
             return Err("封面文件过大".into());
         }
-        return fs::read(url).map_err(|e| e.to_string());
+        return read_cover(file);
     }
-    let resp = crate::core::http::get(url)?;
+    let resp = http.get(url)?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -473,11 +640,13 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     {
         return Err("封面响应过大".into());
     }
+    read_cover(resp)
+}
+
+fn read_cover(input: impl Read) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
-    let mut limited = resp.take(MAX_COVER_BYTES + 1);
-    limited
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+    let mut limited = input.take(MAX_COVER_BYTES + 1);
+    limited.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_COVER_BYTES {
         return Err("封面响应过大".into());
     }
@@ -494,5 +663,324 @@ fn guess_mime(url: &str, bytes: &[u8]) -> MimeType {
         MimeType::Bmp
     } else {
         MimeType::Jpeg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        core::models::{MusicInfo, Quality},
+        source::registry::UserApiRegistry,
+        test_support::TestDb,
+    };
+
+    fn sources(fixture: &TestDb, settings: Arc<RuntimeSettings>) -> Arc<SourceHub> {
+        Arc::new(SourceHub::with_registry(
+            fixture.db(),
+            settings,
+            UserApiRegistry::new(fixture.dir.join("apis.json"), fixture.dir.join("scripts")),
+        ))
+    }
+
+    fn task(fixture: &TestDb) -> DownloadTask {
+        let input = fixture.dir.join("source.wav");
+        fs::write(&input, crate::test_support::wav()).unwrap();
+        DownloadTask {
+            id: "job".into(),
+            music: MusicInfo::local(
+                "local-track".into(),
+                "track".into(),
+                String::new(),
+                String::new(),
+                input.to_str().unwrap().into(),
+                0,
+            ),
+            status: DownloadStatus::Run,
+            status_text: String::new(),
+            downloaded: 0,
+            total: 0,
+            quality: Quality::Wav,
+            save_path: fixture.dir.join("output.wav").to_str().unwrap().into(),
+        }
+    }
+
+    #[test]
+    fn second_scheduler_cannot_recover_a_live_workers_jobs() {
+        let fixture = TestDb::new();
+        let settings = Arc::new(RuntimeSettings::new(Settings {
+            download_enable: false,
+            ..Settings::default()
+        }));
+        let sources = sources(&fixture, settings.clone());
+        let first = DownloadWorker::spawn(fixture.db(), sources.clone(), settings.clone()).unwrap();
+        let task = task(&fixture);
+        fixture.db().save_download(&task).unwrap();
+        let other = Arc::new(Db::open(fixture.dir.join("test.sqlite")).unwrap());
+        let second = DownloadWorker::spawn(other, sources.clone(), settings.clone());
+        assert!(
+            second.is_err(),
+            "a second scheduler must not reset the first scheduler's jobs"
+        );
+        assert_eq!(
+            fixture.db().download_status(&task.id),
+            Some(DownloadStatus::Run)
+        );
+        drop(first);
+        let replacement = DownloadWorker::spawn(fixture.db(), sources, settings).unwrap();
+        assert_eq!(
+            fixture.db().download_status(&task.id),
+            Some(DownloadStatus::Waiting)
+        );
+        drop(replacement);
+    }
+
+    #[test]
+    fn empty_existing_file_is_retried_instead_of_marked_complete() {
+        let fixture = TestDb::new();
+        let settings = Arc::new(RuntimeSettings::new(Settings::default()));
+        let sources = sources(&fixture, settings.clone());
+        let mut task = task(&fixture);
+        fs::write(&task.save_path, b"").unwrap();
+        fixture.db().save_download(&task).unwrap();
+        assert!(matches!(
+            run_one(
+                &fixture.db(),
+                &sources,
+                &mut task,
+                &settings,
+                &AtomicBool::new(false)
+            ),
+            JobOutcome::Done
+        ));
+        assert!(task.downloaded > 0);
+        assert_eq!(
+            fs::read(&task.save_path).unwrap(),
+            crate::test_support::wav()
+        );
+    }
+
+    #[test]
+    fn existing_directory_is_not_a_completed_audio_file() {
+        let fixture = TestDb::new();
+        let settings = Arc::new(RuntimeSettings::new(Settings::default()));
+        let sources = sources(&fixture, settings.clone());
+        let mut task = task(&fixture);
+        fs::create_dir(&task.save_path).unwrap();
+        fixture.db().save_download(&task).unwrap();
+        assert!(matches!(
+            run_one(
+                &fixture.db(),
+                &sources,
+                &mut task,
+                &settings,
+                &AtomicBool::new(false)
+            ),
+            JobOutcome::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn metadata_failure_preserves_destination_and_cleans_staging() {
+        let fixture = TestDb::new();
+        let settings = Arc::new(RuntimeSettings::new(Settings {
+            download_skip_exist: false,
+            download_embed_pic: true,
+            ..Settings::default()
+        }));
+        let sources = sources(&fixture, settings.clone());
+        let mut task = task(&fixture);
+        task.save_path = fixture.dir.join("output.mp3").to_str().unwrap().into();
+        fs::write(task.music.file_path.as_ref().unwrap(), b"invalid audio").unwrap();
+        fs::write(&task.save_path, b"existing destination").unwrap();
+        fixture.db().save_download(&task).unwrap();
+        let result = run_one(
+            &fixture.db(),
+            &sources,
+            &mut task,
+            &settings,
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(result, JobOutcome::Failed(ref error) if error.contains("标签")));
+        assert_eq!(fs::read(&task.save_path).unwrap(), b"existing destination");
+        assert!(!fs::read_dir(&fixture.dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|ext| ext == "part")));
+    }
+
+    #[test]
+    fn metadata_uses_content_probe_for_private_part_file() {
+        let fixture = TestDb::new();
+        let settings = Arc::new(RuntimeSettings::new(Settings {
+            download_embed_pic: true,
+            download_embed_lxlyric: false,
+            ..Settings::default()
+        }));
+        let sources = sources(&fixture, settings.clone());
+        let mut task = task(&fixture);
+        // Use an unknown final extension to exercise metadata independently of
+        // the explicit WAV/PCM opt-out. The staging container is valid WAVE.
+        task.save_path = fixture.dir.join("output.audio").to_str().unwrap().into();
+        let staging = fixture.dir.join("private.part");
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&40u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4u32.to_le_bytes());
+        wav.extend_from_slice(&[0; 4]);
+        fs::write(&staging, wav).unwrap();
+        embed_metadata(&sources, &task, &settings.snapshot(), &staging).unwrap();
+        let tagged = Probe::open(&staging)
+            .unwrap()
+            .guess_file_type()
+            .unwrap()
+            .read()
+            .unwrap();
+        assert_eq!(
+            tagged.primary_tag().unwrap().title().as_deref(),
+            Some("track")
+        );
+    }
+
+    #[test]
+    fn cancelled_download_never_replaces_the_destination() {
+        let fixture = TestDb::new();
+        let settings = Arc::new(RuntimeSettings::new(Settings::default()));
+        let sources = sources(&fixture, settings.clone());
+        let mut task = task(&fixture);
+        fixture.db().save_download(&task).unwrap();
+        assert!(matches!(
+            run_one(
+                &fixture.db(),
+                &sources,
+                &mut task,
+                &settings,
+                &AtomicBool::new(true)
+            ),
+            JobOutcome::Cancelled(_)
+        ));
+        assert!(!Path::new(&task.save_path).exists());
+    }
+
+    #[test]
+    fn transfer_panic_reports_failure_and_cleans_staging() {
+        let fixture = TestDb::new();
+        let path = fixture.dir.join("panic.part");
+        let result = isolate_transfer(|| {
+            let _partial = PartialFile(path.clone());
+            fs::write(&path, b"partial").unwrap();
+            panic!("fixture transfer panic");
+        });
+        assert!(matches!(result, JobOutcome::Failed(_)));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn finalization_errors_can_be_retried_and_pause_wins() {
+        let fixture = TestDb::new();
+        let task = task(&fixture);
+        fixture.db().save_download(&task).unwrap();
+        let writer = rusqlite::Connection::open(fixture.dir.join("test.sqlite")).unwrap();
+        writer.execute_batch("CREATE TRIGGER fail_finish BEFORE UPDATE ON download_list WHEN NEW.status = 'Completed' BEGIN SELECT RAISE(FAIL, 'fixture write failure'); END;").unwrap();
+        let result = JobResult {
+            task,
+            outcome: JobOutcome::Done,
+        };
+        assert!(finalize_download(&fixture.db(), &result).is_err());
+        assert_eq!(
+            fixture.db().download_status(&result.task.id),
+            Some(DownloadStatus::Run)
+        );
+        writer.execute_batch("DROP TRIGGER fail_finish").unwrap();
+        finalize_download(&fixture.db(), &result).unwrap();
+        assert_eq!(
+            fixture.db().download_status(&result.task.id),
+            Some(DownloadStatus::Completed)
+        );
+        fixture.db().save_download(&result.task).unwrap();
+        fixture
+            .db()
+            .try_pause_download_if_running(&result.task.id, "paused")
+            .unwrap();
+        finalize_download(&fixture.db(), &result).unwrap();
+        assert_eq!(
+            fixture.db().download_status(&result.task.id),
+            Some(DownloadStatus::Pause)
+        );
+    }
+
+    #[test]
+    fn cover_limit_is_enforced_while_reading() {
+        assert!(read_cover(std::io::repeat(0).take(MAX_COVER_BYTES + 1)).is_err());
+        assert_eq!(read_cover(&b"cover"[..]).unwrap(), b"cover");
+    }
+
+    #[test]
+    fn invalid_audio_is_rejected_even_when_tag_writing_is_disabled() {
+        let fixture = TestDb::new();
+        let settings = Arc::new(RuntimeSettings::new(Settings {
+            download_skip_exist: false,
+            download_embed_pic: false,
+            download_embed_lyric: false,
+            download_embed_tlyric: false,
+            download_embed_rlyric: false,
+            download_embed_lxlyric: false,
+            ..Settings::default()
+        }));
+        let sources = sources(&fixture, settings.clone());
+        let mut task = task(&fixture);
+        fs::write(
+            task.music.file_path.as_ref().unwrap(),
+            b"<html>upstream error</html>",
+        )
+        .unwrap();
+        fs::write(&task.save_path, b"existing file").unwrap();
+        fixture.db().save_download(&task).unwrap();
+        let result = run_one(
+            &fixture.db(),
+            &sources,
+            &mut task,
+            &settings,
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(result, JobOutcome::Failed(ref error) if error.contains("有效音频")));
+        assert_eq!(fs::read(&task.save_path).unwrap(), b"existing file");
+        assert!(!fs::read_dir(&fixture.dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "part")));
+    }
+
+    #[test]
+    fn oversized_download_is_rejected_before_creating_staging_file() {
+        let fixture = TestDb::new();
+        let settings = Arc::new(RuntimeSettings::new(Settings::default()));
+        let sources = sources(&fixture, settings.clone());
+        let mut task = task(&fixture);
+        let input = fs::OpenOptions::new()
+            .write(true)
+            .open(task.music.file_path.as_ref().unwrap())
+            .unwrap();
+        input.set_len(MAX_DOWNLOAD_BYTES + 1).unwrap();
+        drop(input);
+        fixture.db().save_download(&task).unwrap();
+        let result = run_one(
+            &fixture.db(),
+            &sources,
+            &mut task,
+            &settings,
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(result, JobOutcome::Failed(ref error) if error.contains("512 MiB")));
+        assert!(!Path::new(&task.save_path).exists());
+        assert_eq!(task.downloaded, 0);
     }
 }

@@ -1,0 +1,174 @@
+//! One resumable track, saved on commands. No timer, resident worker or queue history.
+use super::*;
+use serde::{Deserialize, Serialize};
+
+const KEY: &str = "playback_session_v1";
+const MAX_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Session {
+    music: MusicInfo,
+    list_id: String,
+    anchor_id: Option<String>,
+    temporary: bool,
+    position_ms: u64,
+    playing: bool,
+}
+
+#[derive(Default)]
+struct Pending {
+    value: Option<Option<Session>>,
+    scheduled: bool,
+}
+
+pub(super) struct SessionWriter {
+    db: Arc<Db>,
+    pending: Mutex<Pending>,
+    write_lock: Mutex<()>,
+}
+
+impl SessionWriter {
+    pub fn clear(self: &Arc<Self>) {
+        self.save(None);
+    }
+    pub fn new(db: Arc<Db>) -> Arc<Self> {
+        Arc::new(Self {
+            db,
+            pending: Mutex::new(Pending::default()),
+            write_lock: Mutex::new(()),
+        })
+    }
+
+    fn save(self: &Arc<Self>, session: Option<Session>) {
+        let mut pending = self.pending.lock();
+        pending.value = Some(session);
+        if pending.scheduled {
+            return;
+        }
+        pending.scheduled = true;
+        drop(pending);
+        let writer = self.clone();
+        crate::core::worker::spawn_urgent(move || {
+            if let Err(error) = writer.flush() {
+                eprintln!("保存播放进度失败: {error}");
+            }
+        });
+    }
+
+    /// Serializes async writes with the final synchronous shutdown flush.
+    pub fn flush(&self) -> anyhow::Result<()> {
+        let _write = self.write_lock.lock();
+        let mut error = None;
+        loop {
+            let value = {
+                let mut pending = self.pending.lock();
+                match pending.value.take() {
+                    Some(value) => value,
+                    None => {
+                        pending.scheduled = false;
+                        break;
+                    }
+                }
+            };
+            let result = (|| {
+                let raw = serde_json::to_string(&value)?;
+                anyhow::ensure!(raw.len() <= MAX_BYTES, "播放记录过大，无法保存");
+                self.db.try_set_kv(KEY, &raw)
+            })();
+            if let Err(problem) = result {
+                error = Some(problem);
+            }
+        }
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Player {
+    /// Caller holds `control`; snapshot and command ordering are consistent.
+    pub(super) fn save_session_locked(&self) {
+        if !self.settings.read().is_save_play_time {
+            return;
+        }
+        let session = self.current().map(|music| Session {
+            music: MusicInfo {
+                duration_ms: self.duration_ms(),
+                ..(*music).clone()
+            },
+            list_id: self.queue_list_id(),
+            anchor_id: self.queue.lock().get(self.index()).map(|m| m.id.clone()),
+            temporary: self.temporary.load(Ordering::Relaxed),
+            position_ms: self.position_ms(),
+            playing: self.desired_playing.load(Ordering::Relaxed),
+        });
+        self.session_writer.save(session);
+    }
+
+    /// Restores identity before loading. A paused session performs no resource IO
+    /// until Play, and startup never overrides an intervening manual command.
+    pub fn restore_session(self: &Arc<Self>, auto_play: bool) -> anyhow::Result<bool> {
+        if !self.settings.read().is_save_play_time {
+            return Ok(false);
+        }
+        let Some(raw) = self.db.get_kv(KEY) else {
+            return Ok(false);
+        };
+        anyhow::ensure!(raw.len() <= MAX_BYTES, "播放记录过大");
+        let Some(session) = serde_json::from_str::<Option<Session>>(&raw)? else {
+            return Ok(false);
+        };
+        anyhow::ensure!(!session.music.id.is_empty(), "播放记录缺少歌曲标识");
+        let mut songs = self.db.list_musics(&session.list_id)?;
+        let wanted = if session.temporary {
+            session.anchor_id.as_deref()
+        } else {
+            Some(session.music.id.as_str())
+        };
+        let index = wanted.and_then(|id| songs.iter().position(|m| m.id == id));
+        // The saved song can be a search result, downloaded file, or a song removed
+        // from its playlist. Never silently resume a different song at an old index.
+        let (list_id, index, temporary) = match index {
+            Some(index) => {
+                if !session.temporary {
+                    songs[index] = session.music.clone();
+                }
+                (session.list_id, index, session.temporary)
+            }
+            None => {
+                songs = vec![session.music.clone()];
+                (LIST_TEMP.into(), 0, false)
+            }
+        };
+        let _control = self.control.lock();
+        if self.closed.load(Ordering::Acquire)
+            || self.load_gen.load(Ordering::Relaxed) != 0
+            || self.current().is_some()
+        {
+            return Ok(false);
+        }
+        let position =
+            if session.music.duration_ms > 0 && session.position_ms >= session.music.duration_ms {
+                0
+            } else {
+                session.position_ms.min(7 * 24 * 60 * 60 * 1000)
+            };
+        *self.queue.lock() = songs.into();
+        *self.queue_index.lock() = index;
+        *self.queue_list_id.lock() = list_id;
+        self.temporary.store(temporary, Ordering::Relaxed);
+        *self.current.lock() = Some(Arc::new(session.music.clone()));
+        self.duration_ms
+            .store(session.music.duration_ms, Ordering::Relaxed);
+        self.paused_at_ms.store(position, Ordering::Relaxed);
+        self.load_gen.fetch_add(1, Ordering::Relaxed);
+        self.set_status("已恢复播放进度，点击播放继续");
+        self.emit_track_change();
+        self.emit(PlayerEvent::QueueChange);
+        if auto_play && session.playing {
+            self.load_at_locked(session.music, position);
+        }
+        Ok(true)
+    }
+}

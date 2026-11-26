@@ -4,19 +4,23 @@
 //! Global shortcuts use `global-hotkey` and are disabled on Wayland
 //! (compositors reject global grabs for security).
 
-use crate::core::state::AppState;
+use crate::application::state::AppState;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use gtk::prelude::*;
-use gtk::{glib, ApplicationWindow, Shortcut, ShortcutAction, ShortcutController, ShortcutTrigger};
+use gtk::{glib, ApplicationWindow, Shortcut, ShortcutController, ShortcutTrigger};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub struct HotKeyManager {
     global: Mutex<Option<GlobalHotKeyManager>>,
     /// Map of global-hotkey id → action name.
     global_ids: Mutex<HashMap<u32, String>>,
+    stop: Mutex<Option<crossbeam_channel::Sender<()>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    alive: Arc<AtomicBool>,
 }
 
 impl HotKeyManager {
@@ -24,34 +28,40 @@ impl HotKeyManager {
         Self {
             global: Mutex::new(None),
             global_ids: Mutex::new(HashMap::new()),
+            stop: Mutex::new(None),
+            worker: Mutex::new(None),
+            alive: Arc::new(AtomicBool::new(true)),
         }
     }
 
     pub fn attach_local(&self, window: &ApplicationWindow, state: &Arc<AppState>) {
-        if !state.settings.lock().hotkey_local_enable {
+        if !state.settings.read().hotkey_local_enable {
             return;
         }
         let controller = ShortcutController::new();
         controller.set_scope(gtk::ShortcutScope::Local);
-        let bindings = state.settings.lock().hotkey_local.clone();
+        let bindings = state.settings.read().hotkey_local.clone();
         for (name, accel) in bindings {
             if accel.trim().is_empty() {
                 continue;
             }
             let Some(trigger) = ShortcutTrigger::parse_string(&normalize_gtk_accel(&accel)) else {
+                state.toast(format!("快捷键格式无效: {name} = {accel}"));
                 continue;
             };
             let state_c = state.clone();
             let action_name = name.clone();
-            let action = ShortcutAction::parse_string("activate").unwrap_or_else(|| {
-                // Fallback: custom callback via ClosureAction isn't always available;
-                // use a named action on the window instead.
-                ShortcutAction::parse_string("nothing").unwrap()
-            });
-            let _ = action;
             let shortcut = Shortcut::builder()
                 .trigger(&trigger)
                 .action(&gtk::CallbackAction::new(move |_, _| {
+                    let enabled = {
+                        let settings = state_c.settings.read();
+                        settings.hotkey_local_enable
+                            && settings.hotkey_local.get(&action_name) == Some(&accel)
+                    };
+                    if !enabled {
+                        return glib::Propagation::Proceed;
+                    }
                     dispatch_action(&state_c, &action_name);
                     glib::Propagation::Stop
                 }))
@@ -62,7 +72,10 @@ impl HotKeyManager {
     }
 
     pub fn start_global(&self, state: Arc<AppState>) {
-        if !state.settings.lock().hotkey_global_enable {
+        if self.global.lock().is_some() {
+            return;
+        }
+        if !state.settings.read().hotkey_global_enable {
             return;
         }
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -74,7 +87,7 @@ impl HotKeyManager {
             return;
         };
         let mut ids = HashMap::new();
-        for (name, accel) in state.settings.lock().hotkey_global.clone() {
+        for (name, accel) in state.settings.read().hotkey_global.clone() {
             if accel.trim().is_empty() {
                 continue;
             }
@@ -90,12 +103,18 @@ impl HotKeyManager {
         let state_c = state.clone();
         let id_map = self.global_ids.lock().clone();
         // Block off the GTK loop: wake the UI only when a hotkey actually fires.
-        let _ = std::thread::Builder::new()
+        let (stop, stopped) = crossbeam_channel::bounded(1);
+        let alive = self.alive.clone();
+        let worker = std::thread::Builder::new()
             .name("lx-hotkey".into())
             .stack_size(crate::core::mem::WORKER_STACK)
             .spawn(move || {
                 let rx = GlobalHotKeyEvent::receiver();
-                while let Ok(event) = rx.recv() {
+                loop {
+                    let event = crossbeam_channel::select_biased! {
+                        recv(stopped) -> _ => break,
+                        recv(rx) -> event => match event { Ok(event) => event, Err(_) => break },
+                    };
                     if event.state != HotKeyState::Pressed {
                         continue;
                     }
@@ -103,11 +122,50 @@ impl HotKeyManager {
                         continue;
                     };
                     let state = state_c.clone();
+                    let alive = alive.clone();
                     let _ = glib::idle_add_once(move || {
+                        if !alive.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let enabled = {
+                            let settings = state.settings.read();
+                            settings.hotkey_global_enable
+                                && settings
+                                    .hotkey_global
+                                    .get(&name)
+                                    .and_then(|accel| parse_global_accel(accel))
+                                    .is_some_and(|key| key.id() == event.id)
+                        };
+                        if !enabled {
+                            return;
+                        }
                         dispatch_action(&state, &name);
                     });
                 }
             });
+        match worker {
+            Ok(worker) => {
+                *self.stop.lock() = Some(stop);
+                *self.worker.lock() = Some(worker);
+            }
+            Err(error) => {
+                self.global.lock().take();
+                self.global_ids.lock().clear();
+                state.toast(format!("无法启动全局快捷键: {error}"));
+            }
+        }
+    }
+}
+
+impl Drop for HotKeyManager {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        if let Some(stop) = self.stop.get_mut().take() {
+            let _ = stop.try_send(());
+        }
+        if let Some(worker) = self.worker.get_mut().take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -136,16 +194,13 @@ fn dispatch_action(state: &Arc<AppState>, name: &str) {
             }
         }
         "hide_toggle" => {
-            // Window show/hide is owned by the UI; toast as a stand-in until the
-            // tray controller wires a shared handle.
-            state.toast("切换主窗口显示（请使用托盘菜单）");
+            crate::ui::toggle_main_window();
         }
         "desktop_lyric" => {
-            let enable = {
-                let mut s = state.settings.lock();
+            let enable = state.update_settings(|s| {
                 s.desktop_lyric_enable = !s.desktop_lyric_enable;
                 s.desktop_lyric_enable
-            };
+            });
             state.persist();
             state.toast(if enable {
                 "桌面歌词已开启"
@@ -164,7 +219,7 @@ fn normalize_gtk_accel(accel: &str) -> String {
         .replace("Ctrl", "<Control>")
         .replace("Alt", "<Alt>")
         .replace("Shift", "<Shift>")
-        .replace("space", "space")
+        .replace(">+", ">")
 }
 
 fn parse_global_accel(accel: &str) -> Option<HotKey> {
@@ -172,6 +227,13 @@ fn parse_global_accel(accel: &str) -> Option<HotKey> {
     let mut code = None;
     for part in accel.split('+') {
         let p = part.trim();
+        if !matches!(
+            p.to_ascii_lowercase().as_str(),
+            "ctrl" | "control" | "alt" | "shift" | "super" | "meta" | "win"
+        ) && code.is_some()
+        {
+            return None;
+        }
         match p.to_ascii_lowercase().as_str() {
             "ctrl" | "control" => mods |= Modifiers::CONTROL,
             "alt" => mods |= Modifiers::ALT,
@@ -182,6 +244,9 @@ fn parse_global_accel(accel: &str) -> Option<HotKey> {
             "right" => code = Some(Code::ArrowRight),
             "up" => code = Some(Code::ArrowUp),
             "down" => code = Some(Code::ArrowDown),
+            "mediaplaypause" => code = Some(Code::MediaPlayPause),
+            "medianexttrack" => code = Some(Code::MediaTrackNext),
+            "mediaprevioustrack" => code = Some(Code::MediaTrackPrevious),
             other if other.len() == 1 => {
                 let c = other.chars().next()?.to_ascii_uppercase();
                 code = match c {
@@ -211,10 +276,10 @@ fn parse_global_accel(accel: &str) -> Option<HotKey> {
                     'X' => Some(Code::KeyX),
                     'Y' => Some(Code::KeyY),
                     'Z' => Some(Code::KeyZ),
-                    _ => None,
+                    _ => return None,
                 };
             }
-            _ => {}
+            _ => return None,
         }
     }
     Some(HotKey::new(Some(mods), code?))

@@ -1,56 +1,62 @@
-use crate::core::db::Db;
+use crate::core::http::HttpClient;
 use crate::core::models::{LyricInfo, MusicInfo, OnlineSongList, Source};
-use crate::core::settings::Settings;
-use parking_lot::Mutex;
-use reqwest::blocking::{Client, ClientBuilder};
+use crate::core::runtime_settings::RuntimeSettings;
 use serde_json::Value;
 use std::io::Read;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MAX_JSON_BYTES: u64 = 2 * 1024 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_module_http_song_identity_matches_platform_and_separates_providers() {
+        let parse = |id: &str, source: &str, endpoint: &str| {
+            parse_music(
+                serde_json::json!({"id": id, "source": source, "name": "song"}),
+                endpoint,
+            )
+            .unwrap()
+        };
+        let kw = parse("42", "kw", "https://one.test");
+        let wy = parse("42", "wy", "https://one.test");
+        assert_eq!(kw.id, "kw_42");
+        assert_eq!(kw.song_id.as_deref(), Some("42"));
+        assert_ne!(kw.id, wy.id);
+        assert_eq!(kw.id, parse("kw_42", "kw", "https://two.test").id);
+        assert_ne!(
+            parse("42", "custom", "https://one.test").id,
+            parse("42", "custom", "https://two.test").id
+        );
+        assert!(parse_music(
+            serde_json::json!({"id": "42", "source": "typo"}),
+            "https://one.test"
+        )
+        .is_none());
+    }
+}
 
 /// Optional HTTP proxy for extended APIs (songlist search, lyric, pic).
 /// Discovery and playback no longer fall back here by default.
 pub struct CustomSource {
-    db: Arc<Db>,
-    client: Mutex<(String, Client, Instant)>,
+    settings: Arc<RuntimeSettings>,
+    http: HttpClient,
 }
-
 impl CustomSource {
-    pub fn new(db: Arc<Db>) -> Self {
-        let settings = Settings::load();
-        let fingerprint = proxy_fingerprint(&settings);
-        let client = build_client(&settings);
-        Self {
-            db,
-            client: Mutex::new((fingerprint, client, Instant::now())),
-        }
+    pub fn new(settings: Arc<RuntimeSettings>, http: HttpClient) -> Self {
+        Self { settings, http }
     }
-
     pub fn set_endpoint(&self, endpoint: &str) -> anyhow::Result<()> {
-        let endpoint = endpoint.trim().trim_end_matches('/');
-        self.db.set_kv("custom_endpoint", endpoint);
+        let endpoint = crate::core::http::source_endpoint(endpoint)?;
+        self.settings
+            .update(|settings| settings.custom_source_endpoint = endpoint.to_owned());
         Ok(())
     }
-
     pub fn endpoint(&self) -> String {
-        let from_db = self
-            .db
-            .get_kv("custom_endpoint")
-            .unwrap_or_default()
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        if !from_db.is_empty() {
-            return from_db;
-        }
-        // Fall back to settings file so a one-sided save still works after restart.
-        Settings::load()
-            .custom_source_endpoint
-            .trim()
-            .trim_end_matches('/')
-            .to_string()
+        self.settings.read().custom_source_endpoint.clone()
     }
 
     pub fn configured(&self) -> bool {
@@ -70,7 +76,7 @@ impl CustomSource {
             page.max(1)
         );
         let json = self.get_json(&url)?;
-        Ok(parse_music_list(&json))
+        Ok(parse_music_list(&json, &base))
     }
 
     pub fn search_songlists(
@@ -136,31 +142,23 @@ impl CustomSource {
         Ok(json_str(&json, &["url", "pic", "pic_url", "data.url"]))
     }
 
-    fn client(&self) -> Client {
-        let mut guard = self.client.lock();
-        if guard.2.elapsed() >= Duration::from_secs(2) {
-            let settings = Settings::load();
-            let fingerprint = proxy_fingerprint(&settings);
-            if guard.0 != fingerprint {
-                *guard = (fingerprint, build_client(&settings), Instant::now());
-            } else {
-                guard.2 = Instant::now();
-            }
-        }
-        guard.1.clone()
-    }
-
     fn get_json(&self, url: &str) -> anyhow::Result<Value> {
-        let client = self.client();
-        let resp = client.get(url).send().map_err(|e| {
-            anyhow::anyhow!("请求失败 {url}: {e}")
-        })?;
+        let client = self
+            .http
+            .client_with("lx-music-gtk/0.1", Duration::from_secs(12))?;
+        let resp = client
+            .get(url)
+            .send()
+            .map_err(|e| anyhow::anyhow!("请求失败 {url}: {e}"))?;
         let status = resp.status();
         if resp
             .content_length()
             .is_some_and(|size| size > MAX_JSON_BYTES)
         {
-            anyhow::bail!("HTTP 响应过大 @ {url}（超过 {} MB）", MAX_JSON_BYTES / 1024 / 1024);
+            anyhow::bail!(
+                "HTTP 响应过大 @ {url}（超过 {} MB）",
+                MAX_JSON_BYTES / 1024 / 1024
+            );
         }
         let mut body = String::new();
         let mut limited = resp.take(MAX_JSON_BYTES + 1);
@@ -168,7 +166,10 @@ impl CustomSource {
             anyhow::bail!("读取响应失败 @ {url}: {e}");
         }
         if body.len() as u64 > MAX_JSON_BYTES {
-            anyhow::bail!("HTTP 响应过大 @ {url}（超过 {} MB）", MAX_JSON_BYTES / 1024 / 1024);
+            anyhow::bail!(
+                "HTTP 响应过大 @ {url}（超过 {} MB）",
+                MAX_JSON_BYTES / 1024 / 1024
+            );
         }
         if !status.is_success() {
             let preview: String = body.chars().take(180).collect();
@@ -181,53 +182,14 @@ impl CustomSource {
     }
 }
 
-fn proxy_fingerprint(settings: &Settings) -> String {
-    if settings.proxy_enable && !settings.proxy_host.is_empty() {
-        format!(
-            "{}:{}",
-            settings.proxy_host,
-            if settings.proxy_port.is_empty() {
-                "80"
-            } else {
-                &settings.proxy_port
-            }
-        )
-    } else {
-        String::new()
-    }
-}
-
-fn build_client(settings: &Settings) -> Client {
-    let mut builder = ClientBuilder::new()
-        .timeout(Duration::from_secs(12))
-        .connect_timeout(Duration::from_secs(5))
-        .user_agent("lx-music-gtk/0.1")
-        .pool_max_idle_per_host(4);
-    if settings.proxy_enable && !settings.proxy_host.is_empty() {
-        let proxy = format!(
-            "http://{}:{}",
-            settings.proxy_host,
-            if settings.proxy_port.is_empty() {
-                "80"
-            } else {
-                &settings.proxy_port
-            }
-        );
-        if let Ok(p) = reqwest::Proxy::all(proxy) {
-            builder = builder.proxy(p);
-        }
-    }
-    builder.build().unwrap_or_else(|_| Client::new())
-}
-
-fn parse_music_list(json: &Value) -> Vec<MusicInfo> {
+fn parse_music_list(json: &Value, endpoint: &str) -> Vec<MusicInfo> {
     array_of(json)
         .into_iter()
-        .filter_map(parse_music)
+        .filter_map(|item| parse_music(item, endpoint))
         .collect()
 }
 
-fn parse_music(item: Value) -> Option<MusicInfo> {
+fn parse_music(item: Value, endpoint: &str) -> Option<MusicInfo> {
     let id = json_str(
         &item,
         &[
@@ -244,11 +206,29 @@ fn parse_music(item: Value) -> Option<MusicInfo> {
     if id.is_empty() {
         return None;
     }
-    let source = Source::from_id(
+    let source = Source::try_from_id(
         json_str(&item, &["source", "from", "platform"])
             .as_deref()
             .unwrap_or("custom"),
-    );
+    )?;
+    let source = if source == Source::Local {
+        Source::Custom
+    } else {
+        source
+    };
+    let prefix = format!("{}_", source.id());
+    let song_id = json_str(&item, &["song_id", "songmid", "songId", "songid"])
+        .unwrap_or_else(|| id.strip_prefix(&prefix).unwrap_or(&id).to_string());
+    let id = if source == Source::Custom {
+        use sha2::{Digest, Sha256};
+        format!(
+            "custom_{}_{}",
+            hex::encode(Sha256::digest(endpoint.as_bytes())),
+            id
+        )
+    } else {
+        format!("{prefix}{song_id}")
+    };
     let interval = json_str(&item, &["interval", "time"]);
     let duration_ms = item
         .get("duration_ms")
@@ -256,12 +236,18 @@ fn parse_music(item: Value) -> Option<MusicInfo> {
         .or_else(|| item.get("duration").and_then(Value::as_u64))
         .or_else(|| interval.as_deref().map(crate::core::models::parse_interval))
         .unwrap_or(0);
-    let name = json_str(&item, &["name", "songname", "songName", "title", "music_name"])
-        .unwrap_or_default();
+    let name = json_str(
+        &item,
+        &["name", "songname", "songName", "title", "music_name"],
+    )
+    .unwrap_or_default();
     let singer = parse_singer(&item);
-    let album = json_str(&item, &["album", "albumname", "albumName", "album_name"])
-        .unwrap_or_default();
-    let pic_url = json_str(&item, &["pic_url", "img", "pic", "albumImg", "cover", "al.picUrl"]);
+    let album =
+        json_str(&item, &["album", "albumname", "albumName", "album_name"]).unwrap_or_default();
+    let pic_url = json_str(
+        &item,
+        &["pic_url", "img", "pic", "albumImg", "cover", "al.picUrl"],
+    );
     let qualitys = item
         .get("qualitys")
         .and_then(Value::as_array)
@@ -281,7 +267,7 @@ fn parse_music(item: Value) -> Option<MusicInfo> {
         duration_ms,
         pic_url,
         file_path: None,
-        song_id: Some(id),
+        song_id: Some(song_id),
         qualitys,
         meta: Some(compact_meta(item)),
     })
@@ -290,14 +276,7 @@ fn parse_music(item: Value) -> Option<MusicInfo> {
 fn compact_meta(mut item: Value) -> Value {
     if let Value::Object(map) = &mut item {
         for key in [
-            "lyric",
-            "tlyric",
-            "rlyric",
-            "lxlyric",
-            "lrc",
-            "html",
-            "rawLyric",
-            "body",
+            "lyric", "tlyric", "rlyric", "lxlyric", "lrc", "html", "rawLyric", "body",
         ] {
             map.remove(key);
         }
@@ -306,7 +285,10 @@ fn compact_meta(mut item: Value) -> Value {
 }
 
 fn parse_singer(item: &Value) -> String {
-    if let Some(s) = json_str(item, &["singer", "artist", "singername", "singerName", "ar_name"]) {
+    if let Some(s) = json_str(
+        item,
+        &["singer", "artist", "singername", "singerName", "ar_name"],
+    ) {
         return s;
     }
     for key in ["singer", "artists", "ar", "artist"] {

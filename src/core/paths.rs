@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+#[cfg(feature = "desktop")]
+use std::path::Path;
+use std::path::PathBuf;
 
 pub fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe()
@@ -8,6 +10,7 @@ pub fn exe_dir() -> Option<PathBuf> {
 
 /// Point GTK/GLib at the portable tree shipped next to the exe.
 /// Must run before any GTK/GIO initialization.
+#[cfg(feature = "desktop")]
 pub fn prepare_runtime_env() {
     strip_gtk3_modules();
     prefer_gtk4_base_theme();
@@ -67,6 +70,7 @@ pub fn prepare_runtime_env() {
 /// base; the app already restyles via its own CssProvider.
 ///
 /// Override with `GTK_THEME=…` when you have a real GTK4 theme.
+#[cfg(feature = "desktop")]
 fn prefer_gtk4_base_theme() {
     if std::env::var_os("GTK_THEME").is_none() {
         std::env::set_var("GTK_THEME", "Adwaita");
@@ -85,6 +89,7 @@ fn prefer_gtk4_base_theme() {
 /// `GDK_DISABLE` (GTK ≥ ~4.16, including Debian 13's 4.18). Only also set the
 /// legacy `GDK_DEBUG=gl-disable` flags on GTK 4.14.x — newer GDK removed those
 /// keys and prints `Unrecognized value "gl-disable"`.
+#[cfg(feature = "desktop")]
 fn prefer_low_memory_linux_renderer() {
     #[cfg(target_os = "linux")]
     {
@@ -101,7 +106,7 @@ fn prefer_low_memory_linux_renderer() {
 }
 
 /// True when hardware GL is unlikely to work without falling back to llvmpipe.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn should_force_cairo_renderer() -> bool {
     if session_likely_software_gl() {
         return true;
@@ -109,7 +114,7 @@ fn should_force_cairo_renderer() -> bool {
     !hardware_gl_likely()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn session_likely_software_gl() -> bool {
     const REMOTE: &[&str] = &[
         "XRDP_SESSION",
@@ -128,7 +133,7 @@ fn session_likely_software_gl() -> bool {
 }
 
 /// A readable `/dev/dri/renderD*` bound to a real DRM driver (not vgem/vkms).
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn hardware_gl_likely() -> bool {
     let Ok(entries) = std::fs::read_dir("/dev/dri") else {
         return false;
@@ -147,10 +152,7 @@ fn hardware_gl_likely() -> bool {
         let driver_link = std::path::PathBuf::from(format!("/sys/class/drm/{name}/device/driver"));
         match std::fs::read_link(&driver_link) {
             Ok(target) => {
-                let driver = target
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
+                let driver = target.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if matches!(driver, "vgem" | "vkms") {
                     continue;
                 }
@@ -162,7 +164,7 @@ fn hardware_gl_likely() -> bool {
     false
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn disable_gdk_gl_for_cairo() {
     // Current GDK (4.16+/4.18): feature disables live here.
     append_env_flags("GDK_DISABLE", &["gl", "vulkan", "dmabuf"]);
@@ -174,62 +176,14 @@ fn disable_gdk_gl_for_cairo() {
 
 /// GTK 4.14.x: `GDK_DEBUG=gl-disable`. GTK 4.16+ moved that to `GDK_DISABLE`
 /// and treats the old DEBUG values as unrecognized.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn gtk4_needs_legacy_gl_debug_disable() -> bool {
-    match gtk4_version() {
-        Some((4, minor, _)) if minor <= 14 => true,
-        Some(_) => false,
-        // Unknown: prefer quiet modern behavior (Debian 13 / 4.18).
-        None => false,
-    }
+    // Query the loaded runtime; pkg-config may describe a different SDK or
+    // be absent on a machine running the portable bundle. Safe before init.
+    gtk::major_version() == 4 && gtk::minor_version() <= 14
 }
 
-#[cfg(target_os = "linux")]
-fn gtk4_version() -> Option<(u32, u32, u32)> {
-    if let Ok(out) = std::process::Command::new("pkg-config")
-        .args(["--modversion", "gtk4"])
-        .output()
-    {
-        if out.status.success() {
-            if let Some(v) = parse_semver_triple(&String::from_utf8_lossy(&out.stdout)) {
-                return Some(v);
-            }
-        }
-    }
-    const PC: &[&str] = &[
-        "/usr/lib/x86_64-linux-gnu/pkgconfig/gtk4.pc",
-        "/usr/lib/aarch64-linux-gnu/pkgconfig/gtk4.pc",
-        "/usr/lib64/pkgconfig/gtk4.pc",
-        "/usr/lib/pkgconfig/gtk4.pc",
-        "/usr/share/pkgconfig/gtk4.pc",
-    ];
-    for path in PC {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for line in text.lines() {
-                let line = line.trim();
-                if let Some(rest) = line.strip_prefix("Version:") {
-                    if let Some(v) = parse_semver_triple(rest.trim()) {
-                        return Some(v);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = raw
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty());
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    Some((major, minor, patch))
-}
-
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 fn append_env_flags(key: &str, flags: &[&str]) {
     let mut parts: Vec<String> = std::env::var(key)
         .ok()
@@ -249,6 +203,7 @@ fn append_env_flags(key: &str, flags: &[&str]) {
     std::env::set_var(key, parts.join(":"));
 }
 
+#[cfg(feature = "desktop")]
 fn set_env_path(key: &str, path: &Path) {
     if std::env::var_os(key).is_none() {
         std::env::set_var(key, path);
@@ -257,6 +212,7 @@ fn set_env_path(key: &str, path: &Path) {
 
 /// Desktop sessions often set `GTK_MODULES=xapp-gtk3-module`. That module is
 /// GTK3-only; GTK4 logs a warning and, on some setups, fails to initialize.
+#[cfg(feature = "desktop")]
 fn strip_gtk3_modules() {
     const DROP: &[&str] = &["xapp-gtk3-module", "gail", "atk-bridge"];
     let Ok(raw) = std::env::var("GTK_MODULES") else {

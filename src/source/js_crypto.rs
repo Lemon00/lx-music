@@ -84,10 +84,12 @@ pub fn rsa_encrypt(data_b64: &str, pem: &str) -> Result<String> {
     use rsa::{pkcs1::DecodeRsaPublicKey, pkcs8::DecodePublicKey, BigUint, RsaPublicKey};
 
     let data = b64_decode(data_b64)?;
+    anyhow::ensure!(pem.len() <= 16 * 1024, "RSA 公钥过长");
     let key = RsaPublicKey::from_public_key_pem(pem.trim())
         .or_else(|_| RsaPublicKey::from_pkcs1_pem(pem.trim()))
         .map_err(|e| anyhow!("RSA 公钥解析失败: {e}"))?;
     let size = key.size();
+    anyhow::ensure!(size <= 1024 && key.e().bits() <= 32, "RSA 公钥超出计算限制");
     if data.len() > size {
         bail!("RSA 数据长度超过密钥长度");
     }
@@ -95,6 +97,7 @@ pub fn rsa_encrypt(data_b64: &str, pem: &str) -> Result<String> {
     padded.extend_from_slice(&data);
 
     let m = BigUint::from_bytes_be(&padded);
+    anyhow::ensure!(&m < key.n(), "RSA 数据必须小于模数");
     let c = m.modpow(key.e(), key.n());
     let raw = c.to_bytes_be();
     let mut out = vec![0u8; size.saturating_sub(raw.len())];
@@ -110,36 +113,25 @@ pub fn random_bytes(size: i64) -> Result<String> {
 }
 
 pub fn zlib(op: &str, data_b64: &str) -> Result<String> {
-    use flate2::write::{DeflateDecoder, DeflateEncoder, GzDecoder, GzEncoder, ZlibDecoder, ZlibEncoder};
+    use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+    use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
     use flate2::Compression;
 
     let data = b64_decode(data_b64)?;
     let out = match op {
-        "inflate" => {
-            let mut w = ZlibDecoder::new(Vec::new());
-            w.write_all(&data)?;
-            w.finish()?
-        }
+        "inflate" => bounded_inflate(ZlibDecoder::new(data.as_slice()))?,
         "deflate" => {
             let mut w = ZlibEncoder::new(Vec::new(), Compression::default());
             w.write_all(&data)?;
             w.finish()?
         }
-        "gunzip" => {
-            let mut w = GzDecoder::new(Vec::new());
-            w.write_all(&data)?;
-            w.finish()?
-        }
+        "gunzip" => bounded_inflate(GzDecoder::new(data.as_slice()))?,
         "gzip" => {
             let mut w = GzEncoder::new(Vec::new(), Compression::default());
             w.write_all(&data)?;
             w.finish()?
         }
-        "inflate-raw" => {
-            let mut w = DeflateDecoder::new(Vec::new());
-            w.write_all(&data)?;
-            w.finish()?
-        }
+        "inflate-raw" => bounded_inflate(DeflateDecoder::new(data.as_slice()))?,
         "deflate-raw" => {
             let mut w = DeflateEncoder::new(Vec::new(), Compression::default());
             w.write_all(&data)?;
@@ -148,4 +140,15 @@ pub fn zlib(op: &str, data_b64: &str) -> Result<String> {
         other => bail!("不支持的压缩操作: {other}"),
     };
     Ok(b64_encode(&out))
+}
+
+fn bounded_inflate(reader: impl std::io::Read) -> Result<Vec<u8>> {
+    use std::io::Read;
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let mut output = Vec::new();
+    reader.take(LIMIT + 1).read_to_end(&mut output)?;
+    if output.len() as u64 > LIMIT {
+        bail!("解压结果超过 2 MiB 限制");
+    }
+    Ok(output)
 }

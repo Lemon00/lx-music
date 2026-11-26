@@ -8,14 +8,23 @@ authors = ["lx-music-gtk"]
 repository = "https://github.com/lyswhut/lx-music-desktop"
 default-run = "lx-music-gtk"
 
+[features]
+default = ["desktop"]
+desktop = ["dep:gtk", "dep:glib", "dep:gio", "dep:gdk4", "dep:pango", "dep:pangocairo", "dep:cairo-rs", "dep:global-hotkey", "dep:tray-icon"]
+
+[[bin]]
+name = "lx-music-gtk"
+path = "src/main.rs"
+required-features = ["desktop"]
+
 [dependencies]
-gtk = { version = "0.9", package = "gtk4", features = ["v4_12"] }
-glib = "0.20"
-gio = "0.20"
-gdk4 = "0.9"
-pango = "0.20"
-pangocairo = "0.20"
-cairo-rs = "0.20"
+gtk = { version = "0.9", package = "gtk4", features = ["v4_12"], optional = true }
+glib = { version = "0.20", optional = true }
+gio = { version = "0.20", optional = true }
+gdk4 = { version = "0.9", optional = true }
+pango = { version = "0.20", optional = true }
+pangocairo = { version = "0.20", optional = true }
+cairo-rs = { version = "0.20", optional = true }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -55,10 +64,10 @@ getrandom = "0.2"
 # Feature-gap closure (plan: lx-music-gtk-feature-gap-closure)
 encoding_rs = "0.8"
 crossbeam-channel = "0.5"
-global-hotkey = "0.5"
+global-hotkey = { version = "0.5", optional = true }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
-tray-icon = "0.14"
+tray-icon = { version = "0.14", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mpris-server = { version = "0.10", features = ["tokio"] }

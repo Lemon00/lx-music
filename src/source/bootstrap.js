@@ -31,6 +31,8 @@
         } else {
           out.push(0xef, 0xbf, 0xbd)
         }
+      } else if (c >= 0xd800 && c <= 0xdfff) {
+        out.push(0xef, 0xbf, 0xbd)
       } else {
         out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f))
       }
@@ -45,13 +47,25 @@
       var c = b[i++]
       if (c < 0x80) {
         out += String.fromCharCode(c)
-      } else if (c < 0xe0) {
-        out += String.fromCharCode(((c & 0x1f) << 6) | (b[i++] & 0x3f))
-      } else if (c < 0xf0) {
-        out += String.fromCharCode(((c & 0x0f) << 12) | ((b[i++] & 0x3f) << 6) | (b[i++] & 0x3f))
       } else {
-        var cp = (((c & 0x07) << 18) | ((b[i++] & 0x3f) << 12) | ((b[i++] & 0x3f) << 6) | (b[i++] & 0x3f)) - 0x10000
-        out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff))
+        var need = c >= 0xc2 && c <= 0xdf ? 1 : c >= 0xe0 && c <= 0xef ? 2 : c >= 0xf0 && c <= 0xf4 ? 3 : 0
+        if (!need) { out += '\ufffd'; continue }
+        var cp = c & (need === 1 ? 0x1f : need === 2 ? 0x0f : 0x07)
+        var valid = true
+        for (var j = 0; j < need; j++) {
+          var next = b[i]
+          var low = j === 0 && c === 0xe0 ? 0xa0 : j === 0 && c === 0xf0 ? 0x90 : 0x80
+          var high = j === 0 && c === 0xed ? 0x9f : j === 0 && c === 0xf4 ? 0x8f : 0xbf
+          if (i >= b.length || next < low || next > high) { valid = false; break }
+          cp = (cp << 6) | (next & 0x3f)
+          i++
+        }
+        if (!valid) out += '\ufffd'
+        else if (cp < 0x10000) out += String.fromCharCode(cp)
+        else {
+          cp -= 0x10000
+          out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff))
+        }
       }
     }
     return out
@@ -194,7 +208,7 @@
     return decodeBytes(view, enc)
   }
   Buffer.prototype.slice = function (start, end) {
-    return wrap(Uint8Array.prototype.slice.call(this, start, end))
+    return wrap(Uint8Array.prototype.subarray.call(this, start, end))
   }
   Buffer.prototype.subarray = function (start, end) {
     return wrap(Uint8Array.prototype.subarray.call(this, start, end))
@@ -212,7 +226,9 @@
     if (typeof length === 'string') { enc = length; length = undefined }
     offset = offset || 0
     var src = encodeStr(str, enc)
-    var n = Math.min(src.length, length == null ? this.length - offset : length)
+    if (!Number.isInteger(offset) || offset < 0 || offset > this.length) throw new RangeError('Buffer.write: invalid offset')
+    if (length != null && (!Number.isInteger(length) || length < 0)) throw new RangeError('Buffer.write: invalid length')
+    var n = Math.min(src.length, this.length - offset, length == null ? this.length : length)
     for (var i = 0; i < n; i++) this[offset + i] = src[i]
     return n
   }
@@ -227,7 +243,7 @@
     }
     if (typeof value.length === 'number' || typeof value.byteLength === 'number') {
       var u8 = value instanceof Uint8Array ? value : new Uint8Array(value)
-      return wrap(u8.slice())
+      return wrap(Uint8Array.prototype.slice.call(u8))
     }
     if (value.type === 'Buffer' && Array.isArray(value.data)) return wrap(new Uint8Array(value.data))
     throw new TypeError('Buffer.from: unsupported value')
@@ -244,7 +260,7 @@
     return wrap(u8)
   }
   Buffer.allocUnsafe = Buffer.alloc
-  Buffer.isBuffer = function (v) { return v instanceof Uint8Array }
+  Buffer.isBuffer = function (v) { return v != null && Buffer.prototype.isPrototypeOf(v) }
   Buffer.byteLength = function (v, enc) {
     if (typeof v === 'string') return encodeStr(v, enc).length
     return v ? v.length : 0
@@ -253,7 +269,10 @@
     var len = 0
     var i
     for (i = 0; i < list.length; i++) len += list[i] ? list[i].length : 0
-    if (typeof total === 'number') len = Math.min(len, total)
+    if (typeof total === 'number') {
+      if (!Number.isInteger(total) || total < 0) throw new RangeError('Buffer.concat: invalid length')
+      len = total
+    }
     var out = new Uint8Array(len)
     var p = 0
     for (i = 0; i < list.length; i++) {
@@ -317,6 +336,7 @@
     reqSeq: 0,
     httpCalls: {},
     results: {},
+    activeRequests: {},
     handlers: { request: null },
     init: null,
     initError: null,
@@ -359,6 +379,16 @@
       }
     }
     return Object.keys(lxi.timers).length
+  }
+
+  lxi.nextDelay = function () {
+    var delay = -1
+    var now = Date.now()
+    Object.keys(lxi.timers).forEach(function (id) {
+      var remaining = Math.max(0, lxi.timers[id].at - now)
+      delay = delay < 0 ? remaining : Math.min(delay, remaining)
+    })
+    return delay
   }
 
   /* ---------------- http ---------------- */
@@ -425,7 +455,11 @@
       return function () {}
     }
     __host_http(id, JSON.stringify(spec))
-    return function () { __host_http_abort(id) }
+    return function () {
+      if (!lxi.httpCalls[id]) return
+      delete lxi.httpCalls[id]
+      __host_http_abort(id)
+    }
   }
 
   lxi.httpDone = function (id, err, status, statusText, headersJson, bytes) {
@@ -604,6 +638,7 @@
   }
 
   lxi.dispatch = function (id, source, action, infoJson) {
+    lxi.activeRequests[id] = true
     var handler = lxi.handlers.request
     if (!handler) {
       lxi.results[id] = { ok: false, err: 'Request event is not defined' }
@@ -624,8 +659,10 @@
       return
     }
     Promise.resolve(promise).then(function (value) {
+      if (!lxi.activeRequests[id]) return
       lxi.results[id] = { ok: true, value: value instanceof Uint8Array ? Buffer.from(value).toString('utf8') : value }
     }, function (err) {
+      if (!lxi.activeRequests[id]) return
       lxi.results[id] = { ok: false, err: errText(err) }
     })
   }
@@ -634,6 +671,7 @@
     var res = lxi.results[id]
     if (!res) return null
     delete lxi.results[id]
+    delete lxi.activeRequests[id]
     try {
       return JSON.stringify(res)
     } catch (err) {
@@ -641,5 +679,8 @@
     }
   }
 
-  lxi.drop = function (id) { delete lxi.results[id] }
+  lxi.drop = function (id) {
+    delete lxi.activeRequests[id]
+    delete lxi.results[id]
+  }
 })()

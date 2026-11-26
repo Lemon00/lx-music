@@ -1,0 +1,693 @@
+use super::downloads::{DownloadService, EnqueueResult};
+use super::library::LibraryService;
+use super::navigation::NavigationState;
+use crate::core::db::Db;
+use crate::core::events::EventBus;
+use crate::core::models::{MusicInfo, Page};
+use crate::core::runtime_settings::RuntimeSettings;
+use crate::core::settings::{Settings, SettingsFile};
+use crate::player::Player;
+use crate::source::SourceHub;
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug)]
+pub enum AppEvent {
+    NavigationChanged,
+    SearchRequested,
+    SourcesChanged,
+    SettingsChanged,
+    Notification,
+}
+
+pub struct AppState {
+    pub events: EventBus<AppEvent>,
+    pub downloads: DownloadService,
+    pub library: LibraryService,
+    pub db: Arc<Db>,
+    pub player: Arc<Player>,
+    pub settings: Arc<RuntimeSettings>,
+    pub sources: Arc<SourceHub>,
+    pub navigation: NavigationState,
+    pub toast: Mutex<String>,
+    /// Last `play_from_list` request, used to swallow the duplicate call that a
+    /// single double-click can emit (row gesture + list activate).
+    last_play_req: Mutex<Option<(std::time::Instant, String, usize, String)>>,
+    /// Bumped when custom source / online backend config changes.
+    pub source_epoch: AtomicU64,
+    /// Bumped when settings UI should rebuild in place.
+    pub settings_ui_epoch: AtomicU64,
+    /// Coalesce frequent settings writes onto a short delay.
+    persist_scheduled: AtomicBool,
+    persist_dirty: AtomicBool,
+    /// Serializes snapshots as well as disk writes, including import and exit.
+    persist_lock: Mutex<()>,
+    self_weak: Weak<AppState>,
+    settings_file: SettingsFile,
+}
+
+impl AppState {
+    pub fn new() -> anyhow::Result<Arc<Self>> {
+        let settings_file = SettingsFile::default();
+        let settings = settings_file.load()?;
+        let db = Arc::new(Db::open(crate::core::paths::db_path())?);
+        let runtime_settings = Arc::new(RuntimeSettings::new(settings.clone()));
+        let sources = Arc::new(SourceHub::new(db.clone(), runtime_settings.clone()));
+        // Validate the shared endpoint before constructing the playback service.
+        sources.set_endpoint(&settings.custom_source_endpoint)?;
+        let player = Player::new(db.clone(), sources.clone(), runtime_settings.clone())?;
+        Ok(Self::from_components(
+            db,
+            runtime_settings,
+            sources,
+            player,
+            settings_file,
+        ))
+    }
+
+    /// Assemble supplied services without starting API/sync/download runtimes.
+    /// Components must share the same database and runtime configuration.
+    pub fn from_components(
+        db: Arc<Db>,
+        runtime_settings: Arc<RuntimeSettings>,
+        sources: Arc<SourceHub>,
+        player: Arc<Player>,
+        settings_file: SettingsFile,
+    ) -> Arc<Self> {
+        let settings = runtime_settings.snapshot();
+        player.set_volume(settings.volume);
+        player.set_playback_rate(settings.playback_rate);
+        player.set_mode(settings.play_mode);
+        player.set_list_add_to_top(settings.list_add_location == "top");
+        if player.is_muted() != settings.is_mute {
+            player.toggle_mute();
+        }
+        player.apply_playback_settings(&settings);
+        Arc::new_cyclic(|weak| Self {
+            events: EventBus::default(),
+            navigation: NavigationState::new(&settings),
+            downloads: DownloadService::new(db.clone(), sources.clone(), runtime_settings.clone()),
+            library: LibraryService::new(db.clone(), runtime_settings.clone()),
+            db,
+            player,
+            sources,
+            settings: runtime_settings,
+            toast: Mutex::new(String::new()),
+            last_play_req: Mutex::new(None),
+            source_epoch: AtomicU64::new(0),
+            settings_ui_epoch: AtomicU64::new(0),
+            persist_scheduled: AtomicBool::new(false),
+            persist_dirty: AtomicBool::new(false),
+            persist_lock: Mutex::new(()),
+            self_weak: weak.clone(),
+            settings_file,
+        })
+    }
+
+    pub fn goto_page(&self, page: Page) {
+        *self.navigation.page.lock() = page;
+        self.events.emit(AppEvent::NavigationChanged);
+    }
+
+    /// Navigate to the search page and run a fresh query (supports re-search).
+    pub fn request_search(&self) {
+        self.navigation.search_nonce.fetch_add(1, Ordering::Relaxed);
+        self.navigation.search_page.store(1, Ordering::Relaxed);
+        self.goto_page(Page::Search);
+        self.events.emit(AppEvent::SearchRequested);
+    }
+
+    pub fn bump_source_epoch(&self) {
+        self.source_epoch.fetch_add(1, Ordering::Relaxed);
+        self.events.emit(AppEvent::SearchRequested);
+        self.events.emit(AppEvent::SourcesChanged);
+    }
+
+    pub fn bump_settings_ui(&self) {
+        self.settings_ui_epoch.fetch_add(1, Ordering::Relaxed);
+        self.events.emit(AppEvent::SettingsChanged);
+    }
+
+    pub fn set_custom_source(&self, endpoint: &str) -> anyhow::Result<String> {
+        let normalized = crate::core::http::source_endpoint(&normalize_endpoint(endpoint))?;
+        let previous = self.settings.read().custom_source_endpoint.clone();
+        // Saving an unchanged endpoint must not re-import and churn the id.
+        if !normalized.is_empty() && normalized != previous {
+            self.sources.import_user_api(&normalized, None)?;
+        }
+        self.sources.set_endpoint(&normalized)?;
+        self.settings
+            .update(|settings| settings.custom_source_endpoint = normalized.clone());
+        self.persist();
+        self.bump_source_epoch();
+        self.bump_settings_ui();
+        Ok(normalized)
+    }
+
+    pub fn remove_user_api(&self, id: &str) -> anyhow::Result<()> {
+        let active_endpoint = self.settings.read().custom_source_endpoint.clone();
+        let api = self.sources.remove_user_api(id)?;
+        if let Some(api) = api {
+            if !api.is_js() && !api.endpoint.is_empty() && api.endpoint == active_endpoint {
+                self.set_custom_source("")?;
+            } else {
+                self.bump_settings_ui();
+                self.bump_source_epoch();
+            }
+        }
+        Ok(())
+    }
+
+    pub fn toast(&self, msg: impl Into<String>) {
+        *self.toast.lock() = msg.into();
+        self.events.emit(AppEvent::Notification);
+    }
+
+    /// All normal settings edits enter here; applying runtime policy never waits
+    /// for the debounced disk write. Audio effects retain their explicit Apply action.
+    pub fn update_settings<R>(&self, change: impl FnOnce(&mut Settings) -> R) -> R {
+        let before = self.source_configuration();
+        let downloads_enabled = self.settings.read().download_enable;
+        let result = self.settings.update(change);
+        self.player.apply_playback_settings(&self.settings.read());
+        if !downloads_enabled && self.settings.read().download_enable {
+            self.start_download_worker_if_needed();
+        }
+        if before != self.source_configuration() {
+            self.bump_source_epoch();
+        }
+        self.persist();
+        // Live edits keep the current controls alive; imports/source changes
+        // explicitly bump the rebuild epoch when a new form is needed.
+        self.events.emit(AppEvent::SettingsChanged);
+        result
+    }
+
+    fn source_configuration(&self) -> (String, bool, String, String) {
+        let settings = self.settings.read();
+        (
+            settings.custom_source_endpoint.clone(),
+            settings.proxy_enable,
+            settings.proxy_host.clone(),
+            settings.proxy_port.clone(),
+        )
+    }
+
+    pub fn persist(&self) {
+        self.persist_dirty.store(true, Ordering::Release);
+        if self
+            .persist_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let weak = self.self_weak.clone();
+        let result = std::thread::Builder::new()
+            .name("lx-persist".into())
+            .stack_size(crate::core::mem::WORKER_STACK)
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                if let Some(state) = weak.upgrade() {
+                    let saved = match state.flush_settings() {
+                        Ok(()) => true,
+                        Err(error) => {
+                            state.toast(format!("保存设置失败: {error}"));
+                            false
+                        }
+                    };
+                    state.persist_scheduled.store(false, Ordering::Release);
+                    // Do not spin on a disk/lock error. Keep dirty for the next
+                    // user change or explicit exit flush instead.
+                    if saved && state.persist_dirty.load(Ordering::Acquire) {
+                        state.persist();
+                    }
+                }
+            });
+        if let Err(error) = result {
+            self.persist_scheduled.store(false, Ordering::Release);
+            self.toast(format!("无法调度设置保存: {error}"));
+        }
+    }
+
+    pub fn persist_now(&self) -> anyhow::Result<()> {
+        self.persist_dirty.store(true, Ordering::Release);
+        self.flush_settings()
+    }
+
+    /// Apply an imported settings snapshot to every runtime module before
+    /// saving it. Using `persist()` here would let its debounced flush put
+    /// stale Player/UI values back over the imported ones.
+    pub fn apply_settings(&self, mut settings: Settings) -> anyhow::Result<()> {
+        settings.normalize();
+        settings
+            .validate()
+            .map_err(|error| anyhow::anyhow!("设置未应用，配置无效: {error}"))?;
+        let serial = self.persist_lock.lock();
+        let before = self.source_configuration();
+        let downloads_enabled = self.settings.read().download_enable;
+        self.player.set_volume(settings.volume);
+        self.player.set_playback_rate(settings.playback_rate);
+        self.player.apply_fx_settings(&settings);
+        self.player.set_mode(settings.play_mode);
+        if self.player.is_muted() != settings.is_mute {
+            self.player.toggle_mute();
+        }
+        self.player
+            .set_list_add_to_top(settings.list_add_location == "top");
+        *self.navigation.current_list_id.lock() = settings.last_list_id.clone();
+        *self.navigation.search_source.lock() = settings.last_search_source.clone();
+        *self.navigation.search_type.lock() = settings.last_search_type.clone();
+        *self.navigation.songlist_source.lock() = settings.last_songlist_source.clone();
+        *self.navigation.songlist_sort.lock() = settings.last_songlist_sort.clone();
+        *self.navigation.board_source.lock() = settings.last_leaderboard_source.clone();
+        *self.navigation.selected_board_id.lock() = settings.last_leaderboard_id.clone();
+        self.settings.replace(settings);
+        self.player.apply_playback_settings(&self.settings.read());
+        drop(serial);
+        if !downloads_enabled && self.settings.read().download_enable {
+            self.start_download_worker_if_needed();
+        }
+        if before != self.source_configuration() {
+            self.bump_source_epoch();
+        }
+        self.bump_settings_ui();
+        self.persist_now()
+            .map_err(|error| anyhow::anyhow!("设置已应用，但保存失败: {error}"))
+    }
+
+    fn flush_settings(&self) -> anyhow::Result<()> {
+        flush_if_dirty(&self.persist_dirty, &self.persist_lock, || {
+            self.settings_file.save(&self.settings_snapshot())
+        })
+    }
+
+    /// Persistence and export use the same snapshot of live playback/navigation.
+    pub fn settings_snapshot(&self) -> Settings {
+        let mut settings = self.settings.snapshot();
+        settings.volume = self.player.volume();
+        settings.playback_rate = self.player.playback_rate();
+        settings.play_mode = self.player.mode();
+        settings.is_mute = self.player.is_muted();
+        settings.last_list_id = self.navigation.current_list_id.lock().clone();
+        settings.last_search_source = self.navigation.search_source.lock().clone();
+        settings.last_search_type = self.navigation.search_type.lock().clone();
+        settings.last_songlist_source = self.navigation.songlist_source.lock().clone();
+        settings.last_songlist_sort = self.navigation.songlist_sort.lock().clone();
+        settings.last_leaderboard_source = self.navigation.board_source.lock().clone();
+        settings.last_leaderboard_id = self.navigation.selected_board_id.lock().clone();
+        settings
+    }
+
+    pub fn add_to_list(&self, list_id: &str, music: &MusicInfo) {
+        match self.library.add(list_id, music) {
+            Ok(()) => self.toast(format!("已添加到 {}", list_label(list_id))),
+            Err(error) => self.toast(format!("添加歌曲失败: {error}")),
+        }
+    }
+
+    pub fn play_from_list(&self, list_id: &str, musics: Arc<[MusicInfo]>, index: usize) {
+        if index >= musics.len() {
+            self.toast("播放位置无效");
+            return;
+        }
+        // One double-click can reach us twice (the row's own gesture plus
+        // GtkListView's activate). The second call tears down and re-resolves the
+        // track, which made double-click feel like it did nothing.
+        {
+            let mut last = self.last_play_req.lock();
+            if let Some((at, prev_list, prev_index, prev_music)) = last.as_ref() {
+                if prev_list == list_id
+                    && *prev_index == index
+                    && *prev_music == musics[index].id
+                    && at.elapsed() < std::time::Duration::from_millis(500)
+                {
+                    return;
+                }
+            }
+            *last = Some((
+                std::time::Instant::now(),
+                list_id.to_string(),
+                index,
+                musics[index].id.clone(),
+            ));
+        }
+        *self.navigation.current_list_id.lock() = list_id.to_string();
+        self.player.play_list(list_id, musics, index);
+    }
+
+    pub fn enqueue_download(&self, music: MusicInfo) {
+        let group = self.navigation.current_list_id.lock().clone();
+        match self.downloads.enqueue(music, &group) {
+            Ok(EnqueueResult::Added) => self.toast("已加入下载队列，后台开始拉取"),
+            Ok(EnqueueResult::AlreadyQueued) => self.toast("已在下载队列中"),
+            Ok(EnqueueResult::AlreadyExists) => self.toast("文件已存在，已跳过"),
+            Err(error) => self.toast(format!("加入下载队列失败: {error}")),
+        }
+    }
+
+    pub fn start_download_worker_if_needed(&self) {
+        if let Err(error) = self.downloads.start_if_needed() {
+            self.toast(format!("下载服务启动失败: {error}"));
+        }
+    }
+
+    pub fn stop_download_worker(&self) {
+        self.downloads.stop();
+    }
+}
+
+fn flush_if_dirty(
+    dirty: &AtomicBool,
+    serial: &Mutex<()>,
+    save: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let _serial = serial.lock();
+    if !dirty.swap(false, Ordering::AcqRel) {
+        return Ok(());
+    }
+    let result = save();
+    if result.is_err() {
+        dirty.store(true, Ordering::Release);
+    }
+    result
+}
+
+pub fn list_label(id: &str) -> &'static str {
+    match id {
+        crate::core::models::LIST_DEFAULT => "试听与缓存",
+        crate::core::models::LIST_LOVE => "我喜欢的音乐",
+        crate::core::models::LIST_TEMP => "临时列表",
+        crate::core::models::LIST_DOWNLOAD => "下载",
+        _ => "自建列表",
+    }
+}
+
+pub fn normalize_endpoint(raw: &str) -> String {
+    let mut v = raw.trim().trim_end_matches('/').to_string();
+    if v.is_empty() {
+        return v;
+    }
+    if !v.contains("://") {
+        v = format!("http://{v}");
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use super::super::downloads::prepare_download_dir;
+    use super::super::downloads::sanitize_path_segment;
+    use super::*;
+
+    struct OfflineResources;
+    impl crate::player::MediaResources for OfflineResources {
+        fn playable(
+            &self,
+            _: &MusicInfo,
+            _: crate::core::models::Quality,
+            _: &dyn Fn() -> bool,
+        ) -> Result<String, String> {
+            Err("offline fixture".into())
+        }
+        fn lyric(&self, _: &MusicInfo) -> anyhow::Result<crate::core::models::LyricInfo> {
+            Ok(Default::default())
+        }
+    }
+
+    fn app(fixture: &crate::test_support::TestDb) -> Arc<AppState> {
+        let file = SettingsFile::new(fixture.dir.join("settings.json"));
+        let settings = Arc::new(RuntimeSettings::new(file.load().unwrap()));
+        let sources = Arc::new(SourceHub::with_registry(
+            fixture.db(),
+            settings.clone(),
+            crate::source::registry::UserApiRegistry::new(
+                fixture.dir.join("apis.json"),
+                fixture.dir.join("scripts"),
+            ),
+        ));
+        let player =
+            Player::with_resources(fixture.db(), settings.clone(), Arc::new(OfflineResources))
+                .unwrap();
+        AppState::from_components(fixture.db(), settings, sources, player, file)
+    }
+
+    #[test]
+    fn new_song_at_same_list_position_is_not_a_duplicate_click() {
+        let fixture = crate::test_support::TestDb::new();
+        let state = app(&fixture);
+        let song = |id: &str| MusicInfo {
+            id: id.into(),
+            ..Default::default()
+        };
+        state.play_from_list("results", vec![song("first")].into(), 0);
+        state.play_from_list("results", vec![song("second")].into(), 0);
+        assert_eq!(state.player.current().unwrap().id, "second");
+        state.player.shutdown();
+    }
+
+    #[test]
+    fn invalid_import_cannot_modify_runtime_or_persist_a_broken_startup() {
+        let fixture = crate::test_support::TestDb::new();
+        let state = app(&fixture);
+        let before = state.settings_snapshot().export_json().unwrap();
+        let imported = Settings {
+            custom_source_endpoint: "file:///not-an-http-source".into(),
+            volume: 0.1,
+            last_list_id: "replacement".into(),
+            ..Settings::default()
+        };
+        assert!(Settings::import_json(&serde_json::to_string(&imported).unwrap()).is_err());
+        assert!(imported.export_json().is_err());
+        let error = state.apply_settings(imported).unwrap_err();
+        assert!(error.to_string().contains("设置未应用"));
+        assert_eq!(state.settings_snapshot().export_json().unwrap(), before);
+        assert!(!fixture.dir.join("settings.json").exists());
+        state.player.shutdown();
+    }
+
+    #[test]
+    fn cross_module_http_endpoint_import_and_live_edit_share_validation() {
+        let fixture = crate::test_support::TestDb::new();
+        let state = app(&fixture);
+        let imported = Settings::import_json(
+            r#"{"custom_source_endpoint":"  HTTP://LOCALHOST:8787/base/  "}"#,
+        )
+        .unwrap();
+        state.apply_settings(imported).unwrap();
+        assert_eq!(state.sources.endpoint(), "http://localhost:8787/base");
+        for endpoint in ["https://example.test/?q=1", "https://example.test/#base"] {
+            assert!(state.set_custom_source(endpoint).is_err());
+            assert!(Settings::import_json(
+                &serde_json::json!({"custom_source_endpoint": endpoint}).to_string()
+            )
+            .is_err());
+        }
+        assert_eq!(state.sources.endpoint(), "http://localhost:8787/base");
+        state.player.shutdown();
+    }
+
+    #[test]
+    fn unreadable_download_queue_is_reported_by_scheduler_start() {
+        let fixture = crate::test_support::TestDb::new();
+        let state = app(&fixture);
+        state
+            .settings
+            .update(|settings| settings.download_enable = true);
+        let conn = rusqlite::Connection::open(fixture.dir.join("test.sqlite")).unwrap();
+        conn.execute_batch("DROP TABLE download_list").unwrap();
+        assert!(state.downloads.start_if_needed().is_err());
+        state.player.shutdown();
+    }
+
+    #[test]
+    fn shutdown_download_service_rejects_late_start_and_enqueue() {
+        let fixture = crate::test_support::TestDb::new();
+        let state = app(&fixture);
+        state.downloads.stop();
+        assert!(state.downloads.start_if_needed().is_err());
+        assert!(state
+            .downloads
+            .enqueue(MusicInfo::default(), "list")
+            .is_err());
+        assert!(state.downloads.resume("missing").is_err());
+        assert!(state.db.try_downloads().unwrap().is_empty());
+        state.player.shutdown();
+    }
+
+    #[test]
+    fn live_config_updates_do_not_rebuild_controls_and_export_uses_player_values() {
+        let fixture = crate::test_support::TestDb::new();
+        let state = app(&fixture);
+        state.player.set_volume(0.25);
+        state.update_settings(|settings| {
+            settings.auto_skip_on_error = false;
+            settings.proxy_enable = true;
+            settings.proxy_host = "127.0.0.1".into();
+            settings.proxy_port = "45678".into();
+        });
+        assert_eq!(state.settings_ui_epoch.load(Ordering::Relaxed), 0);
+        assert_eq!(state.source_epoch.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            state.sources.http().proxy_url().unwrap().as_deref(),
+            Some("http://127.0.0.1:45678/")
+        );
+        assert_eq!(state.settings_snapshot().volume, 0.25);
+        state.persist_now().unwrap();
+        let saved = Settings::import_json(
+            &std::fs::read_to_string(fixture.dir.join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.volume, 0.25);
+        assert!(!saved.auto_skip_on_error);
+    }
+
+    #[test]
+    fn failed_import_save_is_reported_without_overwriting_external_changes() {
+        let fixture = crate::test_support::TestDb::new();
+        let state = app(&fixture);
+        let external = Settings {
+            volume: 0.7,
+            ..Default::default()
+        }
+        .export_json()
+        .unwrap();
+        std::fs::write(fixture.dir.join("settings.json"), &external).unwrap();
+        let imported = Settings {
+            volume: 0.3,
+            ..Default::default()
+        };
+        assert!(state.apply_settings(imported).is_err());
+        assert_eq!(state.player.volume(), 0.3);
+        assert!(state.persist_dirty.load(Ordering::Relaxed));
+        assert_eq!(
+            std::fs::read_to_string(fixture.dir.join("settings.json")).unwrap(),
+            external
+        );
+    }
+
+    #[test]
+    fn enabling_downloads_starts_previously_waiting_jobs() {
+        use crate::core::models::{DownloadStatus, DownloadTask, Quality};
+        let fixture = crate::test_support::TestDb::new();
+        let state = app(&fixture);
+        state.update_settings(|settings| settings.download_enable = false);
+        state
+            .db
+            .save_download(&DownloadTask {
+                id: "waiting".into(),
+                music: MusicInfo {
+                    id: "missing-local-file".into(),
+                    ..Default::default()
+                },
+                status: DownloadStatus::Waiting,
+                status_text: String::new(),
+                downloaded: 0,
+                total: 0,
+                quality: Quality::Q128k,
+                save_path: fixture
+                    .dir
+                    .join("missing.mp3")
+                    .to_string_lossy()
+                    .into_owned(),
+            })
+            .unwrap();
+        state.update_settings(|settings| settings.download_enable = true);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while state.db.download_status("waiting") != Some(DownloadStatus::Error) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pending job was not processed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        state.stop_download_worker();
+        state.persist_now().unwrap();
+    }
+
+    #[test]
+    fn failed_save_and_changes_during_save_keep_dirty_for_retry() {
+        let dirty = AtomicBool::new(true);
+        let serial = Mutex::new(());
+        assert!(flush_if_dirty(&dirty, &serial, || anyhow::bail!("disk failure")).is_err());
+        assert!(dirty.load(Ordering::Acquire));
+        flush_if_dirty(&dirty, &serial, || {
+            dirty.store(true, Ordering::Release);
+            Ok(())
+        })
+        .unwrap();
+        assert!(dirty.load(Ordering::Acquire));
+        flush_if_dirty(&dirty, &serial, || Ok(())).unwrap();
+        assert!(!dirty.load(Ordering::Acquire));
+        flush_if_dirty(&dirty, &serial, || panic!("clean settings must not write")).unwrap();
+    }
+
+    #[test]
+    fn concurrent_flushes_serialize_snapshot_and_write() {
+        let dirty = AtomicBool::new(true);
+        let serial = Mutex::new(());
+        let active = std::sync::atomic::AtomicUsize::new(0);
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    dirty.store(true, Ordering::Release);
+                    flush_if_dirty(&dirty, &serial, || {
+                        assert_eq!(active.fetch_add(1, Ordering::SeqCst), 0);
+                        std::thread::yield_now();
+                        count.fetch_add(1, Ordering::SeqCst);
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        assert!(count.load(Ordering::SeqCst) > 0);
+        assert!(!dirty.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn filename_sanitizer_handles_unicode_reserved_names_and_truncation() {
+        for raw in ["../CON", "..", "CON.txt", "NUL", "a:b/c\\d", "name. "] {
+            let name = sanitize_path_segment(raw, "歌曲");
+            assert!(!name.is_empty());
+            assert!(!name.contains(['/', '\\', ':']));
+            assert!(!name.ends_with(['.', ' ']));
+        }
+        assert_eq!(sanitize_path_segment("CON.txt", "歌曲"), "歌曲");
+        assert!(sanitize_path_segment(&"歌".repeat(120), "歌曲").len() <= 200);
+        let name = format!("{}.tail", "a".repeat(199));
+        assert!(!sanitize_path_segment(&name, "歌曲").ends_with('.'));
+        assert_eq!(crate::core::models::Quality::Wav.extension(), "wav");
+    }
+
+    #[test]
+    fn endpoint_normalization_preserves_explicit_schemes_for_validation() {
+        assert_eq!(normalize_endpoint(" EXAMPLE.com/ "), "http://EXAMPLE.com");
+        assert_eq!(
+            normalize_endpoint("HTTPS://example.com/"),
+            "HTTPS://example.com"
+        );
+        assert_eq!(normalize_endpoint("ftp://example.com"), "ftp://example.com");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_does_not_create_directories_outside_download_root() {
+        let fixture = std::env::temp_dir().join(format!("lx-path-{}", uuid::Uuid::new_v4()));
+        let root = fixture.join("downloads");
+        let outside = fixture.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        assert!(prepare_download_dir(&root, &root.join("link/new")).is_err());
+        assert!(!outside.join("new").exists());
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+}

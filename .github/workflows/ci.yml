@@ -17,19 +17,27 @@ jobs:
           sudo apt-get install -y build-essential pkg-config \
             libgtk-4-dev libglib2.0-dev libpango1.0-dev libcairo2-dev \
             libgraphene-1.0-dev libgdk-pixbuf-2.0-dev libasound2-dev \
-            libxdo-dev
+            libxdo-dev xvfb xauth
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - name: Test custom source runtime shim
         run: node scripts/test-bootstrap.mjs
-      - run: cargo test
-      - run: cargo build --release
+      - name: Test bundled source fixtures
+        run: node scripts/test-source-fixture.mjs
+      - name: Test application services without GTK
+        run: cargo test --locked --no-default-features --lib
+      - name: Test database migrations
+        run: python3 scripts/test-db-migration.py
+      - name: Test Linux packaging failure paths
+        run: bash scripts/test-build-linux.sh
+      - run: xvfb-run -a cargo test --locked
       - run: chmod +x scripts/build-linux.sh && ./scripts/build-linux.sh
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x64
           path: dist/lx-music-gtk-linux-x64.tar.gz
+          if-no-files-found: error
 
   windows:
     runs-on: windows-latest
@@ -53,7 +61,20 @@ jobs:
           MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
         shell: pwsh
         run: ./scripts/build-windows.ps1
+      - name: Test Windows application and packaging validation
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:MSYS2_ROOT 'ucrt64'
+          $env:Path = (Join-Path $prefix 'bin') + ';' + $env:Path
+          $env:PKG_CONFIG_PATH = Join-Path $prefix 'lib/pkgconfig'
+          $env:PKG_CONFIG = (Resolve-Path target/windows-pkg-config/pkg-config.exe).Path
+          cargo test --locked --target x86_64-pc-windows-gnu --lib -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/test-build-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
           path: dist/lx-music-gtk-windows-x64.zip
+          if-no-files-found: error

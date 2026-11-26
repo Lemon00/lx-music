@@ -1,26 +1,31 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-mod core;
-mod player;
-mod services;
-mod source;
-mod ui;
+use lx_music_gtk::{application, core, ui};
 
 use gio::ApplicationFlags;
 use gtk::prelude::*;
-use std::sync::{Arc, Mutex};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+struct UiControllers {
+    _hotkeys: ui::hotkey::HotKeyManager,
+    _tray: Option<ui::tray::TrayController>,
+    #[cfg(target_os = "windows")]
+    _taskbar: Option<ui::taskbar::TaskbarProgress>,
+}
 
 fn main() -> anyhow::Result<()> {
     // Must happen before any GTK/GIO init so portable schemas and loaders resolve.
     core::paths::prepare_runtime_env();
 
-    let state = core::state::AppState::new()?;
-    core::scheme::apply_startup_args(&state);
+    let state = application::state::AppState::new()?;
+    application::scheme::apply_startup_args(&state);
 
-    // Keep stoppable service handles so shutdown can still tear them down even
-    // though they start only after the first window frame.
-    let openapi_slot: Arc<Mutex<Option<services::openapi::OpenApi>>> = Arc::new(Mutex::new(None));
-    let sync_slot: Arc<Mutex<Option<services::sync::SyncService>>> = Arc::new(Mutex::new(None));
+    let runtime: Rc<RefCell<Option<application::runtime::AppRuntime>>> =
+        Rc::new(RefCell::new(None));
+    let runtime_ui = runtime.clone();
+    let exiting = Rc::new(Cell::new(false));
+    let exiting_ui = exiting.clone();
 
     // NON_UNIQUE avoids D-Bus single-instance register timeouts when a previous
     // process is hung / zombie, or the session bus is slow / broken.
@@ -45,81 +50,54 @@ fn main() -> anyhow::Result<()> {
     });
 
     let state_ui = state.clone();
-    let openapi_ui = openapi_slot.clone();
-    let sync_ui = sync_slot.clone();
+    let controllers: Rc<RefCell<Option<UiControllers>>> = Rc::new(RefCell::new(None));
+    let controllers_ui = controllers.clone();
     app.connect_activate(move |app| {
+        if let Some(window) = app.windows().into_iter().next() {
+            window.present();
+            return;
+        }
         let window = ui::build(app, state_ui.clone());
         let hotkeys = ui::hotkey::HotKeyManager::new();
         hotkeys.attach_local(&window, &state_ui);
         hotkeys.start_global(state_ui.clone());
-        let _tray = ui::tray::TrayController::try_create(state_ui.clone(), window.clone());
+        let tray = ui::tray::TrayController::try_create(state_ui.clone(), window.clone());
         #[cfg(target_os = "windows")]
-        if state_ui.settings.lock().show_task_progress {
-            let _taskbar = ui::taskbar::TaskbarProgress::spawn(state_ui.clone());
-            std::mem::forget(_taskbar);
-        }
-        std::mem::forget(_tray);
-        std::mem::forget(hotkeys);
+        let taskbar = if state_ui.settings.read().show_task_progress {
+            Some(ui::taskbar::TaskbarProgress::spawn(state_ui.clone()))
+        } else {
+            None
+        };
+        *controllers_ui.borrow_mut() = Some(UiControllers {
+            _hotkeys: hotkeys,
+            _tray: tray,
+            #[cfg(target_os = "windows")]
+            _taskbar: taskbar,
+        });
 
         // Defer non-first-frame work until after present() so the window paints sooner.
         let state = state_ui.clone();
-        let openapi_slot = openapi_ui.clone();
-        let sync_slot = sync_ui.clone();
+        let runtime = runtime_ui.clone();
+        let exiting = exiting_ui.clone();
         gtk::glib::idle_add_local_once(move || {
-            let settings = state.settings.lock().clone();
-            state.player.apply_fx_settings(&settings);
-            state.start_download_worker_if_needed();
-            if settings.open_api_enable {
-                // Never start an unauthenticated listener: mint a token if empty.
-                let mut token = settings.open_api_token.clone();
-                if token.trim().is_empty() {
-                    token = uuid::Uuid::new_v4().simple().to_string();
-                    state.settings.lock().open_api_token = token.clone();
-                    state.persist_now();
-                    state.toast("已自动生成开放 API 令牌，可在设置中查看");
-                }
-                if settings.open_api_bind_lan {
-                    state.toast("开放 API 已允许局域网访问，请保管访问令牌");
-                }
-                let api = services::openapi::OpenApi::spawn(
-                    state.player.clone(),
-                    settings.open_api_port,
-                    settings.open_api_bind_lan,
-                    token,
-                );
-                if api.bind_failed() {
-                    state.toast(format!(
-                        "本地接口端口 {} 绑定失败，请检查端口占用",
-                        settings.open_api_port
-                    ));
-                }
-                *openapi_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(api);
+            if !exiting.get() && runtime.borrow().is_none() {
+                *runtime.borrow_mut() = Some(application::runtime::AppRuntime::start(state));
             }
-            if settings.sync_enable && settings.sync_mode == "server" {
-                let port = settings.sync_server_port.parse().unwrap_or(23332);
-                // false → 127.0.0.1 only; LAN bind requires an explicit setting.
-                let sync = services::sync::SyncService::spawn_server(state.db.clone(), port, false);
-                *sync_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(sync);
-            }
-            services::power::spawn(state.clone(), state.player.subscribe());
-            #[cfg(target_os = "linux")]
-            services::mpris::spawn(state.clone(), state.player.subscribe());
         });
     });
-    app.run();
+    let exit_code = app.run_with_args::<&str>(&[]);
+    exiting.set(true);
+    controllers.borrow_mut().take();
+    ui::shutdown();
+    runtime.borrow_mut().take();
     // The last settings write is debounced by 400 ms; flush it before exit so
     // the final toggle is not lost.
-    state.persist_now();
-    state.stop_download_worker();
-    if let Some(api) = openapi_slot
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
-        api.stop();
+    if let Err(error) = state.persist_now() {
+        eprintln!("保存设置失败: {error}");
     }
-    if let Some(sync) = sync_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        sync.stop();
-    }
+    anyhow::ensure!(
+        exit_code == glib::ExitCode::SUCCESS,
+        "GTK 应用退出失败: {exit_code:?}"
+    );
     Ok(())
 }

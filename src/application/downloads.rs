@@ -1,0 +1,246 @@
+//! Download commands own validation and scheduling; callers never write queue states.
+use crate::core::{
+    db::Db,
+    models::{DownloadStatus, DownloadTask, MusicInfo},
+    runtime_settings::RuntimeSettings,
+};
+use crate::player::download::DownloadWorker;
+use crate::source::SourceHub;
+use parking_lot::Mutex;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EnqueueResult {
+    Added,
+    AlreadyQueued,
+    AlreadyExists,
+}
+
+pub struct DownloadService {
+    db: Arc<Db>,
+    sources: Arc<SourceHub>,
+    settings: Arc<RuntimeSettings>,
+    worker: Mutex<Option<DownloadWorker>>,
+    closed: AtomicBool,
+}
+impl DownloadService {
+    pub fn new(db: Arc<Db>, sources: Arc<SourceHub>, settings: Arc<RuntimeSettings>) -> Self {
+        Self {
+            db,
+            sources,
+            settings,
+            worker: Mutex::new(None),
+            closed: AtomicBool::new(false),
+        }
+    }
+    pub fn enqueue(&self, music: MusicInfo, group: &str) -> anyhow::Result<EnqueueResult> {
+        anyhow::ensure!(!self.closed.load(Ordering::Acquire), "下载服务已关闭");
+        let settings = self.settings.read().clone();
+        if !settings.download_enable {
+            anyhow::bail!("下载未启用，请先在设置里打开");
+        }
+        // Remote metadata is sanitized *before* substitution so it can never
+        // introduce a new path segment. Template separators (e.g. 歌手/歌名)
+        // stay as explicit segments and are sanitized individually.
+        let name = sanitize_path_segment(&music.name, "未知歌曲");
+        let singer = sanitize_path_segment(&music.singer, "未知歌手");
+        let template = settings
+            .download_file_name
+            .replace("歌名", &name)
+            .replace("歌手", &singer);
+        let root = std::path::PathBuf::from(&settings.download_save_path);
+        let mut dir = root.clone();
+        if settings.download_save_group {
+            dir.push(sanitize_path_segment(group, "列表"));
+        }
+        let mut relative = std::path::PathBuf::new();
+        for segment in template.split(|c| c == '/' || c == '\\') {
+            if !segment.trim().is_empty() {
+                relative.push(sanitize_path_segment(segment, "歌曲"));
+            }
+        }
+        if relative.as_os_str().is_empty() {
+            relative.push("歌曲");
+        }
+        let quality = settings.play_quality;
+        let ext = quality.extension();
+        // Stable short hash keeps two different songs with the same title from
+        // overwriting each other's file.
+        let mut hasher = DefaultHasher::new();
+        music.id.hash(&mut hasher);
+        quality.as_str().hash(&mut hasher);
+        let tag = format!("{:08x}", hasher.finish() as u32);
+        let stem = relative
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("歌曲");
+        let file_name = format!("{stem}_{tag}.{ext}");
+        if let Some(parent) = relative.parent() {
+            dir.push(parent);
+        }
+        let dir_can = prepare_download_dir(&root, &dir)?;
+        let path = dir_can.join(file_name);
+        if skip_existing_download(&path, settings.download_skip_exist)? {
+            return Ok(EnqueueResult::AlreadyExists);
+        }
+        let task = DownloadTask {
+            id: uuid::Uuid::new_v4().to_string(),
+            music,
+            status: crate::core::models::DownloadStatus::Waiting,
+            status_text: "等待下载".into(),
+            downloaded: 0,
+            total: 0,
+            quality,
+            save_path: path.to_string_lossy().into(),
+        };
+        if !self.db.enqueue_download(&task)? {
+            return Ok(EnqueueResult::AlreadyQueued);
+        }
+        self.start_if_needed()?;
+        Ok(EnqueueResult::Added)
+    }
+
+    pub fn pause(&self, id: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.db
+                .set_download_status(id, DownloadStatus::Pause, "已暂停")?,
+            "任务不存在或已结束"
+        );
+        Ok(())
+    }
+    pub fn resume(&self, id: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.closed.load(Ordering::Acquire), "下载服务已关闭");
+        anyhow::ensure!(self.settings.read().download_enable, "下载未启用");
+        anyhow::ensure!(
+            self.db
+                .set_download_status(id, DownloadStatus::Waiting, "等待下载")?,
+            "任务不存在或不能继续"
+        );
+        self.start_if_needed()
+    }
+    pub fn remove(&self, id: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(self.db.remove_download(id)?, "任务已不存在");
+        Ok(())
+    }
+    pub fn start_if_needed(&self) -> anyhow::Result<()> {
+        let mut worker = self.worker.lock();
+        anyhow::ensure!(!self.closed.load(Ordering::Acquire), "下载服务已关闭");
+        if !self.settings.read().download_enable || !self.db.has_pending_downloads()? {
+            return Ok(());
+        }
+        if worker.as_ref().is_some_and(DownloadWorker::is_alive) {
+            return Ok(());
+        }
+        *worker = Some(DownloadWorker::spawn(
+            self.db.clone(),
+            self.sources.clone(),
+            self.settings.clone(),
+        )?);
+        Ok(())
+    }
+    pub fn stop(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.lock().take() {
+            worker.stop();
+        }
+    }
+}
+
+fn skip_existing_download(path: &std::path::Path, skip: bool) -> anyhow::Result<bool> {
+    Ok(crate::player::download::existing_download(path, skip)?.is_some())
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn skip_existing_requires_a_nonempty_regular_file() {
+        let fixture = crate::test_support::TestDb::new();
+        let path = fixture.dir.join("download.mp3");
+        assert!(!skip_existing_download(&path, true).unwrap());
+        std::fs::write(&path, []).unwrap();
+        assert!(!skip_existing_download(&path, true).unwrap());
+        std::fs::write(&path, b"audio").unwrap();
+        assert!(!skip_existing_download(&path, true).unwrap());
+        std::fs::write(&path, crate::test_support::wav()).unwrap();
+        assert!(skip_existing_download(&path, true).unwrap());
+        assert!(!skip_existing_download(&path, false).unwrap());
+        assert!(skip_existing_download(&fixture.dir, true).is_err());
+        assert!(skip_existing_download(&fixture.dir, false).is_err());
+    }
+}
+impl Drop for DownloadService {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub(super) fn prepare_download_dir(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+) -> anyhow::Result<std::path::PathBuf> {
+    anyhow::ensure!(!root.as_os_str().is_empty(), "下载根目录为空");
+    let relative = dir.strip_prefix(root)?;
+    std::fs::create_dir_all(root)?;
+    let root = root.canonicalize()?;
+    let mut current = root.clone();
+    for component in relative.components() {
+        let std::path::Component::Normal(segment) = component else {
+            anyhow::bail!("下载目录包含非法路径段");
+        };
+        let next = current.join(segment);
+        match std::fs::create_dir(&next) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        current = next.canonicalize()?;
+        anyhow::ensure!(
+            current.starts_with(&root) && current.is_dir(),
+            "下载目录超出根目录或不是文件夹"
+        );
+    }
+    Ok(current)
+}
+
+/// Make one path segment safe on Windows and POSIX. Remote titles must never
+/// be able to escape the configured download directory or produce an invalid
+/// / reserved / over-long file name.
+pub(super) fn sanitize_path_segment(raw: &str, fallback: &str) -> String {
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned
+        .trim()
+        .trim_end_matches(|c: char| c == '.' || c == ' ');
+    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let mut segment = if trimmed.is_empty() || RESERVED.contains(&stem.as_str()) {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    // Leave room for the hash and extension within a 255-byte filename.
+    // Counting characters alone allows 120 Chinese characters to exceed it.
+    if segment.len() > 200 {
+        let mut end = 200;
+        while !segment.is_char_boundary(end) {
+            end -= 1;
+        }
+        segment.truncate(end);
+    }
+    // Truncation can expose a formerly internal trailing dot/space.
+    segment.trim_end_matches(['.', ' ']).to_string()
+}

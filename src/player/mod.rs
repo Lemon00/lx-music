@@ -1,44 +1,28 @@
+mod audio;
 pub mod download;
+mod later;
+mod local;
+mod resource;
+mod session;
 pub mod sound_effect;
+mod timer;
+use crate::core::runtime_settings::RuntimeSettings;
+use audio::{spawn_audio_thread, AudioCmd};
+pub use local::{import_local_dir, import_local_file};
+pub use resource::MediaResources;
+use resource::SourceResources;
 
 use crate::core::db::Db;
-use crate::source::lyric::active_lines;
-use crate::core::models::{LyricInfo, LyricLine, MusicInfo, PlayMode, Quality, Source as MusicSource, LIST_DEFAULT, LIST_TEMP};
-use crate::core::paths::cache_dir;
-use crate::player::sound_effect::{apply_fx, SharedFx};
+use crate::core::models::{LyricInfo, LyricLine, MusicInfo, PlayMode, LIST_DEFAULT, LIST_TEMP};
+use crate::player::sound_effect::SharedFx;
 use crate::source::SourceHub;
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
-use rodio::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use rodio::cpal::{BufferSize, SampleFormat, SampleRate, StreamConfig};
-use rodio::dynamic_mixer::DynamicMixerController;
-use rodio::{Decoder, OutputStream, Sink, Source as RodioSource};
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender as StdSender};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
-
-enum AudioCmd {
-    Play {
-        path: String,
-        volume: f32,
-        speed: f32,
-        /// One-shot result channel: the audio thread confirms that the device,
-        /// file and decoder were really opened (or reports why they were not).
-        reply: StdSender<std::result::Result<(), String>>,
-    },
-    Pause,
-    Resume,
-    Stop,
-    SetVolume(f32),
-    SetSpeed(f32),
-    Seek(std::time::Duration),
-}
 
 /// Events published by [`Player`] on its `crossbeam-channel` bus so that MPRIS,
 /// the system tray, the taskbar progress and the desktop-lyric visualizer can
@@ -58,6 +42,7 @@ pub enum PlayerEvent {
     TrackChange(String),
     /// Audio sink reported the track finished on its own.
     TrackEnded,
+    LoadFailed,
     Volume(f32),
     /// Queue / play-mode / index changed.
     QueueChange,
@@ -65,16 +50,25 @@ pub enum PlayerEvent {
 
 pub struct Player {
     audio: Mutex<Option<StdSender<AudioCmd>>>,
+    audio_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    closed: AtomicBool,
     db: Arc<Db>,
-    sources: Arc<SourceHub>,
+    settings: Arc<RuntimeSettings>,
+    resources: Arc<dyn MediaResources>,
     current: Mutex<Option<Arc<MusicInfo>>>,
     queue: Mutex<Arc<[MusicInfo]>>,
     queue_index: Mutex<usize>,
     queue_list_id: Mutex<String>,
+    later: Mutex<VecDeque<MusicInfo>>,
+    temporary: AtomicBool,
+    session_writer: Arc<session::SessionWriter>,
+    lyric_offset: AtomicI64,
+    remember_enabled: AtomicBool,
     played: Mutex<Vec<usize>>,
     mode: Mutex<PlayMode>,
     volume: Mutex<f32>,
     playback_rate: Mutex<f32>,
+    pitch_rate: Mutex<f32>,
     muted: AtomicBool,
     playing: AtomicBool,
     /// True once a decoder actually holds the current track, so `toggle` can tell
@@ -87,9 +81,6 @@ pub struct Player {
     lyric: Mutex<LyricInfo>,
     parsed_lrc: Mutex<Arc<[LyricLine]>>,
     parsed_lx: Mutex<Arc<[LyricLine]>>,
-    auto_skip_on_error: AtomicBool,
-    ended: Arc<AtomicBool>,
-    on_end: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Fan-out bus: each [`Player::subscribe`] call registers a sender that
     /// receives every subsequent [`PlayerEvent`]. Receivers poll with
     /// `try_recv` from the GTK main loop (or a worker).
@@ -103,12 +94,15 @@ pub struct Player {
     /// SDK payloads keyed by music id; queue rows stay slim.
     meta_cache: Mutex<HashMap<String, serde_json::Value>>,
     /// Bumped on each `load`/`stop` so stale URL resolves are ignored.
-    load_gen: AtomicU64,
-    /// Failure reason handed to the existing 500 ms tick, which owns the
-    /// error state and the auto-skip decision. No new timer/thread is added.
-    load_error: Mutex<Option<String>>,
+    load_gen: Arc<AtomicU64>,
+    control: Arc<Mutex<()>>,
+    desired_playing: Arc<AtomicBool>,
+    loading: AtomicBool,
+    /// Generation-tagged errors consumed by the audio command loop.
+    load_error: Mutex<Option<(u64, String)>>,
     /// Stops an endless skip loop when every track in the queue fails.
     consecutive_errors: AtomicU64,
+    sleep_timer: Mutex<timer::PlaybackTimer>,
 }
 
 /// How many consecutive load failures may auto-skip before we give up.
@@ -118,26 +112,90 @@ const META_CACHE_MAX: usize = 96;
 const MAX_PLAYED: usize = 128;
 
 impl Player {
-    pub fn new(db: Arc<Db>, sources: Arc<SourceHub>) -> Arc<Self> {
-        let ended = Arc::new(AtomicBool::new(false));
+    pub fn new(
+        db: Arc<Db>,
+        sources: Arc<SourceHub>,
+        settings: Arc<RuntimeSettings>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let resources = Arc::new(SourceResources {
+            db: db.clone(),
+            sources,
+        });
+        Self::with_resources(db, settings, resources)
+    }
+
+    pub fn with_resources(
+        db: Arc<Db>,
+        settings: Arc<RuntimeSettings>,
+        resources: Arc<dyn MediaResources>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let player = Self::unstarted(db, resources, settings);
+        let (audio, thread) = spawn_audio_thread(
+            Arc::downgrade(&player),
+            player.fx.clone(),
+            player.spectrum.clone(),
+            player.load_gen.clone(),
+            player.control.clone(),
+            player.desired_playing.clone(),
+        )?;
+        *player.audio.lock() = Some(audio);
+        *player.audio_thread.lock() = Some(thread);
+        Ok(player)
+    }
+
+    pub fn shutdown(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        {
+            let _control = self.control.lock();
+            self.save_session_locked();
+            self.stop_locked();
+        }
+        if let Err(error) = self.session_writer.flush() {
+            eprintln!("退出时保存播放进度失败: {error}");
+        }
+        self.audio.lock().take();
+        if let Some(thread) = self.audio_thread.lock().take() {
+            // The final Weak upgrade can be released on the audio thread itself.
+            if thread.thread().id() != std::thread::current().id() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn unstarted(
+        db: Arc<Db>,
+        resources: Arc<dyn MediaResources>,
+        settings: Arc<RuntimeSettings>,
+    ) -> Arc<Self> {
         let fx = Arc::new(SharedFx::default());
         let spectrum = Arc::new(Mutex::new([0.0; 16]));
+        let load_gen = Arc::new(AtomicU64::new(0));
+        let control = Arc::new(Mutex::new(()));
+        let desired_playing = Arc::new(AtomicBool::new(false));
+        let remember_enabled = settings.read().is_save_play_time;
         let player = Arc::new(Self {
-            audio: Mutex::new(Some(spawn_audio_thread(
-                ended.clone(),
-                fx.clone(),
-                spectrum.clone(),
-            ))),
+            audio: Mutex::new(None),
+            audio_thread: Mutex::new(None),
+            closed: AtomicBool::new(false),
+            session_writer: session::SessionWriter::new(db.clone()),
             db,
-            sources,
+            remember_enabled: AtomicBool::new(remember_enabled),
+            settings,
+            resources,
             current: Mutex::new(None),
             queue: Mutex::new(Arc::from([])),
             queue_index: Mutex::new(0),
             queue_list_id: Mutex::new(LIST_DEFAULT.into()),
+            later: Mutex::new(VecDeque::new()),
+            temporary: AtomicBool::new(false),
+            lyric_offset: AtomicI64::new(0),
             played: Mutex::new(Vec::new()),
             mode: Mutex::new(PlayMode::ListLoop),
             volume: Mutex::new(1.0),
             playback_rate: Mutex::new(1.0),
+            pitch_rate: Mutex::new(1.0),
             muted: AtomicBool::new(false),
             playing: AtomicBool::new(false),
             loaded: AtomicBool::new(false),
@@ -148,18 +206,19 @@ impl Player {
             lyric: Mutex::new(LyricInfo::default()),
             parsed_lrc: Mutex::new(Arc::from([])),
             parsed_lx: Mutex::new(Arc::from([])),
-            auto_skip_on_error: AtomicBool::new(true),
-            ended,
-            on_end: Mutex::new(None),
             event_subs: Mutex::new(Vec::new()),
             last_emitted_id: Mutex::new(None),
             spectrum,
             fx,
             list_add_to_top: AtomicBool::new(true),
             meta_cache: Mutex::new(HashMap::new()),
-            load_gen: AtomicU64::new(0),
+            load_gen,
+            control,
+            desired_playing,
+            loading: AtomicBool::new(false),
             load_error: Mutex::new(None),
             consecutive_errors: AtomicU64::new(0),
+            sleep_timer: Mutex::new(timer::PlaybackTimer::default()),
         });
         player
     }
@@ -189,7 +248,11 @@ impl Player {
             .unwrap_or_default();
         let mut last = self.last_emitted_id.lock();
         if last.as_deref() != Some(id.as_str()) {
-            *last = if id.is_empty() { None } else { Some(id.clone()) };
+            *last = if id.is_empty() {
+                None
+            } else {
+                Some(id.clone())
+            };
             drop(last);
             self.emit(PlayerEvent::TrackChange(id));
         }
@@ -199,10 +262,6 @@ impl Player {
         if let Some(tx) = self.audio.lock().as_ref() {
             let _ = tx.send(cmd);
         }
-    }
-
-    pub fn set_on_end(&self, cb: Arc<dyn Fn() + Send + Sync>) {
-        *self.on_end.lock() = Some(cb);
     }
 
     pub fn set_status(&self, s: impl Into<String>) {
@@ -241,6 +300,10 @@ impl Player {
         self.playing.load(Ordering::Relaxed)
     }
 
+    pub fn is_loaded(&self) -> bool {
+        self.loaded.load(Ordering::Relaxed)
+    }
+
     pub fn mode(&self) -> PlayMode {
         *self.mode.lock()
     }
@@ -261,6 +324,10 @@ impl Player {
     }
 
     pub fn set_volume(&self, v: f32) {
+        let _control = self.control.lock();
+        if !v.is_finite() {
+            return;
+        }
         let v = v.clamp(0.0, 1.0);
         *self.volume.lock() = v;
         if !self.muted.load(Ordering::Relaxed) {
@@ -269,10 +336,29 @@ impl Player {
         self.emit(PlayerEvent::Volume(v));
     }
 
+    pub fn apply_playback_settings(&self, settings: &crate::core::settings::Settings) {
+        if self
+            .remember_enabled
+            .swap(settings.is_save_play_time, Ordering::Relaxed)
+            && !settings.is_save_play_time
+        {
+            self.session_writer.clear();
+        }
+        self.set_list_add_to_top(settings.list_add_location == "top");
+        self.sleep_timer.lock().update(
+            settings.play_timeout_minutes,
+            self.desired_playing.load(Ordering::Relaxed) || self.is_loaded(),
+            Instant::now(),
+        );
+        self.send_audio(AudioCmd::ControlWake);
+    }
+
     pub fn apply_fx_settings(&self, settings: &crate::core::settings::Settings) {
-        self.auto_skip_on_error
-            .store(settings.auto_skip_on_error, Ordering::Relaxed);
+        let had_chain = self.fx.needs_chain();
         self.fx.apply_settings(settings);
+        if !had_chain && self.fx.needs_chain() {
+            self.send_audio(AudioCmd::RefreshFx);
+        }
         crate::player::sound_effect::apply_pitch_to_player(self, settings);
     }
 
@@ -297,6 +383,10 @@ impl Player {
     }
 
     pub fn set_playback_rate(&self, rate: f32) {
+        let _control = self.control.lock();
+        if !rate.is_finite() {
+            return;
+        }
         let current = self.position_ms();
         let rate = rate.clamp(0.5, 3.0);
         *self.playback_rate.lock() = rate;
@@ -304,7 +394,22 @@ impl Player {
         if self.playing.load(Ordering::Relaxed) {
             *self.started_at.lock() = Some(Instant::now());
         }
-        self.send_audio(AudioCmd::SetSpeed(rate));
+        self.send_audio(AudioCmd::SetSpeed(self.effective_rate()));
+    }
+
+    fn effective_rate(&self) -> f32 {
+        self.playback_rate() * *self.pitch_rate.lock()
+    }
+
+    fn set_pitch_rate(&self, rate: f32) {
+        let _control = self.control.lock();
+        let position = self.position_ms();
+        *self.pitch_rate.lock() = rate;
+        self.paused_at_ms.store(position, Ordering::Relaxed);
+        if self.playing.load(Ordering::Relaxed) {
+            *self.started_at.lock() = Some(Instant::now());
+        }
+        self.send_audio(AudioCmd::SetSpeed(self.effective_rate()));
     }
 
     pub fn is_muted(&self) -> bool {
@@ -312,8 +417,8 @@ impl Player {
     }
 
     pub fn toggle_mute(&self) {
-        let muted = !self.muted.load(Ordering::Relaxed);
-        self.muted.store(muted, Ordering::Relaxed);
+        let _control = self.control.lock();
+        let muted = !self.muted.fetch_xor(true, Ordering::Relaxed);
         let out = if muted { 0.0 } else { self.volume() };
         self.send_audio(AudioCmd::SetVolume(out));
         self.emit(PlayerEvent::Volume(out));
@@ -344,9 +449,38 @@ impl Player {
     }
 
     fn store_lyric(&self, lyric: LyricInfo) {
-        *self.parsed_lrc.lock() = Arc::from(active_lines(&lyric, false));
-        *self.parsed_lx.lock() = Arc::from(active_lines(&lyric, true));
+        let offset = self.lyric_offset.load(Ordering::Relaxed);
+        *self.parsed_lrc.lock() =
+            Arc::from(crate::source::lyric::adjusted_lines(&lyric, false, offset));
+        *self.parsed_lx.lock() =
+            Arc::from(crate::source::lyric::adjusted_lines(&lyric, true, offset));
         *self.lyric.lock() = lyric;
+    }
+
+    pub fn lyric_offset_ms(&self) -> i64 {
+        self.lyric_offset.load(Ordering::Relaxed)
+    }
+
+    /// Apply to the captured track only, so a menu cannot edit a subsequent song.
+    pub fn adjust_lyric_offset(&self, track_id: &str, delta: Option<i64>) -> anyhow::Result<i64> {
+        let _control = self.control.lock();
+        anyhow::ensure!(
+            self.current_id_eq(track_id),
+            "歌曲已切换，请重新打开歌词菜单"
+        );
+        let offset = delta
+            .map(|delta| {
+                self.db
+                    .lyric_offset(track_id)
+                    .map(|saved| saved.saturating_add(delta))
+            })
+            .transpose()?
+            .unwrap_or(0);
+        self.db.set_lyric_offset(track_id, offset)?;
+        self.lyric_offset.store(offset, Ordering::Relaxed);
+        self.store_lyric(self.lyric());
+        self.emit(PlayerEvent::QueueChange);
+        Ok(offset)
     }
 
     pub fn duration_ms(&self) -> u64 {
@@ -359,7 +493,9 @@ impl Player {
             return paused;
         }
         if let Some(start) = *self.started_at.lock() {
-            return paused + (start.elapsed().as_millis() as f32 * self.playback_rate()) as u64;
+            return paused.saturating_add(
+                (start.elapsed().as_secs_f64() * 1000.0 * self.effective_rate() as f64) as u64,
+            );
         }
         paused
     }
@@ -378,34 +514,78 @@ impl Player {
     /// rodio decoder doesn't support precise seeking). Callers should treat a
     /// `false` result as "seek not available" and surface it to the user.
     ///
-    /// Implementation note: rodio's `Sink` does not expose `set_position`
-    /// directly across all decoder backends; we forward a `Seek` command to
-    /// the audio thread, which tries `Sink::set_position` when the API is
-    /// available and otherwise approximates by restarting the source. The
-    /// bookkeeping (`paused_at_ms`, `started_at`) is updated unconditionally
-    /// so MPRIS / UI position reads remain consistent with what the user
-    /// requested even when the sink lags.
+    /// The audio thread acknowledges `Sink::try_seek`; bookkeeping changes
+    /// only after success and only while the same load generation is current.
     pub fn seek(&self, pos_ms: u64) -> bool {
+        let generation = self.load_gen.load(Ordering::Relaxed);
+        self.seek_generation(pos_ms, generation)
+    }
+
+    fn seek_generation(&self, pos_ms: u64, generation: u64) -> bool {
         let dur = self.duration_ms.load(Ordering::Relaxed);
         let pos = if dur > 0 { pos_ms.min(dur) } else { pos_ms };
+        let (reply, result) = mpsc::channel();
+        self.send_audio(AudioCmd::Seek(
+            Duration::from_millis(pos),
+            generation,
+            reply,
+        ));
+        if !result.recv_timeout(Duration::from_secs(1)).unwrap_or(false) {
+            return false;
+        }
+        let _control = self.control.lock();
+        if generation != self.load_gen.load(Ordering::Relaxed) {
+            return false;
+        }
         let playing = self.playing.load(Ordering::Relaxed);
         self.paused_at_ms.store(pos, Ordering::Relaxed);
         if playing {
             *self.started_at.lock() = Some(Instant::now());
         }
-        self.send_audio(AudioCmd::Seek(Duration::from_millis(pos)));
         self.emit(PlayerEvent::Seek(pos));
+        self.save_session_locked();
         true
     }
 
-    /// MPRIS / OpenAPI SetPosition helper. Track id is accepted for protocol
-    /// compatibility; a stale id is ignored and the seek still proceeds.
+    /// Reject a stale track id before seeking the current track.
     #[allow(dead_code)]
-    pub fn set_position(&self, _track_id: &str, pos_ms: u64) -> bool {
-        self.seek(pos_ms)
+    pub fn set_position(&self, track_id: &str, pos_ms: u64) -> bool {
+        let generation = self.load_gen.load(Ordering::Relaxed);
+        if !self.current_id_eq(track_id) {
+            return false;
+        }
+        self.seek_generation(pos_ms, generation)
     }
 
     pub fn play_list(self: &Arc<Self>, list_id: &str, musics: Arc<[MusicInfo]>, index: usize) {
+        let _control = self.control.lock();
+        self.play_list_locked(list_id, musics, index);
+    }
+
+    /// Startup may begin playback only before any load/stop/pause command.
+    /// Checking and installing the queue must hold the same command lock.
+    pub(crate) fn play_startup_list(
+        self: &Arc<Self>,
+        list_id: &str,
+        musics: Arc<[MusicInfo]>,
+    ) -> bool {
+        let _control = self.control.lock();
+        if self.load_gen.load(Ordering::Relaxed) != 0
+            || self.current.lock().is_some()
+            || self.closed.load(Ordering::Acquire)
+            || musics.is_empty()
+        {
+            return false;
+        }
+        self.play_list_locked(list_id, musics, 0);
+        true
+    }
+
+    fn play_list_locked(self: &Arc<Self>, list_id: &str, musics: Arc<[MusicInfo]>, index: usize) {
+        if self.closed.load(Ordering::Acquire) || index >= musics.len() {
+            return;
+        }
+        self.later.lock().clear();
         for m in musics.iter() {
             self.cache_meta(m);
         }
@@ -414,17 +594,29 @@ impl Player {
         *self.queue.lock() = slim;
         self.played.lock().clear();
         self.emit(PlayerEvent::QueueChange);
-        self.play_index(index);
+        self.play_index_locked(index);
     }
 
     pub fn play_music(self: &Arc<Self>, music: MusicInfo) {
+        let _control = self.control.lock();
+        self.play_music_locked(music);
+    }
+
+    fn play_music_locked(self: &Arc<Self>, music: MusicInfo) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         self.cache_meta(&music);
         let slim = music.slim_for_queue();
         {
-            let q = self.queue.lock();
+            let mut q = self.queue.lock();
             if let Some(i) = q.iter().position(|m| m.id == slim.id) {
+                let mut next = q.to_vec();
+                next[i] = slim;
+                *q = Arc::from(next);
                 drop(q);
-                self.play_index(i);
+                self.emit(PlayerEvent::QueueChange);
+                self.play_index_locked(i);
                 return;
             }
         }
@@ -436,11 +628,19 @@ impl Player {
         *q = Arc::from(next);
         drop(q);
         self.emit(PlayerEvent::QueueChange);
-        self.play_index(i);
+        self.play_index_locked(i);
     }
 
     /// Swap the current queue slot to another source copy and start playback.
     pub fn replace_current(self: &Arc<Self>, music: MusicInfo) {
+        let _control = self.control.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if self.temporary.load(Ordering::Relaxed) {
+            self.load_locked(music);
+            return;
+        }
         self.cache_meta(&music);
         let slim = music.slim_for_queue();
         let index = *self.queue_index.lock();
@@ -452,31 +652,63 @@ impl Player {
                 *q = Arc::from(next);
             } else {
                 drop(q);
-                self.play_music(music);
+                self.play_music_locked(music);
                 return;
             }
         }
         self.emit(PlayerEvent::QueueChange);
-        self.play_index(index);
+        self.play_index_locked(index);
     }
 
     pub fn play_index(self: &Arc<Self>, index: usize) {
+        let _control = self.control.lock();
+        self.play_index_locked(index);
+    }
+
+    // Queue selection, generation validation and load transition form one command.
+    // Callers of the *_locked helpers must hold `control` throughout.
+    fn play_index_locked(self: &Arc<Self>, index: usize) {
+        let wrap = matches!(
+            self.mode(),
+            PlayMode::ListLoop | PlayMode::Random | PlayMode::SingleLoop
+        );
+        self.play_index_direction_locked(index, false, wrap);
+    }
+
+    fn play_index_direction_locked(self: &Arc<Self>, index: usize, backwards: bool, wrap: bool) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         let queue = self.queue.lock();
         if index >= queue.len() {
             self.set_status("列表为空");
             return;
         }
-        let Some((index, music)) = queue
-            .iter()
-            .enumerate()
-            .skip(index)
-            .find(|(_, music)| !self.db.is_disliked(music))
-            .map(|(index, music)| (index, self.enrich_meta(music.clone())))
+        let count = if wrap {
+            queue.len()
+        } else if backwards {
+            index + 1
+        } else {
+            queue.len() - index
+        };
+        let Some((index, music)) = (0..count)
+            .map(|offset| {
+                if backwards {
+                    (index + queue.len() - offset) % queue.len()
+                } else {
+                    (index + offset) % queue.len()
+                }
+            })
+            .find(|&candidate| !self.db.is_disliked(&queue[candidate]))
+            .map(|candidate| (candidate, self.enrich_meta(queue[candidate].clone())))
         else {
-            self.set_status("列表中的歌曲均被标记为不喜欢");
+            drop(queue);
+            self.stop_locked();
+            self.set_status("没有可播放的歌曲（其余歌曲已标记为不喜欢）");
             return;
         };
         drop(queue);
+        self.temporary.store(false, Ordering::Relaxed);
         *self.queue_index.lock() = index;
         {
             let mut played = self.played.lock();
@@ -489,9 +721,11 @@ impl Player {
         self.emit(PlayerEvent::QueueChange);
         let to_top = self.list_add_to_top.load(Ordering::Relaxed);
         if !self.db.has_in_list(LIST_TEMP, &music.id) {
-            let _ = self.db.add_musics(LIST_TEMP, std::slice::from_ref(&music), to_top);
+            let _ = self
+                .db
+                .add_musics(LIST_TEMP, std::slice::from_ref(&music), to_top);
         }
-        self.load(music);
+        self.load_locked(music);
     }
 
     fn cache_meta(&self, music: &MusicInfo) {
@@ -510,23 +744,12 @@ impl Player {
         cache.insert(music.id.clone(), meta.clone());
     }
 
-    /// Keep SDK payloads out of list views while preserving them for playback.
     pub fn stash_and_slim(&self, musics: &[MusicInfo]) -> Arc<[MusicInfo]> {
-        if musics.iter().all(MusicInfo::is_display_slim) {
-            return Arc::from(musics);
-        }
-        for music in musics {
-            self.cache_meta(music);
-        }
-        musics.iter().map(|m| m.slim_for_queue()).collect::<Arc<_>>()
+        Arc::from(musics)
     }
 
-    /// Prefer an existing Arc when the list is already slim (no second allocation).
     pub fn stash_and_slim_arc(&self, musics: Arc<[MusicInfo]>) -> Arc<[MusicInfo]> {
-        if musics.iter().all(MusicInfo::is_display_slim) {
-            return musics;
-        }
-        self.stash_and_slim(musics.as_ref())
+        musics
     }
 
     fn enrich_meta(&self, mut music: MusicInfo) -> MusicInfo {
@@ -552,43 +775,97 @@ impl Player {
     }
 
     pub fn toggle(self: &Arc<Self>) {
-        if self.current.lock().is_none() {
+        let _control = self.control.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if self.current().is_none() {
+            if self.play_later_locked() {
+                return;
+            }
             if !self.queue.lock().is_empty() {
-                self.play_index(*self.queue_index.lock());
+                let index = *self.queue_index.lock();
+                self.play_index_locked(index);
             }
             return;
         }
         // A track whose URL never resolved (offline, source missing, expired link)
         // must reload rather than "resume" a decoder that was never opened — that
         // used to flip the bar to 播放中 while staying silent.
+        if self.loading.load(Ordering::Relaxed) {
+            if self.desired_playing.load(Ordering::Relaxed) {
+                self.pause_locked();
+            } else {
+                self.resume_locked();
+            }
+            return;
+        }
         if !self.loaded.load(Ordering::Relaxed) {
             if let Some(music) = self.current() {
-                self.load((*music).clone());
+                self.load_at_locked((*music).clone(), self.position_ms());
             }
             return;
         }
         if self.playing.load(Ordering::Relaxed) {
-            self.pause();
+            self.pause_locked();
         } else {
-            self.resume();
+            self.resume_locked();
         }
     }
 
     pub fn pause(&self) {
-        self.paused_at_ms.store(self.position_ms(), Ordering::Relaxed);
+        let _control = self.control.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        self.pause_locked();
+    }
+
+    fn pause_locked(&self) {
+        if self.current.lock().is_none() {
+            // An explicit pause before startup resolution is still user intent.
+            self.load_gen.fetch_add(1, Ordering::Relaxed);
+        }
+        self.desired_playing.store(false, Ordering::Relaxed);
+        self.paused_at_ms
+            .store(self.position_ms(), Ordering::Relaxed);
         *self.started_at.lock() = None;
         self.playing.store(false, Ordering::Relaxed);
         self.send_audio(AudioCmd::Pause);
         self.set_status("已暂停");
         self.emit(PlayerEvent::Pause);
+        self.save_session_locked();
     }
 
     /// External services (OpenAPI/MPRIS) must use the same entry point as the
     /// UI: without a loaded decoder, "play" has to reload the current track
     /// instead of flipping the bar to 播放中 while staying silent.
     pub fn resume(self: &Arc<Self>) {
+        let _control = self.control.lock();
+        self.resume_locked();
+    }
+
+    fn resume_locked(self: &Arc<Self>) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if self.playing.load(Ordering::Relaxed) {
+            return;
+        }
+        self.desired_playing.store(true, Ordering::Relaxed);
+        if self.loading.load(Ordering::Relaxed) {
+            return;
+        }
         if !self.loaded.load(Ordering::Relaxed) {
-            self.toggle();
+            if let Some(music) = self.current() {
+                self.load_at_locked((*music).clone(), self.position_ms());
+            } else {
+                if self.play_later_locked() {
+                    return;
+                }
+                let index = self.index();
+                self.play_index_locked(index);
+            }
             return;
         }
         self.send_audio(AudioCmd::Resume);
@@ -596,16 +873,34 @@ impl Player {
         self.playing.store(true, Ordering::Relaxed);
         self.set_status("播放中");
         self.emit(PlayerEvent::Play);
+        self.save_session_locked();
     }
 
     pub fn stop(&self) {
+        let _control = self.control.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        self.stop_locked();
+        self.save_session_locked();
+        self.consecutive_errors.store(0, Ordering::Relaxed);
+    }
+
+    fn stop_locked(&self) {
+        self.sleep_timer.lock().reset();
+        self.halt_audio_locked();
+    }
+
+    fn halt_audio_locked(&self) {
+        self.desired_playing.store(false, Ordering::Relaxed);
+        self.loading.store(false, Ordering::Relaxed);
+        *self.load_error.lock() = None;
         self.load_gen.fetch_add(1, Ordering::Relaxed);
         self.send_audio(AudioCmd::Stop);
         self.loaded.store(false, Ordering::Relaxed);
         self.playing.store(false, Ordering::Relaxed);
-        // Clear so maybe_auto_next cannot treat a manual stop as TrackEnded.
-        self.ended.store(false, Ordering::Relaxed);
         self.paused_at_ms.store(0, Ordering::Relaxed);
+        self.duration_ms.store(0, Ordering::Relaxed);
         *self.started_at.lock() = None;
         self.set_status("已停止");
         self.emit(PlayerEvent::Stop);
@@ -613,39 +908,57 @@ impl Player {
     }
 
     pub fn next(self: &Arc<Self>) {
+        let _control = self.control.lock();
+        self.next_locked(false);
+    }
+
+    fn next_locked(self: &Arc<Self>, natural_end: bool) {
+        if self.play_later_locked() {
+            return;
+        }
+        let was_temporary = self.temporary.swap(false, Ordering::Relaxed);
         let mode = self.mode();
-        if mode == PlayMode::None {
-            self.stop();
+        if natural_end && mode == PlayMode::None {
+            self.stop_locked();
             return;
         }
         let len = self.queue.lock().len();
         if len == 0 {
+            if was_temporary {
+                self.stop_locked();
+            }
             return;
         }
         let cur = *self.queue_index.lock();
         let next = match mode {
-            PlayMode::SingleLoop => cur,
-            PlayMode::Random => self.random_index(len),
+            PlayMode::SingleLoop if natural_end => cur,
+            PlayMode::Random if len > 1 => (cur + 1 + self.random_index(len - 1)) % len,
+            PlayMode::Random => 0,
             PlayMode::List => {
                 if cur + 1 >= len {
-                    self.stop();
+                    self.stop_locked();
                     return;
                 }
                 cur + 1
             }
-            PlayMode::ListLoop | PlayMode::None => (cur + 1) % len,
+            PlayMode::ListLoop | PlayMode::None | PlayMode::SingleLoop => (cur + 1) % len,
         };
-        self.play_index(next);
+        self.play_index_locked(next);
     }
 
     pub fn prev(self: &Arc<Self>) {
+        let _control = self.control.lock();
+        if self.temporary.load(Ordering::Relaxed) && self.queue_len() > 0 {
+            self.play_index_locked(self.index());
+            return;
+        }
         let len = self.queue.lock().len();
         if len == 0 {
             return;
         }
         let cur = *self.queue_index.lock();
         let prev = if cur == 0 { len - 1 } else { cur - 1 };
-        self.play_index(prev);
+        self.play_index_direction_locked(prev, true, true);
     }
 
     fn random_index(&self, len: usize) -> usize {
@@ -656,21 +969,49 @@ impl Player {
         (hasher.finish() as usize) % len
     }
 
-    fn load(self: &Arc<Self>, music: MusicInfo) {
-        self.stop();
+    fn load_locked(self: &Arc<Self>, music: MusicInfo) {
+        self.load_at_locked(music, 0);
+    }
+
+    fn load_at_locked(self: &Arc<Self>, music: MusicInfo, start_ms: u64) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        self.halt_audio_locked();
         let music = self.enrich_meta(music);
         *self.current.lock() = Some(Arc::new(music.clone()));
+        self.duration_ms.store(music.duration_ms, Ordering::Relaxed);
+        self.paused_at_ms.store(start_ms, Ordering::Relaxed);
+        self.lyric_offset.store(0, Ordering::Relaxed);
         self.store_lyric(LyricInfo::default());
         self.emit_track_change();
         self.set_status("正在获取播放地址…");
         let my_gen = self.load_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.desired_playing.store(true, Ordering::Relaxed);
+        self.loading.store(true, Ordering::Relaxed);
+        self.save_session_locked();
+        let timeout_minutes = self.settings.read().play_timeout_minutes;
+        self.sleep_timer
+            .lock()
+            .update(timeout_minutes, true, Instant::now());
+        self.send_audio(AudioCmd::ControlWake);
         let player = Arc::clone(self);
         let track_id = music.id.clone();
         let music_r = music.clone();
         // Resolve + optional cache download off the UI thread — previously
         // blocked GTK for the whole HTTP round-trip (felt like a freeze).
         crate::core::worker::spawn_urgent(move || {
-            let path = match resolve_playable(&player.db, &player.sources, &music_r) {
+            if player.load_gen.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+            let quality = player.settings.read().play_quality;
+            let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                player.resources.playable(&music_r, quality, &|| {
+                    player.load_gen.load(Ordering::Relaxed) != my_gen
+                })
+            }))
+            .unwrap_or_else(|_| Err("播放资源加载发生异常".into()));
+            let path = match resolved {
                 Ok(path) => path,
                 Err(e) => {
                     player.report_load_error(my_gen, e);
@@ -682,595 +1023,1007 @@ impl Player {
             }
             // Re-read mute/volume/speed here — user may have toggled mute
             // while the URL was still resolving.
-            let volume = player.output_volume();
-            let speed = player.playback_rate();
             let (reply_tx, reply_rx) = mpsc::channel();
-            player.send_audio(AudioCmd::Play {
-                path,
-                volume,
-                speed,
-                reply: reply_tx,
-            });
+            {
+                let _control = player.control.lock();
+                if player.load_gen.load(Ordering::Relaxed) != my_gen {
+                    return;
+                }
+                player.send_audio(AudioCmd::Play {
+                    generation: my_gen,
+                    path,
+                    volume: player.output_volume(),
+                    speed: player.effective_rate(),
+                    start_ms,
+                    reply: reply_tx,
+                });
+            }
             // This is a dedicated worker, never the GTK thread: wait for the
             // audio thread to confirm the device/file/decoder really opened.
             let outcome = reply_rx
                 .recv_timeout(Duration::from_secs(20))
                 .unwrap_or_else(|_| Err("音频线程未响应".into()));
+            let control = player.control.lock();
             if player.load_gen.load(Ordering::Relaxed) != my_gen {
                 return;
             }
             match outcome {
-                Ok(()) => {
-                    player.ended.store(false, Ordering::Relaxed);
-                    player
-                        .duration_ms
-                        .store(music_r.duration_ms.max(1), Ordering::Relaxed);
-                    player.paused_at_ms.store(0, Ordering::Relaxed);
-                    *player.started_at.lock() = Some(Instant::now());
+                Ok((decoded_duration, start_ms)) => {
+                    let playing = player.desired_playing.load(Ordering::Relaxed);
+                    player.loading.store(false, Ordering::Relaxed);
+                    player.duration_ms.store(
+                        decoded_duration
+                            .map(|d: Duration| d.as_millis().min(u64::MAX as u128) as u64)
+                            .filter(|&duration| duration > 0)
+                            .unwrap_or(music_r.duration_ms),
+                        Ordering::Relaxed,
+                    );
+                    player.paused_at_ms.store(start_ms, Ordering::Relaxed);
+                    *player.started_at.lock() = playing.then(Instant::now);
                     player.loaded.store(true, Ordering::Relaxed);
-                    player.playing.store(true, Ordering::Relaxed);
+                    player.playing.store(playing, Ordering::Relaxed);
                     player.consecutive_errors.store(0, Ordering::Relaxed);
                     *player.load_error.lock() = None;
-                    player.set_status(format!("播放中 · {}", music_r.display_title()));
-                    player.emit(PlayerEvent::Play);
+                    player.set_status(format!(
+                        "{} · {}",
+                        if playing { "播放中" } else { "已暂停" },
+                        music_r.display_title()
+                    ));
+                    player.emit(if playing {
+                        PlayerEvent::Play
+                    } else {
+                        PlayerEvent::Pause
+                    });
                 }
-                Err(e) => player.report_load_error(my_gen, e),
+                Err(e) => {
+                    drop(control);
+                    player.report_load_error(my_gen, e);
+                }
             }
         });
         // Lyric fetch off the play path so URL resolve isn't blocked by lyric HTTP.
         let player = Arc::clone(self);
         let music_l = music;
-        let _ = std::thread::Builder::new()
-            .name("lx-lyric".into())
-            .stack_size(crate::core::mem::WORKER_STACK)
-            .spawn(move || {
-                let Ok(lyric) = player.sources.lyric(&music_l) else {
-                    return;
-                };
-                if lyric.lyric.is_empty() {
-                    return;
-                }
-                player.apply_lyric_if_current(&track_id, lyric);
-            });
+        crate::core::worker::spawn_urgent(move || {
+            if player.load_gen.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+            let Ok(lyric) = player.resources.lyric(&music_l) else {
+                return;
+            };
+            if lyric.lyric.is_empty() {
+                return;
+            }
+            player.apply_lyric_generation(&track_id, my_gen, lyric);
+        });
     }
 
     pub fn apply_lyric_if_current(&self, id: &str, lyric: LyricInfo) {
-        if !self.current_id_eq(id) {
+        self.apply_lyric_generation(id, self.load_gen.load(Ordering::Relaxed), lyric);
+    }
+
+    fn apply_lyric_generation(&self, id: &str, generation: u64, lyric: LyricInfo) {
+        let _control = self.control.lock();
+        if generation != self.load_gen.load(Ordering::Relaxed) || !self.current_id_eq(id) {
             return;
         }
-        self.db.save_lyric(id, &lyric).ok();
+        match self.db.lyric_offset(id) {
+            Ok(offset) => self.lyric_offset.store(offset, Ordering::Relaxed),
+            Err(error) => eprintln!("读取歌词微调失败: {error}"),
+        }
         self.store_lyric(lyric);
         self.emit(PlayerEvent::QueueChange);
     }
 
     /// Publish a real error state for URL, cache, device, file and decoder
-    /// failures alike. The existing 500 ms tick consumes `load_error` and
-    /// decides whether to auto-skip, so no extra timer/thread is introduced.
+    /// failures alike. The audio loop advances policy without a GTK callback.
     fn report_load_error(&self, my_gen: u64, reason: String) {
+        let _control = self.control.lock();
         if self.load_gen.load(Ordering::Relaxed) != my_gen {
             return;
         }
         eprintln!("playback: {reason}");
+        // An output device can finish opening after the worker timed out. Revoke
+        // that Play command before recording the error for the policy loop.
+        let error_generation = self.load_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.send_audio(AudioCmd::Stop);
         self.loaded.store(false, Ordering::Relaxed);
+        self.loading.store(false, Ordering::Relaxed);
         self.playing.store(false, Ordering::Relaxed);
-        self.ended.store(false, Ordering::Relaxed);
         *self.started_at.lock() = None;
         self.consecutive_errors.fetch_add(1, Ordering::Relaxed);
         self.set_status(format!("播放失败: {reason}"));
         self.emit(PlayerEvent::Stop);
         self.emit(PlayerEvent::QueueChange);
-        *self.load_error.lock() = Some(reason);
+        *self.load_error.lock() = Some((error_generation, reason));
+        self.emit(PlayerEvent::LoadFailed);
+        self.send_audio(AudioCmd::ControlWake);
     }
 
-    pub fn maybe_auto_next(self: &Arc<Self>) {
+    /// Called by the existing audio thread at its command/decoder boundaries.
+    /// Stale completion/error signals cannot advance a replacement track.
+    fn advance_playback(self: &Arc<Self>, ended_generation: Option<u64>) {
+        let _control = self.control.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let generation = self.load_gen.load(Ordering::Relaxed);
+        let settings = self.settings.snapshot();
+        let ended = ended_generation == Some(generation);
+        let timed_out = {
+            let mut timer = self.sleep_timer.lock();
+            let now = Instant::now();
+            timer.update(
+                settings.play_timeout_minutes,
+                self.desired_playing.load(Ordering::Relaxed) || self.is_loaded(),
+                now,
+            );
+            timer.expired(now)
+        };
+        if timed_out
+            && (!settings.wait_play_end_stop
+                || ended
+                || (!self.is_playing() && !self.loading.load(Ordering::Relaxed)))
+        {
+            self.stop_locked();
+            self.set_status("播放已按超时设置停止");
+            return;
+        }
         let pending_error = self.load_error.lock().take();
-        if let Some(reason) = pending_error {
-            let failures = self.consecutive_errors.load(Ordering::Relaxed);
-            let queue_len = self.queue.lock().len();
-            if self.auto_skip_on_error.load(Ordering::Relaxed)
-                && failures <= MAX_CONSECUTIVE_ERRORS
-                && queue_len > 1
-            {
-                self.next();
+        if let Some((failed_generation, reason)) = pending_error {
+            if failed_generation != generation {
+                return;
+            }
+            let retry = self.desired_playing.load(Ordering::Relaxed)
+                && settings.auto_skip_on_error
+                && self.consecutive_errors.load(Ordering::Relaxed) <= MAX_CONSECUTIVE_ERRORS
+                && (self.queue_len() > 1
+                    || !self.later.lock().is_empty()
+                    || self.temporary.load(Ordering::Relaxed));
+            if retry {
+                self.next_locked(false);
             } else {
                 self.consecutive_errors.store(0, Ordering::Relaxed);
                 self.set_status(format!("播放失败: {reason}（已停止自动跳过）"));
             }
             return;
         }
-        // Only the audio sink's natural end flips `ended`. Do not cut early
-        // from metadata duration — online lengths are often short/wrong.
-        if !self.ended.load(Ordering::Relaxed) {
-            return;
+        if ended {
+            self.paused_at_ms
+                .store(self.position_ms(), Ordering::Relaxed);
+            *self.started_at.lock() = None;
+            self.loaded.store(false, Ordering::Relaxed);
+            self.playing.store(false, Ordering::Relaxed);
+            self.emit(PlayerEvent::TrackEnded);
         }
-        let ended = self.ended.swap(false, Ordering::Relaxed);
-        if !ended {
-            return;
-        }
-        self.emit(PlayerEvent::TrackEnded);
-        if let Some(cb) = self.on_end.lock().clone() {
-            cb();
-        }
-        if self.auto_skip_on_error.load(Ordering::Relaxed) || self.playing.load(Ordering::Relaxed)
-        {
-            self.next();
-        }
-    }
-}
-
-fn resolve_playable(db: &Db, sources: &SourceHub, music: &MusicInfo) -> std::result::Result<String, String> {
-    if music.source == MusicSource::Local {
-        if let Some(p) = &music.file_path {
-            if Path::new(p).exists() {
-                return Ok(p.clone());
-            }
-        }
-        return Err("本地文件不存在".into());
-    }
-    let quality = crate::core::settings::Settings::load().play_quality;
-    if let Some(url) = db.get_url(&music.id) {
-        // A file downloaded by the download manager is already local.
-        if Path::new(&url).exists() {
-            return Ok(url);
-        }
-        if url.starts_with("http") {
-            match cache_remote(music, &url, quality) {
-                Ok(path) => return Ok(path),
-                Err(e) => {
-                    // Expired signature or a transient network error: drop the
-                    // row so the fresh resolve below succeeds on this very play
-                    // instead of retrying the dead link forever.
-                    eprintln!("playback cache: {e}");
-                    db.delete_url(&music.id);
-                }
-            }
-        }
-    }
-    match sources.music_url(music) {
-        Ok(url) if !url.is_empty() => {
-            if Path::new(&url).exists() {
-                db.save_url(&music.id, &url).ok();
-                return Ok(url);
-            }
-            if url.starts_with("http") {
-                let path = cache_remote(music, &url, quality)?;
-                // Store the remote URL, not the cache path: a quality switch
-                // must resolve a different cache entry instead of reusing this.
-                db.save_url(&music.id, &url).ok();
-                return Ok(path);
-            }
-            Err("源返回的地址无效".into())
-        }
-        Ok(_) => Err("未配置可用音源，无法在线播放".into()),
-        Err(e) => Err(format!("获取播放地址失败: {e}")),
-    }
-}
-
-fn cache_remote(music: &MusicInfo, url: &str, quality: Quality) -> std::result::Result<String, String> {
-    // Music ids come from remote APIs and may carry separators (`tx/0039...`,
-    // `kw:1234`). Using them verbatim made `File::create` fail with "file not
-    // found" because it pointed at a non-existent subdirectory.
-    let safe_id: String = music
-        .id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    // Quality belongs in the key: switching 128k -> FLAC must never replay the
-    // cached low-bitrate file.
-    let dest = cache_dir().join(format!("{safe_id}_{}.audio", quality.as_str()));
-    if dest.exists() {
-        return Ok(dest.to_string_lossy().into());
-    }
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("无法创建缓存目录 {}: {e}", parent.display()))?;
-    }
-    let mut resp = crate::core::http::get(url).map_err(|e| format!("请求音频失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
-    }
-    // Stream to a `.part` file: buffering a whole track in memory costs tens of
-    // MB of resident set per song, and the allocator rarely gives it back.
-    let tmp = dest.with_extension("part");
-    {
-        let file = File::create(&tmp)
-            .map_err(|e| format!("无法创建缓存文件 {}: {e}", tmp.display()))?;
-        let mut file = BufWriter::new(file);
-        resp.copy_to(&mut file).map_err(|e| format!("写入缓存失败: {e}"))?;
-        file.flush().map_err(|e| format!("写入缓存失败: {e}"))?;
-    }
-    std::fs::rename(&tmp, &dest).map_err(|e| format!("缓存落盘失败: {e}"))?;
-    // Hint the kernel that we don't need this file kept hot in page cache.
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        extern "C" {
-            fn posix_fadvise(fd: i32, offset: i64, len: i64) -> i32;
-        }
-        if let Ok(f) = File::open(&dest) {
-            unsafe {
-                let _ = posix_fadvise(f.as_raw_fd(), 0, 0);
-            }
-        }
-    }
-    prune_audio_cache(&dest);
-    crate::core::mem::trim_rss_now();
-    Ok(dest.to_string_lossy().into())
-}
-
-/// Keep the on-disk audio cache from growing without bound on low-RAM machines.
-const MAX_AUDIO_CACHE_BYTES: u64 = 128 * 1024 * 1024;
-
-fn prune_audio_cache(keep: &Path) {
-    let dir = cache_dir();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return;
-    };
-    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = entries
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        // Never reap a half-written file or the one we are about to decode.
-        .filter(|e| {
-            e.path().extension().and_then(|s| s.to_str()) != Some("part")
-                && e.path().as_path() != keep
-        })
-        .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            Some((e.path(), meta.len(), modified))
-        })
-        .collect();
-    let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
-    if total <= MAX_AUDIO_CACHE_BYTES {
-        return;
-    }
-    files.sort_by_key(|(_, _, modified)| *modified);
-    for (path, len, _) in files {
-        if total <= MAX_AUDIO_CACHE_BYTES {
-            break;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            total = total.saturating_sub(len);
+        let advance = ended && self.desired_playing.load(Ordering::Relaxed);
+        if advance {
+            self.next_locked(true);
+        } else if ended {
+            // A pause can race a very short source ending before its Play reply
+            // is consumed. Revoke that reply so it cannot resurrect an empty sink.
+            self.load_gen.fetch_add(1, Ordering::Relaxed);
+            self.loading.store(false, Ordering::Relaxed);
         }
     }
 }
 
-/// Holds the live OS stream. Prefer a tuned cpal open (48 kHz + large Fixed
-/// buffer) so ALSA/dmix does less wakeups and skips speexrate; fall back to
-/// rodio's default when that fails.
-enum AudioOutput {
-    Tuned {
-        _stream: rodio::cpal::Stream,
-        mixer: Arc<DynamicMixerController<f32>>,
-    },
-    Default {
-        _stream: OutputStream,
-        handle: rodio::OutputStreamHandle,
-    },
-}
-
-impl AudioOutput {
-    fn attach_sink(&self) -> Option<Sink> {
-        match self {
-            Self::Tuned { mixer, .. } => {
-                let (sink, queue_rx) = Sink::new_idle();
-                mixer.add(queue_rx);
-                Some(sink)
-            }
-            Self::Default { handle, .. } => Sink::try_new(handle).ok(),
-        }
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
-/// Open output for music playback: low wakeups matter more than latency.
-///
-/// cpal ALSA maps `BufferSize::Fixed(n)` to buffer=`n` frames and period≈`n/4`.
-/// At 48 kHz, Fixed(16384) ≈ 85 ms period — about 1/4 the wake rate of period
-/// 1024 measured in PERFORMANCE_ANALYSIS.md. Asking for 48 kHz also avoids the
-/// alsa-lib speexrate plugin when dmix is locked to 48 kHz.
-fn open_audio_output() -> Result<AudioOutput, String> {
-    let host = rodio::cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| "no default output device".to_string())?;
-    let default_cfg = device.default_output_config().ok();
-    let default_rate = default_cfg
-        .as_ref()
-        .map(|c| c.sample_rate().0)
-        .unwrap_or(48_000);
-    let channels = default_cfg.as_ref().map(|c| c.channels()).unwrap_or(2);
-    let prefer_format = default_cfg
-        .as_ref()
-        .map(|c| c.sample_format())
-        .unwrap_or(SampleFormat::F32);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::models::Quality;
+    use crate::{core::settings::Settings, test_support::TestDb};
 
-    // Prefer 48 kHz first (matches common dmix), then the device default rate.
-    let rates = [48_000_u32, default_rate];
-    // Larger Fixed buffers first; ALSA period ≈ buffer/4.
-    let buffers = [
-        BufferSize::Fixed(16_384),
-        BufferSize::Fixed(8_192),
-        BufferSize::Default,
-    ];
-    let formats = [prefer_format, SampleFormat::F32, SampleFormat::I16];
-
-    for &rate in &rates {
-        for &buffer_size in &buffers {
-            for &sample_format in &formats {
-                if let Ok(out) =
-                    try_build_tuned_output(&device, channels, rate, buffer_size, sample_format)
-                {
-                    return Ok(out);
-                }
-            }
+    struct OfflineResources;
+    impl MediaResources for OfflineResources {
+        fn playable(
+            &self,
+            _: &MusicInfo,
+            _: Quality,
+            _: &dyn Fn() -> bool,
+        ) -> Result<String, String> {
+            Err("fixture unavailable".into())
+        }
+        fn lyric(&self, _: &MusicInfo) -> anyhow::Result<LyricInfo> {
+            Ok(LyricInfo::default())
         }
     }
 
-    let (stream, handle) =
-        OutputStream::try_default().map_err(|e| format!("OutputStream::try_default: {e}"))?;
-    Ok(AudioOutput::Default {
-        _stream: stream,
-        handle,
-    })
-}
-
-fn try_build_tuned_output(
-    device: &rodio::cpal::Device,
-    channels: u16,
-    sample_rate: u32,
-    buffer_size: BufferSize,
-    sample_format: SampleFormat,
-) -> Result<AudioOutput, String> {
-    let (mixer_tx, mut mixer_rx) = rodio::dynamic_mixer::mixer::<f32>(channels, sample_rate);
-    let config = StreamConfig {
-        channels,
-        sample_rate: SampleRate(sample_rate),
-        buffer_size,
-    };
-    let err_cb = |err| eprintln!("audio stream error: {err}");
-
-    let stream = match sample_format {
-        SampleFormat::F32 => device.build_output_stream(
-            &config,
-            move |data: &mut [f32], _| {
-                for sample in data.iter_mut() {
-                    *sample = mixer_rx.next().unwrap_or(0.0);
-                }
-            },
-            err_cb,
-            None,
-        ),
-        SampleFormat::I16 => device.build_output_stream(
-            &config,
-            move |data: &mut [i16], _| {
-                for sample in data.iter_mut() {
-                    let f = mixer_rx.next().unwrap_or(0.0);
-                    *sample = (f.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                }
-            },
-            err_cb,
-            None,
-        ),
-        SampleFormat::I32 => device.build_output_stream(
-            &config,
-            move |data: &mut [i32], _| {
-                for sample in data.iter_mut() {
-                    let f = mixer_rx.next().unwrap_or(0.0);
-                    *sample = (f.clamp(-1.0, 1.0) * i32::MAX as f32) as i32;
-                }
-            },
-            err_cb,
-            None,
-        ),
-        _ => return Err(format!("unsupported sample format {sample_format:?}")),
-    }
-    .map_err(|e| e.to_string())?;
-
-    stream.play().map_err(|e| e.to_string())?;
-    Ok(AudioOutput::Tuned {
-        _stream: stream,
-        mixer: mixer_tx,
-    })
-}
-
-fn spawn_audio_thread(
-    ended: Arc<AtomicBool>,
-    fx: Arc<SharedFx>,
-    spectrum: Arc<Mutex<[f32; 16]>>,
-) -> StdSender<AudioCmd> {
-    let (tx, rx) = mpsc::channel::<AudioCmd>();
-    thread::Builder::new()
-        .name("lx-audio".into())
-        .stack_size(crate::core::mem::JS_THREAD_STACK)
-        .spawn(move || {
-            // Open the device on first Play so idle startup does not pull in
-            // PipeWire/ALSA worker threads (~tens of MiB).
-            let mut output: Option<AudioOutput> = None;
-            let mut sink: Option<Sink> = None;
-            loop {
-                let cmd = if sink.as_ref().is_some_and(|s| !s.empty() && !s.is_paused()) {
-                    match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                        Ok(c) => Some(c),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-                        Err(_) => break,
-                    }
-                } else {
-                    match rx.recv() {
-                        Ok(c) => Some(c),
-                        Err(_) => break,
-                    }
-                };
-                if let Some(cmd) = cmd {
-                    match cmd {
-                        AudioCmd::Play {
-                            path,
-                            volume,
-                            speed,
-                            reply,
-                        } => {
-                            ended.store(false, Ordering::Relaxed);
-                            if let Some(old) = sink.take() {
-                                old.stop();
-                            }
-                            if output.is_none() {
-                                match open_audio_output() {
-                                    Ok(opened) => output = Some(opened),
-                                    Err(e) => {
-                                        eprintln!("open audio output: {e}");
-                                        let _ = reply.send(Err(format!("音频设备打开失败: {e}")));
-                                        continue;
-                                    }
-                                }
-                            }
-                            let Some(out) = output.as_ref() else {
-                                let _ = reply.send(Err("音频输出不可用".into()));
-                                continue;
-                            };
-                            let file = match File::open(&path) {
-                                Ok(file) => file,
-                                Err(e) => {
-                                    let _ = reply.send(Err(format!("无法打开音频文件: {e}")));
-                                    continue;
-                                }
-                            };
-                            let decoder =
-                                match Decoder::new(BufReader::with_capacity(16 * 1024, file)) {
-                                    Ok(decoder) => decoder,
-                                    Err(e) => {
-                                        let _ = reply.send(Err(format!("解码失败: {e}")));
-                                        continue;
-                                    }
-                                };
-                            let Some(next) = out.attach_sink() else {
-                                let _ = reply.send(Err("无法创建播放通道".into()));
-                                continue;
-                            };
-                            next.set_volume(volume);
-                            next.set_speed(speed);
-                            let samples = decoder.convert_samples::<f32>();
-                            // Skip EQ/reverb/spectrum wrappers when every
-                            // effect is off — they still cost per-sample work
-                            // and allocate reverb buffers in passthrough mode.
-                            if fx.needs_chain() {
-                                next.append(apply_fx(samples, fx.clone(), spectrum.clone()));
-                            } else {
-                                next.append(samples);
-                            }
-                            next.play();
-                            sink = Some(next);
-                            let _ = reply.send(Ok(()));
-                        }
-                        AudioCmd::Pause => {
-                            if let Some(s) = sink.as_ref() {
-                                s.pause();
-                            }
-                        }
-                        AudioCmd::Resume => {
-                            if let Some(s) = sink.as_ref() {
-                                s.play();
-                            }
-                        }
-                        AudioCmd::Stop => {
-                            ended.store(false, Ordering::Relaxed);
-                            if let Some(old) = sink.take() {
-                                old.stop();
-                            }
-                        }
-                        AudioCmd::SetVolume(v) => {
-                            if let Some(s) = sink.as_ref() {
-                                s.set_volume(v);
-                            }
-                        }
-                        AudioCmd::SetSpeed(speed) => {
-                            if let Some(s) = sink.as_ref() {
-                                s.set_speed(speed);
-                            }
-                        }
-                        AudioCmd::Seek(pos) => {
-                            if let Some(s) = sink.as_ref() {
-                                let _ = s.try_seek(pos);
-                            }
-                        }
-                    }
-                } else if let Some(s) = sink.as_ref() {
-                    if s.empty() {
-                        ended.store(true, Ordering::Relaxed);
-                        sink = None;
-                    }
-                }
-            }
-        })
-        .ok();
-    tx
-}
-
-pub fn import_local_file(path: &Path) -> anyhow::Result<MusicInfo> {
-    use lofty::file::AudioFile;
-    use lofty::prelude::{Accessor, TaggedFileExt};
-    use sha2::{Digest, Sha256};
-
-    let tagged = lofty::read_from_path(path).ok();
-    let (name, singer, album, duration_ms) = if let Some(tagged) = tagged {
-        let tag = tagged.primary_tag();
-        let name = tag
-            .and_then(|t| t.title().map(|s| s.to_string()))
-            .unwrap_or_else(|| {
-                path.file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into()
-            });
-        let singer = tag
-            .and_then(|t| t.artist().map(|s| s.to_string()))
-            .unwrap_or_default();
-        let album = tag
-            .and_then(|t| t.album().map(|s| s.to_string()))
-            .unwrap_or_default();
-        let duration_ms = tagged.properties().duration().as_millis() as u64;
-        (name, singer, album, duration_ms)
-    } else {
-        (
-            path.file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into(),
-            String::new(),
-            String::new(),
-            0,
+    fn player(db: &TestDb) -> Arc<Player> {
+        Player::unstarted(
+            db.db(),
+            Arc::new(OfflineResources),
+            Arc::new(RuntimeSettings::new(Settings::default())),
         )
-    };
-    let mut hasher = Sha256::new();
-    hasher.update(path.to_string_lossy().as_bytes());
-    let id = format!("local_{}", hex::encode(hasher.finalize()));
-    Ok(MusicInfo::local(
-        id,
-        name,
-        singer,
-        album,
-        path.to_string_lossy().into(),
-        duration_ms,
-    ))
-}
+    }
 
-pub fn import_local_dir(dir: &Path) -> Vec<MusicInfo> {
-    let exts = ["mp3", "flac", "wav", "ogg", "m4a", "aac", "opus", "wma"];
-    walkdir::WalkDir::new(dir)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .filter(|e| {
-            e.path()
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| exts.contains(&s.to_ascii_lowercase().as_str()))
-                .unwrap_or(false)
-        })
-        .filter_map(|e| import_local_file(e.path()).ok())
-        .collect()
+    fn wait_loaded(player: &Player) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !player.is_loaded() {
+            assert!(Instant::now() < deadline, "{}", player.status());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn named_song(id: &str) -> MusicInfo {
+        MusicInfo {
+            id: id.into(),
+            name: id.into(),
+            duration_ms: 120_000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn feature_later_queue_returns_to_original_playlist_and_skips_disliked() {
+        let db = TestDb::new();
+        let player = fake_audio_player(&db, Arc::new(ReadyResources));
+        player.play_list(
+            LIST_DEFAULT,
+            vec![named_song("a"), named_song("b")].into(),
+            0,
+        );
+        wait_loaded(&player);
+        player.enqueue_later(named_song("x"), false).unwrap();
+        player.enqueue_later(named_song("y"), true).unwrap();
+        player.enqueue_later(named_song("z"), false).unwrap();
+        player.remove_later("z");
+        db.db().try_add_dislike("blocked").unwrap();
+        player.enqueue_later(named_song("blocked"), true).unwrap();
+        assert_eq!(player.current().unwrap().id, "a");
+        assert_eq!(player.queue_len(), 2);
+        for wanted in ["y", "x", "b"] {
+            player.next();
+            wait_loaded(&player);
+            assert_eq!(player.current().unwrap().id, wanted);
+            assert_eq!(player.queue_list_id(), LIST_DEFAULT);
+        }
+        assert!(player.later_queue().is_empty());
+        player.shutdown();
+    }
+
+    #[test]
+    fn feature_later_queue_is_bounded_and_duplicate_moves_instead_of_growing() {
+        let db = TestDb::new();
+        let player = player(&db);
+        for i in 0..later::MAX_LATER {
+            player
+                .enqueue_later(named_song(&i.to_string()), false)
+                .unwrap();
+        }
+        assert!(player.enqueue_later(named_song("overflow"), false).is_err());
+        player.enqueue_later(named_song("100"), true).unwrap();
+        let queue = player.later_queue();
+        assert_eq!(queue.len(), later::MAX_LATER);
+        assert_eq!(queue[0].id, "100");
+        let mut oversized = named_song("oversized");
+        oversized.meta = Some(serde_json::json!({"data": "x".repeat(65536)}));
+        assert!(player.enqueue_later(oversized, true).is_err());
+        player.clear_later();
+        assert!(player.later_queue().is_empty());
+    }
+
+    #[test]
+    fn feature_natural_end_prioritizes_later_queue_then_honors_base_single_loop() {
+        let db = TestDb::new();
+        let player = fake_audio_player(&db, Arc::new(ReadyResources));
+        player.set_mode(PlayMode::SingleLoop);
+        player.play_list(
+            LIST_DEFAULT,
+            vec![named_song("a"), named_song("b")].into(),
+            0,
+        );
+        wait_loaded(&player);
+        player.enqueue_later(named_song("x"), false).unwrap();
+        player.advance_playback(Some(player.load_gen.load(Ordering::Relaxed)));
+        wait_loaded(&player);
+        assert_eq!(player.current().unwrap().id, "x");
+        player.advance_playback(Some(player.load_gen.load(Ordering::Relaxed)));
+        wait_loaded(&player);
+        assert_eq!(player.current().unwrap().id, "a");
+        player.shutdown();
+    }
+
+    #[test]
+    fn feature_later_without_base_plays_then_stops_and_previous_returns_to_anchor() {
+        let db = TestDb::new();
+        let player = fake_audio_player(&db, Arc::new(ReadyResources));
+        player.enqueue_later(named_song("x"), false).unwrap();
+        player.toggle();
+        wait_loaded(&player);
+        assert_eq!(player.current().unwrap().id, "x");
+        player.next();
+        assert!(!player.is_playing());
+        player.play_list(
+            LIST_DEFAULT,
+            vec![named_song("a"), named_song("b")].into(),
+            0,
+        );
+        wait_loaded(&player);
+        player.enqueue_later(named_song("y"), false).unwrap();
+        player.next();
+        wait_loaded(&player);
+        player.prev();
+        wait_loaded(&player);
+        assert_eq!(player.current().unwrap().id, "a");
+        player.shutdown();
+    }
+
+    #[test]
+    fn feature_session_restores_identity_position_and_pause_after_playlist_reorder() {
+        let fixture = TestDb::new();
+        let db = fixture.db();
+        let original = fake_audio_player(&fixture, Arc::new(ReadyResources));
+        original.settings.update(|s| s.is_save_play_time = true);
+        db.add_musics(LIST_DEFAULT, &[named_song("a"), named_song("b")], false)
+            .unwrap();
+        original.play_list(
+            LIST_DEFAULT,
+            db.list_musics(LIST_DEFAULT).unwrap().into(),
+            1,
+        );
+        wait_loaded(&original);
+        original.pause();
+        original.paused_at_ms.store(42000, Ordering::Relaxed);
+        original.shutdown();
+        db.add_musics(LIST_DEFAULT, &[named_song("b")], true)
+            .unwrap();
+        let restored = fake_audio_player(&fixture, Arc::new(ReadyResources));
+        restored.settings.update(|s| s.is_save_play_time = true);
+        assert!(restored.restore_session(true).unwrap());
+        assert_eq!(restored.current().unwrap().id, "b");
+        assert_eq!(restored.index(), 0);
+        assert_eq!(restored.position_ms(), 42000);
+        assert!(!restored.is_loaded());
+        assert!(!restored.is_playing());
+        restored.resume();
+        wait_loaded(&restored);
+        assert!(restored.position_ms() >= 42000);
+        restored.shutdown();
+    }
+
+    #[test]
+    fn feature_session_does_not_override_manual_pause_and_disable_clears_record() {
+        let db = TestDb::new();
+        let original = player(&db);
+        original.settings.update(|s| s.is_save_play_time = true);
+        seed(&original);
+        original.shutdown();
+        let restored = player(&db);
+        restored.settings.update(|s| s.is_save_play_time = true);
+        restored.apply_playback_settings(&restored.settings.snapshot());
+        restored.pause();
+        assert!(!restored.restore_session(true).unwrap());
+        assert!(restored.current().is_none());
+        restored.settings.update(|s| s.is_save_play_time = false);
+        restored.apply_playback_settings(&restored.settings.snapshot());
+        restored.session_writer.flush().unwrap();
+        restored.settings.update(|s| s.is_save_play_time = true);
+        assert!(!restored.restore_session(true).unwrap());
+        assert_eq!(
+            db.db().get_kv("playback_session_v1").as_deref(),
+            Some("null")
+        );
+    }
+
+    #[test]
+    fn feature_shutdown_ignores_late_commands_and_keeps_final_progress() {
+        let db = TestDb::new();
+        let player = player(&db);
+        player.settings.update(|s| s.is_save_play_time = true);
+        seed(&player);
+        player.paused_at_ms.store(4321, Ordering::Relaxed);
+        player.shutdown();
+        let before = db.db().get_kv("playback_session_v1").unwrap();
+        player.pause();
+        player.stop();
+        player.session_writer.flush().unwrap();
+        assert_eq!(db.db().get_kv("playback_session_v1").unwrap(), before);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&before).unwrap()["position_ms"],
+            4321
+        );
+    }
+
+    #[test]
+    fn feature_session_auto_play_is_optional_and_temporary_track_keeps_return_anchor() {
+        let fixture = TestDb::new();
+        let db = fixture.db();
+        let original = fake_audio_player(&fixture, Arc::new(ReadyResources));
+        original.settings.update(|s| s.is_save_play_time = true);
+        db.add_musics(LIST_DEFAULT, &[named_song("a"), named_song("b")], false)
+            .unwrap();
+        original.play_list(
+            LIST_DEFAULT,
+            db.list_musics(LIST_DEFAULT).unwrap().into(),
+            0,
+        );
+        wait_loaded(&original);
+        original.enqueue_later(named_song("x"), false).unwrap();
+        original.next();
+        wait_loaded(&original);
+        original.paused_at_ms.store(10000, Ordering::Relaxed);
+        original.shutdown();
+        let paused = fake_audio_player(&fixture, Arc::new(ReadyResources));
+        paused.settings.update(|s| s.is_save_play_time = true);
+        assert!(paused.restore_session(false).unwrap());
+        assert!(!paused.is_loaded() && !paused.is_playing());
+        assert_eq!(paused.current().unwrap().id, "x");
+        let autoplay = fake_audio_player(&fixture, Arc::new(ReadyResources));
+        autoplay.settings.update(|s| s.is_save_play_time = true);
+        assert!(autoplay.restore_session(true).unwrap());
+        wait_loaded(&autoplay);
+        assert!(autoplay.position_ms() >= 10000);
+        autoplay.next();
+        wait_loaded(&autoplay);
+        assert_eq!(autoplay.current().unwrap().id, "b");
+        autoplay.shutdown();
+        paused.shutdown();
+    }
+
+    #[test]
+    fn feature_lyric_offset_is_per_track_persistent_and_reset_preserves_file_offset() {
+        let db = TestDb::new();
+        let player = player(&db);
+        seed(&player);
+        let lyrics = LyricInfo {
+            lyric: "[offset:500]\n[00:02.00]hello".into(),
+            ..Default::default()
+        };
+        player.apply_lyric_if_current("first", lyrics.clone());
+        assert_eq!(player.lyric_lines(false)[0].time_ms, 1500);
+        player.adjust_lyric_offset("first", Some(100)).unwrap();
+        assert_eq!(player.lyric_lines(false)[0].time_ms, 1600);
+        player.apply_lyric_if_current("first", lyrics);
+        assert_eq!(player.lyric_lines(false)[0].time_ms, 1600);
+        assert_eq!(db.db().lyric_offset("first").unwrap(), 100);
+        assert!(player.adjust_lyric_offset("second", Some(100)).is_err());
+        player.adjust_lyric_offset("first", None).unwrap();
+        assert_eq!(player.lyric_lines(false)[0].time_ms, 1500);
+    }
+
+    #[test]
+    fn cross_module_playing_download_replaces_old_online_queue_entry() {
+        let db = TestDb::new();
+        let player = player(&db);
+        let events = player.subscribe();
+        let online = MusicInfo {
+            id: "kw_same".into(),
+            source: crate::core::models::Source::Kw,
+            ..Default::default()
+        };
+        *player.queue.lock() = vec![online.clone()].into();
+        let downloaded = MusicInfo {
+            file_path: Some("downloaded.wav".into()),
+            ..online
+        };
+        player.play_music(downloaded);
+        assert_eq!(player.queue_len(), 1);
+        assert_eq!(
+            player.current().unwrap().file_path.as_deref(),
+            Some("downloaded.wav")
+        );
+        assert_eq!(
+            player.queue()[0].file_path.as_deref(),
+            Some("downloaded.wav")
+        );
+        assert!(events
+            .try_iter()
+            .any(|event| matches!(event, PlayerEvent::QueueChange)));
+        player.stop();
+    }
+
+    fn seed(player: &Player) -> u64 {
+        let songs: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|id| MusicInfo {
+                id: id.into(),
+                name: id.into(),
+                duration_ms: 120_000,
+                ..MusicInfo::default()
+            })
+            .collect();
+        *player.current.lock() = Some(Arc::new(songs[0].clone()));
+        *player.queue.lock() = songs.into();
+        player.loaded.store(true, Ordering::Relaxed);
+        player.playing.store(true, Ordering::Relaxed);
+        player.desired_playing.store(true, Ordering::Relaxed);
+        player.load_gen.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    #[test]
+    fn startup_playback_cannot_override_manual_play_pause_stop_or_shutdown() {
+        for command in ["play", "pause", "stop", "shutdown"] {
+            let fixture = TestDb::new();
+            let player = player(&fixture);
+            match command {
+                "play" => {
+                    seed(&player);
+                }
+                "pause" => player.pause(),
+                "stop" => player.stop(),
+                _ => player.shutdown(),
+            }
+            assert!(!player.play_startup_list(
+                "startup",
+                vec![MusicInfo {
+                    id: "startup".into(),
+                    ..Default::default()
+                }]
+                .into()
+            ));
+            assert!(!player.current_id_eq("startup"));
+        }
+        let fixture = TestDb::new();
+        let player = player(&fixture);
+        assert!(player.play_startup_list(
+            "startup",
+            vec![MusicInfo {
+                id: "startup".into(),
+                ..Default::default()
+            }]
+            .into()
+        ));
+        assert!(player.current_id_eq("startup"));
+        player.shutdown();
+    }
+
+    #[test]
+    fn simultaneous_startup_and_manual_play_always_leave_manual_track_selected() {
+        for _ in 0..20 {
+            let fixture = TestDb::new();
+            let player = player(&fixture);
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    player.play_startup_list(
+                        "startup",
+                        vec![MusicInfo {
+                            id: "startup".into(),
+                            ..Default::default()
+                        }]
+                        .into(),
+                    );
+                });
+                start.wait();
+                player.play_list(
+                    "manual",
+                    vec![MusicInfo {
+                        id: "manual".into(),
+                        ..Default::default()
+                    }]
+                    .into(),
+                    0,
+                );
+            });
+            assert!(player.current_id_eq("manual"));
+            assert_eq!(player.queue_list_id(), "manual");
+            player.shutdown();
+        }
+    }
+
+    #[test]
+    fn natural_end_advances_without_a_view_and_stale_signals_do_not() {
+        let db = TestDb::new();
+        let player = player(&db);
+        // This fixture deliberately fails URL resolution. Disable the independent
+        // error-skip policy so a real failure of the next track cannot masquerade
+        // as advancement caused by the stale natural-end signal under test.
+        player
+            .settings
+            .update(|settings| settings.auto_skip_on_error = false);
+        let generation = seed(&player);
+        player.advance_playback(Some(generation));
+        assert_eq!(player.index(), 1);
+        assert!(player.current_id_eq("second"));
+        player.advance_playback(Some(generation));
+        player.report_load_error(generation, "stale".into());
+        assert_eq!(player.index(), 1);
+        player.stop();
+        let stopped = player.load_gen.load(Ordering::Relaxed);
+        player.advance_playback(Some(stopped - 1));
+        assert_eq!(player.load_gen.load(Ordering::Relaxed), stopped);
+        assert!(!player.is_playing());
+    }
+
+    #[test]
+    fn auto_skip_reads_runtime_settings_without_save_or_fx_apply() {
+        let db = TestDb::new();
+        let player = player(&db);
+        let generation = seed(&player);
+        player
+            .settings
+            .update(|settings| settings.auto_skip_on_error = false);
+        player.report_load_error(generation, "first failure".into());
+        player.advance_playback(None);
+        assert_eq!(player.index(), 0);
+        player
+            .settings
+            .update(|settings| settings.auto_skip_on_error = true);
+        player.report_load_error(
+            player.load_gen.load(Ordering::Relaxed),
+            "retry failure".into(),
+        );
+        player.advance_playback(None);
+        assert_eq!(player.index(), 1);
+        player.stop();
+    }
+
+    #[test]
+    fn timeout_can_stop_immediately_or_wait_for_natural_end() {
+        for wait in [false, true] {
+            let db = TestDb::new();
+            let player = player(&db);
+            let generation = seed(&player);
+            player.settings.update(|settings| {
+                settings.play_timeout_minutes = 1;
+                settings.wait_play_end_stop = wait;
+            });
+            player
+                .sleep_timer
+                .lock()
+                .update(1, true, Instant::now() - Duration::from_secs(61));
+            player.advance_playback(None);
+            assert_eq!(player.is_playing(), wait);
+            if wait {
+                player.advance_playback(Some(generation));
+            }
+            assert!(!player.is_playing());
+            assert_eq!(player.index(), 0);
+            assert!(player.status().contains("超时"));
+        }
+    }
+
+    #[test]
+    fn cross_module_timer_ignores_seek_speed_and_track_changes() {
+        let db = TestDb::new();
+        let player = player(&db);
+        seed(&player);
+        player.settings.update(|settings| {
+            settings.play_timeout_minutes = 1;
+            settings.wait_play_end_stop = false;
+        });
+        player.apply_playback_settings(&player.settings.snapshot());
+        player.paused_at_ms.store(120_000, Ordering::Relaxed);
+        player.set_playback_rate(3.0);
+        player.advance_playback(None);
+        assert!(
+            player.is_playing(),
+            "seeking past one minute cannot expire the timer"
+        );
+        player.sleep_timer.lock().reset();
+        player
+            .sleep_timer
+            .lock()
+            .update(1, true, Instant::now() - Duration::from_secs(61));
+        player.next();
+        player.advance_playback(None);
+        assert!(!player.is_playing());
+        assert!(player.status().contains("超时"));
+    }
+
+    #[test]
+    fn cross_module_applying_effects_preserves_live_speed_and_pitch_can_be_disabled() {
+        let db = TestDb::new();
+        let player = player(&db);
+        let mut settings = Settings::default();
+        player.set_playback_rate(1.5);
+        player.apply_fx_settings(&settings);
+        assert_eq!(player.playback_rate(), 1.5);
+        assert_eq!(player.effective_rate(), 1.5);
+        settings.sound_effect_pitch_enable = true;
+        settings.sound_effect_pitch_semitones = 12.0;
+        player.apply_fx_settings(&settings);
+        assert_eq!(player.playback_rate(), 1.5);
+        assert_eq!(player.effective_rate(), 3.0);
+        settings.sound_effect_pitch_enable = false;
+        player.apply_fx_settings(&settings);
+        assert_eq!(player.effective_rate(), 1.5);
+    }
+
+    #[test]
+    fn manual_replacement_and_natural_end_are_serialized() {
+        let db = TestDb::new();
+        let player = player(&db);
+        for _ in 0..20 {
+            let generation = seed(&player);
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    player.advance_playback(Some(generation));
+                });
+                scope.spawn(|| {
+                    barrier.wait();
+                    player.play_list(
+                        "replacement",
+                        vec![MusicInfo {
+                            id: "manual".into(),
+                            name: "manual".into(),
+                            ..MusicInfo::default()
+                        }]
+                        .into(),
+                        0,
+                    );
+                });
+            });
+            assert!(player.current_id_eq("manual"));
+            assert_eq!(player.queue_list_id(), "replacement");
+            player.stop();
+        }
+    }
+
+    #[test]
+    fn idle_audio_shutdown_joins_without_opening_a_device() {
+        let db = TestDb::new();
+        let player = Player::with_resources(
+            db.db(),
+            Arc::new(RuntimeSettings::new(Settings::default())),
+            Arc::new(OfflineResources),
+        )
+        .unwrap();
+        player.shutdown();
+        assert!(player.audio_thread.lock().is_none());
+        player.resume();
+        assert!(!player.is_playing());
+        player.shutdown();
+    }
+
+    #[test]
+    fn all_failed_tracks_stop_after_the_retry_budget() {
+        let db = TestDb::new();
+        let player = player(&db);
+        player
+            .settings
+            .update(|settings| settings.auto_skip_on_error = true);
+        let events = player.subscribe();
+        seed(&player);
+        player.play_index(0);
+        for _ in 0..=MAX_CONSECUTIVE_ERRORS {
+            loop {
+                if matches!(
+                    events.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    PlayerEvent::LoadFailed
+                ) {
+                    break;
+                }
+            }
+            player.advance_playback(None);
+        }
+        assert!(player.status().contains("已停止自动跳过"));
+        assert!(!player.loading.load(Ordering::Relaxed));
+        assert!(!player.is_playing());
+    }
+
+    #[test]
+    fn position_saturates_instead_of_overflowing() {
+        let db = TestDb::new();
+        let player = player(&db);
+        seed(&player);
+        player.paused_at_ms.store(u64::MAX, Ordering::Relaxed);
+        *player.started_at.lock() = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(player.position_ms(), u64::MAX);
+    }
+
+    #[test]
+    fn manual_next_advances_even_in_single_repeat_mode() {
+        let db = TestDb::new();
+        let player = player(&db);
+        seed(&player);
+        player.set_mode(PlayMode::SingleLoop);
+        player.next();
+        assert_eq!(player.index(), 1);
+        player.stop();
+    }
+
+    #[test]
+    fn loop_wraps_past_disliked_tail_but_exhausted_queue_stops() {
+        let db = TestDb::new();
+        let player = player(&db);
+        let generation = seed(&player);
+        db.db().try_add_dislike("second").unwrap();
+        player.advance_playback(Some(generation));
+        assert_ne!(player.load_gen.load(Ordering::Relaxed), generation);
+        assert!(player.current_id_eq("first"));
+        player.stop();
+        let generation = seed(&player);
+        db.db().try_add_dislike("first").unwrap();
+        player.advance_playback(Some(generation));
+        assert!(!player.is_playing());
+        assert!(!player.is_loaded());
+    }
+
+    #[test]
+    fn previous_skips_disliked_tracks_backwards() {
+        let db = TestDb::new();
+        let player = player(&db);
+        seed(&player);
+        let mut songs = player.queue().to_vec();
+        songs.push(MusicInfo {
+            id: "third".into(),
+            name: "third".into(),
+            ..MusicInfo::default()
+        });
+        *player.queue.lock() = songs.into();
+        *player.queue_index.lock() = 2;
+        db.db().try_add_dislike("second").unwrap();
+        player.prev();
+        assert_eq!(player.index(), 0);
+        player.stop();
+    }
+
+    #[test]
+    fn failed_audio_load_invalidates_late_device_acknowledgements() {
+        let db = TestDb::new();
+        let player = player(&db);
+        let generation = seed(&player);
+        player.report_load_error(generation, "device acknowledgement timed out".into());
+        assert_ne!(player.load_gen.load(Ordering::Relaxed), generation);
+        assert!(!player.is_playing());
+    }
+
+    struct ReadyResources;
+    impl MediaResources for ReadyResources {
+        fn playable(
+            &self,
+            _: &MusicInfo,
+            _: Quality,
+            _: &dyn Fn() -> bool,
+        ) -> Result<String, String> {
+            Ok("fixture.wav".into())
+        }
+        fn lyric(&self, _: &MusicInfo) -> anyhow::Result<LyricInfo> {
+            Ok(LyricInfo::default())
+        }
+    }
+
+    fn fake_audio_player(db: &TestDb, resources: Arc<dyn MediaResources>) -> Arc<Player> {
+        fake_audio_player_with_duration(db, resources, None)
+    }
+
+    fn fake_audio_player_with_duration(
+        db: &TestDb,
+        resources: Arc<dyn MediaResources>,
+        duration: Option<Duration>,
+    ) -> Arc<Player> {
+        let player = Player::unstarted(
+            db.db(),
+            resources,
+            Arc::new(RuntimeSettings::new(Settings::default())),
+        );
+        let (tx, rx) = mpsc::channel();
+        *player.audio.lock() = Some(tx);
+        *player.audio_thread.lock() = Some(std::thread::spawn(move || {
+            while let Ok(command) = rx.recv() {
+                if let AudioCmd::Play {
+                    reply, start_ms, ..
+                } = command
+                {
+                    let _ = reply.send(Ok((duration, start_ms)));
+                }
+            }
+        }));
+        player
+    }
+
+    #[test]
+    fn unknown_duration_remains_unknown_after_audio_load() {
+        let db = TestDb::new();
+        let player = fake_audio_player(&db, Arc::new(ReadyResources));
+        let events = player.subscribe();
+        player.play_music(MusicInfo {
+            id: "unknown-duration".into(),
+            ..MusicInfo::default()
+        });
+        loop {
+            if matches!(
+                events.recv_timeout(Duration::from_secs(5)).unwrap(),
+                PlayerEvent::Play
+            ) {
+                break;
+            }
+        }
+        assert_eq!(player.duration_ms(), 0);
+        player.shutdown();
+    }
+
+    #[test]
+    fn decoder_duration_overrides_source_metadata() {
+        let db = TestDb::new();
+        let player = fake_audio_player_with_duration(
+            &db,
+            Arc::new(ReadyResources),
+            Some(Duration::from_secs(7)),
+        );
+        let events = player.subscribe();
+        player.play_music(MusicInfo {
+            id: "duration".into(),
+            duration_ms: 2000,
+            ..MusicInfo::default()
+        });
+        while !matches!(
+            events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            PlayerEvent::Play
+        ) {}
+        assert_eq!(player.duration_ms(), 7000);
+        player.shutdown();
+        assert_eq!(player.duration_ms(), 0);
+    }
+
+    #[test]
+    fn old_lyrics_cannot_overwrite_a_new_load_of_the_same_track() {
+        let db = TestDb::new();
+        let player = player(&db);
+        let old_generation = seed(&player);
+        let current_generation = player.load_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        player.apply_lyric_generation(
+            "first",
+            current_generation,
+            LyricInfo {
+                lyric: "current".into(),
+                ..LyricInfo::default()
+            },
+        );
+        player.apply_lyric_generation(
+            "first",
+            old_generation,
+            LyricInfo {
+                lyric: "stale".into(),
+                ..LyricInfo::default()
+            },
+        );
+        assert_eq!(player.lyric().lyric, "current");
+    }
+
+    #[test]
+    fn ending_during_pause_invalidates_the_pending_load_reply() {
+        let db = TestDb::new();
+        let player = player(&db);
+        let generation = seed(&player);
+        player.loading.store(true, Ordering::Relaxed);
+        player.pause();
+        player.advance_playback(Some(generation));
+        assert_ne!(player.load_gen.load(Ordering::Relaxed), generation);
+        assert!(!player.loading.load(Ordering::Relaxed));
+        assert!(!player.is_loaded());
+    }
+
+    #[test]
+    fn resource_panic_becomes_a_load_failure() {
+        struct PanickingResources;
+        impl MediaResources for PanickingResources {
+            fn playable(
+                &self,
+                _: &MusicInfo,
+                _: Quality,
+                _: &dyn Fn() -> bool,
+            ) -> Result<String, String> {
+                panic!("fixture resource panic")
+            }
+            fn lyric(&self, _: &MusicInfo) -> anyhow::Result<LyricInfo> {
+                Ok(LyricInfo::default())
+            }
+        }
+        let db = TestDb::new();
+        let player = fake_audio_player(&db, Arc::new(PanickingResources));
+        let events = player.subscribe();
+        player.play_music(MusicInfo {
+            id: "panic".into(),
+            ..MusicInfo::default()
+        });
+        while !matches!(
+            events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            PlayerEvent::LoadFailed
+        ) {}
+        assert!(!player.loading.load(Ordering::Relaxed));
+        assert!(player.status().contains("异常"));
+        player.shutdown();
+    }
 }

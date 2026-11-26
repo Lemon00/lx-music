@@ -4,14 +4,14 @@
 //! user-api renderer preload, so unmodified `.js` sources can run here.
 
 use anyhow::{anyhow, bail, Result};
+use crossbeam_channel::{bounded, unbounded as channel, Receiver, Sender, TryRecvError};
 use rquickjs::context::EvalOptions;
 use rquickjs::{Context, Ctx, Function, Object, Runtime, TypedArray};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +21,7 @@ use reqwest::blocking::{Client, ClientBuilder};
 
 const BOOTSTRAP: &str = include_str!("bootstrap.js");
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const MAX_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 const MAX_LOGS: usize = 80;
@@ -40,6 +41,7 @@ const IDLE_GC_AFTER: Duration = Duration::from_secs(2);
 const MAX_HTTP_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 /// Limit how many script HTTP workers can run at once on low-memory machines.
 const MAX_HTTP_INFLIGHT: usize = 2;
+const MAX_REQUESTS: usize = 32;
 
 /// Header comment metadata (`@name`, `@version`, ...) of a user script.
 #[derive(Debug, Clone, Default)]
@@ -112,7 +114,7 @@ enum Cmd {
         source: String,
         action: String,
         info: String,
-        timeout: Duration,
+        deadline: Instant,
         reply: Sender<std::result::Result<Value, String>>,
     },
     Stop,
@@ -142,6 +144,7 @@ pub struct JsEngine {
     cmd: Mutex<Sender<Cmd>>,
     logs: Arc<Mutex<Vec<String>>>,
     init: InitInfo,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl JsEngine {
@@ -153,7 +156,12 @@ impl JsEngine {
     }
 
     pub fn start_with_meta(script: &str, meta: &ScriptMeta, cfg: HttpConfig) -> Result<Self> {
-        let (cmd_tx, cmd_rx) = channel();
+        if script.len() > MAX_SCRIPT_BYTES {
+            bail!("脚本超过 2 MiB 限制");
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_thread = cancelled.clone();
+        let (cmd_tx, cmd_rx) = bounded(MAX_REQUESTS);
         let (init_tx, init_rx) = channel();
         let logs = Arc::new(Mutex::new(Vec::new()));
         let script = script.to_string();
@@ -163,7 +171,15 @@ impl JsEngine {
             .name("lx-user-api".into())
             .stack_size(crate::core::mem::JS_THREAD_STACK)
             .spawn(move || {
-                let result = run(script, meta, cfg, logs_thread, &init_tx, cmd_rx);
+                let result = run(
+                    script,
+                    meta,
+                    cfg,
+                    logs_thread,
+                    &init_tx,
+                    cmd_rx,
+                    cancelled_thread,
+                );
                 if let Err(e) = result {
                     let _ = init_tx.send(Err(e.to_string()));
                 }
@@ -174,9 +190,14 @@ impl JsEngine {
                 cmd: Mutex::new(cmd_tx),
                 logs,
                 init,
+                cancelled,
             }),
             Ok(Err(e)) => Err(anyhow!(e)),
-            Err(_) => bail!("脚本初始化超时（未发送 inited 事件）"),
+            Err(_) => {
+                cancelled.store(true, Ordering::Relaxed);
+                let _ = cmd_tx.try_send(Cmd::Stop);
+                bail!("脚本初始化超时（未发送 inited 事件）")
+            }
         }
     }
 
@@ -196,16 +217,24 @@ impl JsEngine {
         timeout: Duration,
     ) -> Result<Value> {
         let (reply, rx) = channel();
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| anyhow!("请求超时时间过长"))?;
         self.cmd
             .lock()
-            .send(Cmd::Request {
+            .try_send(Cmd::Request {
                 source: source.to_string(),
                 action: action.to_string(),
                 info: info.to_string(),
-                timeout,
+                deadline,
                 reply,
             })
-            .map_err(|_| anyhow!("自定义源脚本已停止运行"))?;
+            .map_err(|error| match error {
+                crossbeam_channel::TrySendError::Full(_) => anyhow!("自定义源请求过多，请稍后重试"),
+                crossbeam_channel::TrySendError::Disconnected(_) => {
+                    anyhow!("自定义源脚本已停止运行")
+                }
+            })?;
         match rx.recv_timeout(timeout + Duration::from_secs(3)) {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => Err(anyhow!(e)),
@@ -216,11 +245,12 @@ impl JsEngine {
 
 impl Drop for JsEngine {
     fn drop(&mut self) {
-        let _ = self.cmd.lock().send(Cmd::Stop);
+        self.cancelled.store(true, Ordering::Relaxed);
+        let _ = self.cmd.lock().try_send(Cmd::Stop);
     }
 }
 
-fn build_client(cfg: &HttpConfig, follow: bool) -> Client {
+fn build_client(cfg: &HttpConfig, follow: bool) -> Result<Client> {
     let mut builder = ClientBuilder::new()
         .user_agent(cfg.user_agent.clone().unwrap_or_else(|| DEFAULT_UA.into()))
         .connect_timeout(Duration::from_secs(8))
@@ -230,11 +260,11 @@ fn build_client(cfg: &HttpConfig, follow: bool) -> Client {
             reqwest::redirect::Policy::none()
         });
     if let Some(proxy) = cfg.proxy.as_deref().filter(|p| !p.is_empty()) {
-        if let Ok(p) = reqwest::Proxy::all(proxy) {
-            builder = builder.proxy(p);
-        }
+        builder = builder.proxy(reqwest::Proxy::all(proxy)?);
+    } else {
+        builder = builder.no_proxy();
     }
-    builder.build().unwrap_or_else(|_| Client::new())
+    Ok(builder.build()?)
 }
 
 fn run(
@@ -244,6 +274,7 @@ fn run(
     logs: Arc<Mutex<Vec<String>>>,
     init_tx: &Sender<std::result::Result<InitInfo, String>>,
     cmd_rx: Receiver<Cmd>,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<()> {
     let (http_tx, http_rx) = channel::<HttpDone>();
     let host = Arc::new(Host {
@@ -251,14 +282,22 @@ fn run(
         aborted: Mutex::new(HashSet::new()),
         http_inflight: AtomicUsize::new(0),
         logs,
-        plain: build_client(&cfg, false),
-        follow: build_client(&cfg, true),
+        plain: build_client(&cfg, false)?,
+        follow: build_client(&cfg, true)?,
     });
 
     let runtime = Runtime::new().map_err(|e| anyhow!("创建 JS 运行时失败: {e}"))?;
     runtime.set_memory_limit(JS_MEMORY_LIMIT);
     runtime.set_gc_threshold(JS_GC_THRESHOLD);
     runtime.set_max_stack_size(512 * 1024);
+    let origin = Instant::now();
+    let execution_deadline = Arc::new(AtomicU64::new(INIT_TIMEOUT.as_millis() as u64));
+    let deadline_interrupt = execution_deadline.clone();
+    let cancelled_interrupt = cancelled.clone();
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        cancelled_interrupt.load(Ordering::Relaxed)
+            || origin.elapsed().as_millis() as u64 >= deadline_interrupt.load(Ordering::Relaxed)
+    })));
     let ctx = Context::full(&runtime).map_err(|e| anyhow!("创建 JS 上下文失败: {e}"))?;
 
     let script_info = json!({
@@ -267,6 +306,7 @@ fn run(
         "version": meta.version,
         "author": meta.author,
         "homepage": meta.homepage,
+        "rawScript": script,
     })
     .to_string();
 
@@ -321,18 +361,53 @@ fn run(
     let mut last_active = Instant::now();
     let mut gc_due = false;
     loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        execution_deadline.store(
+            origin.elapsed().as_millis() as u64 + 1000,
+            Ordering::Relaxed,
+        );
         // Block when the script has no timers and no in-flight requests so an
         // idle custom source costs no wakeups.
         let mut queued = if pending.is_empty() && !runtime.is_job_pending() {
-            match cmd_rx.recv() {
-                Ok(cmd) => Some(cmd),
-                Err(_) => return Ok(()),
+            let timer_delay = ctx.with(|ctx| -> Result<i64> {
+                lx_fn(&ctx, "nextDelay")?
+                    .call(())
+                    .map_err(|error| js_err(&ctx, error))
+            })?;
+            let timer_wait = if timer_delay < 0 {
+                Duration::MAX
+            } else {
+                Duration::from_millis(timer_delay as u64)
+            };
+            let gc_wait = if gc_due {
+                IDLE_GC_AFTER.saturating_sub(last_active.elapsed())
+            } else {
+                Duration::MAX
+            };
+            crossbeam_channel::select! {
+                recv(cmd_rx) -> command => match command {
+                    Ok(command) => Some(command),
+                    Err(_) => return Ok(()),
+                },
+                recv(http_rx) -> done => {
+                    execution_deadline.store(origin.elapsed().as_millis() as u64 + 1000, Ordering::Relaxed);
+                    if let Ok(done) = done {
+                        if !host.aborted.lock().remove(&done.id) {
+                            ctx.with(|ctx| deliver_http(&ctx, done))?;
+                        }
+                    }
+                    None
+                },
+                default(timer_wait.min(gc_wait)) => None,
             }
         } else {
             None
         };
 
-        loop {
+        // A busy producer must not starve completed promises or cancellation.
+        for _ in 0..MAX_REQUESTS {
             let cmd = match queued.take() {
                 Some(cmd) => cmd,
                 None => match cmd_rx.try_recv() {
@@ -347,9 +422,23 @@ fn run(
                     source,
                     action,
                     info,
-                    timeout,
+                    deadline,
                     reply,
                 } => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        let _ = reply.send(Err("请求排队超时".into()));
+                        continue;
+                    }
+                    if pending.len() >= MAX_REQUESTS {
+                        let _ = reply.send(Err("自定义源请求过多，请稍后重试".into()));
+                        continue;
+                    }
+                    execution_deadline.store(
+                        (origin.elapsed().as_millis() + remaining.as_millis()).min(u64::MAX as u128)
+                            as u64,
+                        Ordering::Relaxed,
+                    );
                     seq += 1;
                     let id = format!("r{seq}");
                     let dispatched = ctx.with(|ctx| -> Result<()> {
@@ -361,7 +450,7 @@ fn run(
                         Ok(()) => pending.push(Pending {
                             id,
                             reply,
-                            deadline: Instant::now() + timeout,
+                            deadline,
                         }),
                         Err(e) => {
                             let _ = reply.send(Err(e.to_string()));
@@ -373,6 +462,10 @@ fn run(
             }
         }
 
+        execution_deadline.store(
+            origin.elapsed().as_millis() as u64 + 1000,
+            Ordering::Relaxed,
+        );
         match pump(&ctx, &http_rx, &host) {
             Ok(heavy) => {
                 if heavy {
@@ -382,7 +475,12 @@ fn run(
                     gc_due = true;
                 }
             }
-            Err(e) => host.log(format!("event loop error: {e}")),
+            Err(e) => {
+                for request in pending.drain(..) {
+                    let _ = request.reply.send(Err(format!("脚本事件循环已中止: {e}")));
+                }
+                return Err(e);
+            }
         }
 
         let mut idx = 0;
@@ -470,7 +568,17 @@ fn pump(ctx: &Context, http_rx: &Receiver<HttpDone>, host: &Arc<Host>) -> Result
 }
 
 impl Host {
-    fn log(&self, msg: String) {
+    fn log(&self, mut msg: String) {
+        // Bound Rust-owned log storage too: the JS heap limit does not cover it.
+        const MAX_LOG_BYTES: usize = 2048;
+        if msg.len() > MAX_LOG_BYTES {
+            let mut end = MAX_LOG_BYTES;
+            while !msg.is_char_boundary(end) {
+                end -= 1;
+            }
+            msg.truncate(end);
+            msg.push('…');
+        }
         let mut logs = self.logs.lock();
         if logs.len() >= MAX_LOGS {
             logs.remove(0);
@@ -502,9 +610,7 @@ struct State {
 }
 
 fn read_state(ctx: &Ctx<'_>) -> Result<State> {
-    let raw: String = lx_fn(ctx, "state")?
-        .call(())
-        .map_err(|e| js_err(ctx, e))?;
+    let raw: String = lx_fn(ctx, "state")?.call(()).map_err(|e| js_err(ctx, e))?;
     let value: Value = serde_json::from_str(&raw)?;
     let init = value
         .get("init")
@@ -661,7 +767,9 @@ fn install_host(ctx: &Ctx<'_>, host: &Arc<Host>) -> Result<()> {
             Function::new(
                 ctx.clone(),
                 |data: String, mode: String, key: String, iv: String| {
-                    host_result(crate::source::js_crypto::aes_encrypt(&data, &mode, &key, &iv))
+                    host_result(crate::source::js_crypto::aes_encrypt(
+                        &data, &mode, &key, &iv,
+                    ))
                 },
             )
             .map_err(|e| js_err(ctx, e))?,
@@ -870,4 +978,52 @@ fn base64_decode(text: &str) -> Result<Vec<u8>> {
     base64::engine::general_purpose::STANDARD
         .decode(text.trim())
         .map_err(|e| anyhow!("base64 解码失败: {e}"))
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+
+    #[test]
+    fn full_request_queue_returns_an_error_without_blocking() {
+        let (cmd, _receiver) = bounded(1);
+        cmd.send(Cmd::Stop).unwrap();
+        let engine = JsEngine {
+            cmd: Mutex::new(cmd),
+            logs: Arc::new(Mutex::new(Vec::new())),
+            init: InitInfo::default(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let result = engine.request("kw", "musicUrl", &json!({}), Duration::from_secs(1));
+        assert!(result.unwrap_err().to_string().contains("请求过多"));
+        // Drop must also remain nonblocking while the command queue is full.
+        drop(engine);
+    }
+
+    #[test]
+    fn expired_queued_request_is_never_dispatched_to_script() {
+        let engine = Arc::new(
+            JsEngine::start(
+                r#"
+            let calls = 0;
+            lx.on(lx.EVENT_NAMES.request, () => ++calls);
+            lx.send(lx.EVENT_NAMES.inited, {status: true, sources: {
+                kw: {type: 'music', actions: ['musicUrl'], qualitys: ['128k']}
+            }});
+        "#,
+                HttpConfig::default(),
+            )
+            .unwrap(),
+        );
+        // Expire before enqueue so the test does not depend on OS scheduling.
+        // Dispatching this command would increment the script's counter.
+        let expired = engine.request("kw", "musicUrl", &json!({}), Duration::ZERO);
+        assert!(expired.unwrap_err().to_string().contains("超时"));
+        assert_eq!(
+            engine
+                .request("kw", "musicUrl", &json!({}), Duration::from_secs(2))
+                .unwrap(),
+            json!(1)
+        );
+    }
 }

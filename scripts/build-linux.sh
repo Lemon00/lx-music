@@ -5,8 +5,17 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-$ROOT/dist/linux}"
 BIN_NAME="lx-music-gtk"
 
+if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
+  echo "This package script requires native x86_64 Linux." >&2
+  exit 1
+fi
+
 # Only allow wiping/writing under $ROOT/dist — refuse /, $HOME, repo root, etc.
 # Resolve first; do NOT mkdir the candidate outside dist before the check.
+if [[ -L "$ROOT/dist" ]]; then
+  echo "refusing symlinked dist directory" >&2
+  exit 1
+fi
 mkdir -p "$ROOT/dist"
 DIST_ROOT="$(cd "$ROOT/dist" && pwd -P)"
 case "$OUT_DIR" in
@@ -19,7 +28,7 @@ if ! command -v realpath >/dev/null 2>&1; then
 fi
 OUT_ABS="$(realpath -m "$OUT_DIR")"
 case "$OUT_ABS" in
-  "$DIST_ROOT"|"$DIST_ROOT"/*) ;;
+  "$DIST_ROOT"/*) ;;
   *)
     echo "refusing OUT_DIR='$OUT_DIR' (resolved $OUT_ABS); must stay under $DIST_ROOT" >&2
     exit 1
@@ -33,8 +42,8 @@ if ! command -v pkg-config >/dev/null 2>&1; then
   echo "pkg-config not found" >&2
   exit 1
 fi
-if ! pkg-config --exists gtk4; then
-  echo "gtk4 >= 4.10 not found. Ubuntu 24.04+ / Debian 13 / Mint 22:" >&2
+if ! pkg-config --atleast-version=4.12 gtk4; then
+  echo "gtk4 >= 4.12 not found. Ubuntu 24.04+ / Debian 13 / Mint 22:" >&2
   echo "  sudo apt-get install -y build-essential pkg-config libgtk-4-dev libglib2.0-dev libpango1.0-dev libcairo2-dev libgraphene-1.0-dev libgdk-pixbuf-2.0-dev libasound2-dev libxdo-dev" >&2
   echo "Fedora:" >&2
   echo "  sudo dnf install -y gtk4-devel glib2-devel pango-devel cairo-devel graphene-devel gdk-pixbuf2-devel gcc" >&2
@@ -42,7 +51,7 @@ if ! pkg-config --exists gtk4; then
 fi
 
 echo "==> cargo build --release"
-cargo build --release
+cargo build --release --locked
 
 BUILT="$ROOT/target/release/$BIN_NAME"
 if [[ ! -x "$BUILT" ]]; then
@@ -50,8 +59,10 @@ if [[ ! -x "$BUILT" ]]; then
   exit 1
 fi
 
-rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR"
+INSTALL_DIR="$OUT_DIR"
+OUT_DIR="$(mktemp -d "$DIST_ROOT/.linux-package.XXXXXX")"
+TEMP_ARCHIVE=""
+trap 'rm -rf -- "$OUT_DIR"; if [[ -n "$TEMP_ARCHIVE" ]]; then rm -f -- "$TEMP_ARCHIVE"; fi' EXIT
 cp "$BUILT" "$OUT_DIR/$BIN_NAME"
 chmod +x "$OUT_DIR/$BIN_NAME"
 
@@ -73,13 +84,18 @@ EOF
 cat > "$OUT_DIR/README.txt" <<EOF
 LX Music GTK (Linux)
 Run: ./lx-music-gtk
-Needs GTK4 runtime libraries on the target system.
+Needs GTK4 4.12+, ALSA and libxdo runtime libraries on the target system.
 Portable data: create a portable/ folder next to the binary.
 EOF
 
 mkdir -p "$OUT_DIR/portable"
 mkdir -p "$ROOT/dist"
 ARCHIVE="$ROOT/dist/lx-music-gtk-linux-x64.tar.gz"
-tar -C "$OUT_DIR" -czf "$ARCHIVE" .
+TEMP_ARCHIVE="$(mktemp "$DIST_ROOT/.linux-archive.XXXXXX")"
+tar -C "$OUT_DIR" -czf "$TEMP_ARCHIVE" .
+mkdir -p "$INSTALL_DIR"
+cp -a "$OUT_DIR/." "$INSTALL_DIR/"
+mv -f -- "$TEMP_ARCHIVE" "$ARCHIVE"
+TEMP_ARCHIVE=""
 echo "Linux package: $ARCHIVE"
-echo "Folder: $OUT_DIR"
+echo "Folder: $INSTALL_DIR"

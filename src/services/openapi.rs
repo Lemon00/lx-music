@@ -6,14 +6,26 @@ use std::thread;
 use tiny_http::{Header, Method, Request, Response, Server};
 
 pub struct OpenApi {
+    thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+    server: std::sync::Mutex<Option<Arc<Server>>>,
 }
 
 impl OpenApi {
     pub fn spawn(player: Arc<Player>, port: u16, bind_lan: bool, token: String) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let failed = Arc::new(AtomicBool::new(false));
+        if token.trim().is_empty() {
+            failed.store(true, Ordering::Relaxed);
+            eprintln!("openapi: token must not be empty");
+            return Self {
+                stop,
+                failed,
+                thread: std::sync::Mutex::new(None),
+                server: std::sync::Mutex::new(None),
+            };
+        }
         let flag = stop.clone();
         let bind = if bind_lan { "0.0.0.0" } else { "127.0.0.1" };
         let addr = format!("{bind}:{port}");
@@ -24,21 +36,40 @@ impl OpenApi {
             Err(e) => {
                 eprintln!("openapi: cannot bind {addr}: {e}");
                 failed.store(true, Ordering::Relaxed);
-                return Self { stop, failed };
+                return Self {
+                    stop,
+                    failed,
+                    thread: std::sync::Mutex::new(None),
+                    server: std::sync::Mutex::new(None),
+                };
             }
         };
         let expected = token;
-        let _ = thread::Builder::new()
+        let server = Arc::new(server);
+        let worker_server = server.clone();
+        let worker_failed = failed.clone();
+        let spawned = thread::Builder::new()
             .name("lx-openapi".into())
             .stack_size(crate::core::mem::WORKER_STACK)
             .spawn(move || {
                 while !flag.load(Ordering::Relaxed) {
-                    let Ok(Some(req)) = server.try_recv() else {
-                        thread::sleep(std::time::Duration::from_millis(80));
-                        continue;
+                    let req = match worker_server.recv() {
+                        Ok(req) => req,
+                        Err(error) => {
+                            if !flag.load(Ordering::Relaxed) {
+                                eprintln!("openapi: receive failed: {error}");
+                                worker_failed.store(true, Ordering::Relaxed);
+                            }
+                            break;
+                        }
                     };
-                    let (path, query) = split_url(req.url());
-                    let (code, body) = dispatch(&player, &expected, &req, &path, &query);
+                    let (code, body) = match split_url(req.url()) {
+                        Ok((path, query)) => dispatch(&player, &expected, &req, &path, &query),
+                        Err(error) => (
+                            400,
+                            serde_json::json!({"ok": false, "error": error}).to_string(),
+                        ),
+                    };
                     let ctype =
                         Header::from_bytes(b"Content-Type", b"application/json; charset=utf-8")
                             .unwrap();
@@ -53,7 +84,21 @@ impl OpenApi {
                     );
                 }
             });
-        Self { stop, failed }
+        let thread = match spawned {
+            Ok(thread) => Some(thread),
+            Err(error) => {
+                eprintln!("openapi: cannot start worker: {error}");
+                failed.store(true, Ordering::Relaxed);
+                None
+            }
+        };
+        let server = thread.as_ref().map(|_| server);
+        Self {
+            stop,
+            failed,
+            thread: std::sync::Mutex::new(thread),
+            server: std::sync::Mutex::new(server),
+        }
     }
 
     pub fn bind_failed(&self) -> bool {
@@ -62,6 +107,23 @@ impl OpenApi {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(server) = self.server.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            server.unblock();
+        }
+        if let Some(thread) = self
+            .thread
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for OpenApi {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -109,13 +171,21 @@ fn dispatch(
             (200, status_json(player))
         }
         "/volume" | "/api/volume" if is_post => {
-            if let Some(value) = query.get("value").and_then(|v| v.parse::<f32>().ok()) {
-                player.set_volume(if value > 1.0 { value / 100.0 } else { value });
-            }
+            let Some(value) = query
+                .get("value")
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|value| value.is_finite() && (0.0..=100.0).contains(value))
+            else {
+                return (
+                    400,
+                    serde_json::json!({"ok": false, "error": "invalid volume"}).to_string(),
+                );
+            };
+            player.set_volume(if value > 1.0 { value / 100.0 } else { value });
             (200, status_json(player))
         }
-        "/play" | "/api/play" | "/pause" | "/api/pause" | "/toggle" | "/api/toggle"
-        | "/next" | "/api/next" | "/prev" | "/api/prev" | "/volume" | "/api/volume" => (
+        "/play" | "/api/play" | "/pause" | "/api/pause" | "/toggle" | "/api/toggle" | "/next"
+        | "/api/next" | "/prev" | "/api/prev" | "/volume" | "/api/volume" => (
             405,
             serde_json::json!({"ok": false, "error": "use POST"}).to_string(),
         ),
@@ -143,8 +213,9 @@ fn token_ok(expected: &str, req: &Request, query: &HashMap<String, String>) -> b
         if header.field.equiv("authorization") {
             let value = header.value.as_str().trim();
             let bearer = value
-                .strip_prefix("Bearer ")
-                .or_else(|| value.strip_prefix("bearer "))
+                .split_once(' ')
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+                .map(|(_, token)| token.trim())
                 .unwrap_or(value);
             if constant_eq(expected, bearer) {
                 return true;
@@ -167,24 +238,45 @@ fn constant_eq(a: &str, b: &str) -> bool {
         == 0
 }
 
-fn split_url(url: &str) -> (String, HashMap<String, String>) {
+fn split_url(url: &str) -> Result<(String, HashMap<String, String>), &'static str> {
+    if url.len() > 8192
+        || !url.starts_with('/')
+        || url.contains('#')
+        || url.chars().any(char::is_control)
+    {
+        return Err("invalid request URL");
+    }
     let (path, raw_query) = url.split_once('?').unwrap_or((url, ""));
-    let query = raw_query
-        .split('&')
-        .filter_map(|entry| {
-            let (key, value) = entry.split_once('=')?;
-            Some((
-                urlencoding::decode(key).ok()?.into_owned(),
-                urlencoding::decode(value).ok()?.into_owned(),
-            ))
-        })
-        .collect();
-    (path.to_string(), query)
+    let decode = |raw: &str| -> Result<String, &'static str> {
+        let bytes = raw.as_bytes();
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte == b'%'
+                && !(bytes.get(index + 1).is_some_and(u8::is_ascii_hexdigit)
+                    && bytes.get(index + 2).is_some_and(u8::is_ascii_hexdigit))
+            {
+                return Err("invalid query encoding");
+            }
+        }
+        let text = urlencoding::decode(&raw.replace('+', " "))
+            .map_err(|_| "invalid query UTF-8")?
+            .into_owned();
+        if text.chars().any(char::is_control) {
+            return Err("invalid query character");
+        }
+        Ok(text)
+    };
+    let mut query = HashMap::new();
+    for entry in raw_query.split('&').filter(|entry| !entry.is_empty()) {
+        let (key, value) = entry.split_once('=').ok_or("invalid query parameter")?;
+        if query.insert(decode(key)?, decode(value)?).is_some() {
+            return Err("duplicate query parameter");
+        }
+    }
+    Ok((path.to_string(), query))
 }
 
 fn status_json(player: &Player) -> String {
     let music = player.current();
-    let queue = player.queue();
     serde_json::json!({
         "ok": true,
         "playing": player.is_playing(),
@@ -196,7 +288,7 @@ fn status_json(player: &Player) -> String {
         "mode": format!("{:?}", player.mode()),
         "index": player.index(),
         "listId": player.queue_list_id(),
-        "queueSize": queue.len(),
+        "queueSize": player.queue_len(),
         "muted": player.is_muted(),
         "music": music.as_ref().map(|m| serde_json::json!({
             "id": m.id,
@@ -236,4 +328,97 @@ fn queue_json(player: &Player) -> String {
         })).collect::<Vec<_>>(),
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_parser_rejects_ambiguous_inputs_and_decodes_forms() {
+        for url in [
+            "/volume?value=1&value=0",
+            "/status?token=%FF",
+            "/status?token=%Q0",
+            "/status?token=%00",
+            "/status#x",
+        ] {
+            assert!(split_url(url).is_err(), "{url}");
+        }
+        let (_, query) = split_url("/status?token=a+b%2Bc").unwrap();
+        assert_eq!(query["token"], "a b+c");
+    }
+
+    #[test]
+    fn server_enforces_auth_methods_and_volume_and_stops() {
+        use crate::core::{runtime_settings::RuntimeSettings, settings::Settings};
+        use crate::source::{registry::UserApiRegistry, SourceHub};
+        let fixture = crate::test_support::TestDb::new();
+        let settings = Arc::new(RuntimeSettings::new(Settings::default()));
+        let sources = Arc::new(SourceHub::with_registry(
+            fixture.db(),
+            settings.clone(),
+            UserApiRegistry::new(fixture.dir.join("apis.json"), fixture.dir.join("scripts")),
+        ));
+        let player = Player::new(fixture.db(), sources, settings).unwrap();
+        let service = OpenApi::spawn(player.clone(), 0, false, "secret".into());
+        assert!(!service.bind_failed());
+        let addr = service
+            .server
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .server_addr()
+            .to_ip()
+            .unwrap();
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let url = format!("http://{addr}");
+        assert_eq!(
+            client.get(format!("{url}/status")).send().unwrap().status(),
+            401
+        );
+        assert_eq!(
+            client
+                .get(format!("{url}/status"))
+                .header("Authorization", "bEaReR secret")
+                .send()
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!("{url}/pause?token=secret"))
+                .send()
+                .unwrap()
+                .status(),
+            405
+        );
+        assert_eq!(
+            client
+                .post(format!("{url}/volume?token=secret&value=NaN"))
+                .send()
+                .unwrap()
+                .status(),
+            400
+        );
+        assert_eq!(
+            client
+                .post(format!("{url}/volume?token=secret&value=25"))
+                .send()
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(player.volume(), 0.25);
+        service.stop();
+        service.stop();
+        assert!(OpenApi::spawn(player.clone(), 0, false, " ".into()).bind_failed());
+        player.shutdown();
+    }
 }

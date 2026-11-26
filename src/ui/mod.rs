@@ -2,26 +2,30 @@ pub mod bus;
 pub mod desktop_lyric;
 pub mod hotkey;
 pub mod icon;
+mod library_actions;
+mod playback_tools;
 pub mod settings;
 pub mod theme;
 pub mod tray;
 
 #[cfg(target_os = "windows")]
+mod native_window;
+#[cfg(target_os = "windows")]
 pub mod taskbar;
 
+use crate::application::state::{list_label, AppState};
 use crate::core::models::{
     format_interval, Board, DownloadTask, MusicInfo, OnlineSongList, Page, Playlist, SearchType,
     SongListTag, SongListTags, Source, LIST_DEFAULT, LIST_LOVE,
 };
 use crate::player::{import_local_dir, import_local_file, PlayerEvent};
-use crate::core::state::{list_label, AppState};
 use bus::UiWake;
 use gtk::prelude::*;
 use gtk::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, Entry, FileDialog,
-    GridView, Image, Label, ListBox, ListItem, ListView, MenuButton,
-    NoSelection, Orientation, PolicyType, Popover, Revealer, Scale, ScrolledWindow,
-    SignalListItemFactory, Stack, StringObject, ToggleButton, Window,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, Entry, FileDialog, GridView,
+    Image, Label, ListBox, ListItem, ListView, MenuButton, NoSelection, Orientation, PolicyType,
+    Popover, Revealer, Scale, ScrolledWindow, SignalListItemFactory, Stack, StringObject,
+    ToggleButton, Window,
 };
 use pango::EllipsizeMode;
 use parking_lot::Mutex as SyncMutex;
@@ -30,14 +34,36 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+static UI_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+struct PlaybarRuntime {
+    stop: crossbeam_channel::Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    progress: Rc<RefCell<Option<glib::SourceId>>>,
+}
+
+impl Drop for PlaybarRuntime {
+    fn drop(&mut self) {
+        let _ = self.stop.try_send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(source) = self.progress.borrow_mut().take() {
+            source.remove();
+        }
+    }
+}
+
 struct MainUi {
+    _data_events: crate::core::events::Subscription<crate::core::events::DataEvent>,
+    _app_events: crate::core::events::Subscription<crate::application::state::AppEvent>,
     stack: Stack,
     window: ApplicationWindow,
     state: Arc<AppState>,
     nav_buttons: Rc<RefCell<Vec<(Page, Button)>>>,
     toast: Label,
     /// Bumped per toast so an older hide timer cannot clear a newer message.
-    toast_gen: Cell<u32>,
+    toast_gen: Rc<Cell<u32>>,
     lyric: Rc<RefCell<Option<Window>>>,
     search_entry: Entry,
     search_refresh: RefCell<Option<Rc<dyn Fn()>>>,
@@ -45,6 +71,7 @@ struct MainUi {
 }
 
 thread_local! {
+    static PLAYBAR_RUNTIME: RefCell<Option<PlaybarRuntime>> = const { RefCell::new(None) };
     static MAIN_UI: RefCell<Option<Rc<MainUi>>> = const { RefCell::new(None) };
     static PLAYBAR_HOOK: RefCell<Option<Rc<dyn Fn(PlayerEvent)>>> = const { RefCell::new(None) };
     static TOGGLE_SRC_APPLY: RefCell<Option<Rc<dyn Fn(u64, Vec<MusicInfo>)>>> =
@@ -53,10 +80,14 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-fn sync_search_text_from_toolbar(state: &AppState) {
+pub(crate) fn toggle_main_window() {
     MAIN_UI.with(|slot| {
         if let Some(ui) = slot.borrow().as_ref() {
-            *state.search_text.lock() = ui.search_entry.text().to_string();
+            if ui.window.is_visible() {
+                ui.window.set_visible(false);
+            } else {
+                ui.window.present();
+            }
         }
     });
 }
@@ -77,7 +108,7 @@ impl MainUi {
             UiWake::Data => self.refresh_visible(),
             UiWake::Download => {
                 self.refresh_download_badge();
-                if *self.state.page.lock() == Page::Download {
+                if *self.state.navigation.page.lock() == Page::Download {
                     self.refresh_visible();
                 }
             }
@@ -102,12 +133,16 @@ impl MainUi {
             }
             UiWake::Search => self.refresh_search(),
             UiWake::Lyric => self.sync_lyric(),
-            UiWake::Settings => self.refresh_visible(),
+            UiWake::Settings => {
+                theme::apply_from_settings(&self.state.settings.read());
+                self.sync_lyric();
+                self.refresh_visible();
+            }
         }
     }
 
     fn refresh_search(&self) {
-        if *self.state.page.lock() != Page::Search {
+        if *self.state.navigation.page.lock() != Page::Search {
             return;
         }
         if let Some(refresh) = self.search_refresh.borrow().clone() {
@@ -128,7 +163,7 @@ impl MainUi {
     }
 
     fn refresh_visible(&self) {
-        let current = *self.state.page.lock();
+        let current = *self.state.navigation.page.lock();
         let ticks: Vec<Rc<dyn Fn()>> = self
             .page_refresh
             .borrow()
@@ -142,9 +177,31 @@ impl MainUi {
     }
 
     fn sync_lyric(&self) {
-        let enable = self.state.settings.lock().desktop_lyric_enable;
+        let enable = self.state.settings.read().desktop_lyric_enable;
         if enable && self.lyric.borrow().is_none() {
-            *self.lyric.borrow_mut() = Some(crate::ui::desktop_lyric::open(&self.state));
+            let window = crate::ui::desktop_lyric::open(&self.state);
+            window.connect_close_request(|window| {
+                let window = window.downgrade();
+                // Defer settings events until the close handler and any RefCell
+                // borrows in sync_lyric have returned.
+                glib::idle_add_local_once(move || {
+                    let ui = MAIN_UI.with(|slot| slot.borrow().clone());
+                    if let Some(ui) = ui {
+                        let matches = ui
+                            .lyric
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|current| window.upgrade().as_ref() == Some(current));
+                        if matches {
+                            ui.lyric.borrow_mut().take();
+                            ui.state.update_settings(|s| s.desktop_lyric_enable = false);
+                            ui.state.persist();
+                        }
+                    }
+                });
+                glib::Propagation::Proceed
+            });
+            *self.lyric.borrow_mut() = Some(window);
         }
         if !enable {
             if let Some(w) = self.lyric.borrow_mut().take() {
@@ -154,7 +211,13 @@ impl MainUi {
     }
 
     fn show_current_page(&self) {
-        let page = *self.state.page.lock();
+        let page = *self.state.navigation.page.lock();
+        if page == Page::Search {
+            let keyword = self.state.navigation.search_text.lock().clone();
+            if self.search_entry.text().as_str() != keyword {
+                self.search_entry.set_text(&keyword);
+            }
+        }
         let name = page.name();
         ensure_page(&self.stack, page, &self.state, &self.window);
         if self.stack.visible_child_name().as_deref() != Some(name) {
@@ -210,30 +273,33 @@ fn spawn_fetch<T: Send + 'static>(
     let pending = pending.clone();
     // Fetch pool (not the cover pool): page switches stay ahead of pic downloads.
     crate::core::worker::spawn_urgent(move || {
-        let data = work();
         if gen.load(Ordering::Relaxed) != my_gen {
             return;
         }
-        *pending.lock() = Some((my_gen, data));
+        let data = work();
+        let mut slot = pending.lock();
+        if gen.load(Ordering::Relaxed) != my_gen {
+            return;
+        }
+        *slot = Some((my_gen, data));
+        drop(slot);
         bus::emit(wake);
     });
 }
 
 pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
-    theme::apply_from_settings(&state.settings.lock());
+    shutdown();
+    theme::apply_from_settings(&state.settings.read());
     install_app_actions(app, &state);
-    {
-        let player = state.player.clone();
-        state.player.set_on_end(Arc::new(move || {
-            let _ = player.index();
-        }));
-    }
 
     // A corrupted config could store a zero/negative size, which creates a window
     // that never becomes visible.
     let (win_w, win_h) = {
-        let s = state.settings.lock();
-        (s.window_width.clamp(640, 8000), s.window_height.clamp(480, 8000))
+        let s = state.settings.read();
+        (
+            s.window_width.clamp(640, 8000),
+            s.window_height.clamp(480, 8000),
+        )
     };
     // `LX_SHOT_SIZE=1120x700` forces the window geometry so a design screenshot
     // can be diffed against the mock-up regardless of the saved window size.
@@ -255,10 +321,10 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
     window.set_resizable(true);
     window.set_size_request(1200, 800);
     icon::apply_to_window(&window);
-    if state.settings.lock().start_in_fullscreen {
+    if state.settings.read().start_in_fullscreen {
         window.fullscreen();
     }
-    if state.settings.lock().transparent_window {
+    if state.settings.read().transparent_window {
         window.set_opacity(0.92);
     }
 
@@ -321,12 +387,27 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
 
     let lyric_win: Rc<RefCell<Option<Window>>> = Rc::new(RefCell::new(None));
     let ui = Rc::new(MainUi {
+        _data_events: state.db.subscribe(|event| {
+            bus::emit(match event {
+                crate::core::events::DataEvent::LibraryChanged => UiWake::Data,
+                crate::core::events::DataEvent::DownloadsChanged => UiWake::Download,
+            })
+        }),
+        _app_events: state.events.subscribe(|event| {
+            bus::emit(match event {
+                crate::application::state::AppEvent::NavigationChanged => UiWake::Page,
+                crate::application::state::AppEvent::SearchRequested => UiWake::Search,
+                crate::application::state::AppEvent::SourcesChanged => UiWake::Data,
+                crate::application::state::AppEvent::SettingsChanged => UiWake::Settings,
+                crate::application::state::AppEvent::Notification => UiWake::Toast,
+            })
+        }),
         stack: stack.clone(),
         window: window.clone(),
         state: state.clone(),
         nav_buttons,
         toast: toast.clone(),
-        toast_gen: Cell::new(0),
+        toast_gen: Rc::new(Cell::new(0)),
         lyric: lyric_win,
         search_entry,
         search_refresh: RefCell::new(None),
@@ -341,7 +422,7 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
     if let Ok(query) = std::env::var("LX_SHOT_QUERY") {
         if !query.is_empty() {
             ui.search_entry.set_text(&query);
-            *state.search_text.lock() = query;
+            *state.navigation.search_text.lock() = query;
             state.request_search();
         }
     }
@@ -359,31 +440,8 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
     let state_start = state.clone();
     let window_start = window.clone();
     glib::idle_add_local_once(move || {
-        if state_start.settings.lock().startup_auto_play {
-            let list_id = state_start.current_list_id.lock().clone();
-            let state = state_start.clone();
-            let _ = std::thread::Builder::new()
-                .name("lx-autoplay".into())
-                .stack_size(crate::core::mem::WORKER_STACK)
-                .spawn(move || {
-                    let musics = state.db.list_musics(&list_id).unwrap_or_default();
-                    if musics.is_empty() {
-                        return;
-                    }
-                    let _ = glib::idle_add_once(move || {
-                        state.play_from_list(&list_id, Arc::from(musics), 0);
-                    });
-                });
-        }
-        if !state_start.settings.lock().is_agree_pact {
+        if !state_start.settings.read().is_agree_pact {
             show_pact(&window_start, &state_start);
-        }
-        if !state_start.sources.active_api_id().is_empty() {
-            let sources = state_start.sources.clone();
-            let _ = std::thread::Builder::new()
-                .name("lx-user-api-init".into())
-                .stack_size(crate::core::mem::JS_THREAD_STACK)
-                .spawn(move || sources.init_user_api());
         }
         crate::core::mem::trim_rss();
     });
@@ -437,8 +495,7 @@ fn maybe_snapshot(window: &ApplicationWindow, state: &Arc<AppState>) {
             eprintln!("shot: renderer realize failed: {err}");
             return;
         }
-        let texture =
-            renderer.render_texture(&node, Option::<&gtk::graphene::Rect>::None);
+        let texture = renderer.render_texture(&node, Option::<&gtk::graphene::Rect>::None);
         match texture.save_to_png(&path) {
             Ok(()) => eprintln!("shot: saved {path}"),
             Err(err) => eprintln!("shot: save failed: {err}"),
@@ -448,12 +505,7 @@ fn maybe_snapshot(window: &ApplicationWindow, state: &Arc<AppState>) {
 }
 
 /// Adds a page to the stack on first visit and keeps it for later switches.
-fn ensure_page(
-    stack: &Stack,
-    page: Page,
-    state: &Arc<AppState>,
-    window: &ApplicationWindow,
-) {
+fn ensure_page(stack: &Stack, page: Page, state: &Arc<AppState>, window: &ApplicationWindow) {
     let name = page.name();
     if stack.child_by_name(name).is_some() {
         return;
@@ -474,25 +526,25 @@ fn install_app_actions(app: &Application, state: &Arc<AppState>) {
     let state_c = state.clone();
     toggle.connect_activate(move |_, _| state_c.player.toggle());
     app.add_action(&toggle);
-    app.set_accels_for_action("app.play-toggle", &["space", "<Control>p"]);
+    app.set_accels_for_action("app.play-toggle", &[]);
 
     let next = gio::SimpleAction::new("play-next", None);
     let state_c = state.clone();
     next.connect_activate(move |_, _| state_c.player.next());
     app.add_action(&next);
-    app.set_accels_for_action("app.play-next", &["<Control>Right"]);
+    app.set_accels_for_action("app.play-next", &[]);
 
     let prev = gio::SimpleAction::new("play-prev", None);
     let state_c = state.clone();
     prev.connect_activate(move |_, _| state_c.player.prev());
     app.add_action(&prev);
-    app.set_accels_for_action("app.play-prev", &["<Control>Left"]);
+    app.set_accels_for_action("app.play-prev", &[]);
 
     let mute = gio::SimpleAction::new("play-mute", None);
     let state_c = state.clone();
     mute.connect_activate(move |_, _| state_c.player.toggle_mute());
     app.add_action(&mute);
-    app.set_accels_for_action("app.play-mute", &["<Control>m"]);
+    app.set_accels_for_action("app.play-mute", &[]);
 }
 
 fn page_shell() -> GtkBox {
@@ -530,8 +582,9 @@ fn sync_sidebar_nav(buttons: &Rc<RefCell<Vec<(Page, Button)>>>, page: Page) {
 }
 
 fn open_online_songlist(state: &Arc<AppState>, item: OnlineSongList, return_to: Page) {
-    *state.songlist_return_page.lock() = return_to;
-    *state.selected_songlist.lock() = Some(item.clone());
+    state.navigation.songlist_page.store(1, Ordering::Relaxed);
+    *state.navigation.songlist_return_page.lock() = return_to;
+    *state.navigation.selected_songlist.lock() = Some(item.clone());
     state.goto_page(Page::SongListDetail);
     state.toast(format!("打开歌单: {}", item.name));
 }
@@ -609,9 +662,10 @@ fn build_header(
     {
         let state = state.clone();
         refresh.connect_clicked(move |_| {
-            if *state.page.lock() == Page::Search {
+            if *state.navigation.page.lock() == Page::Search {
                 state.request_search();
             } else {
+                state.source_epoch.fetch_add(1, Ordering::Relaxed);
                 state.bump_settings_ui();
             }
         });
@@ -657,8 +711,11 @@ fn build_header(
     }
     {
         let pop = menu_pop.clone();
+        let state = state.clone();
         about.connect_clicked(move |_| {
             pop.popdown();
+            *state.navigation.setting_tab.lock() = crate::core::models::SettingTab::About;
+            state.goto_page(Page::Setting);
         });
     }
 
@@ -721,7 +778,7 @@ fn build_sidebar(state: &Arc<AppState>) -> (GtkBox, Rc<RefCell<Vec<(Page, Button
 
         for &(page, text) in items.iter() {
             let content = GtkBox::new(Orientation::Horizontal, 0);
-            let is_active = *state.page.lock() == page;
+            let is_active = *state.navigation.page.lock() == page;
 
             let dot = GtkBox::new(Orientation::Vertical, 0);
             dot.add_css_class("lx-nav-dot");
@@ -790,7 +847,7 @@ fn build_toolbar(state: &Arc<AppState>) -> (GtkBox, Entry) {
     search.set_hexpand(true);
     search.set_valign(Align::Center);
     search.set_margin_start(8);
-    search.set_text(&state.search_text.lock());
+    search.set_text(&state.navigation.search_text.lock());
 
     let clear_icon = Image::from_icon_name("window-close-symbolic");
     clear_icon.set_pixel_size(8);
@@ -808,14 +865,14 @@ fn build_toolbar(state: &Arc<AppState>) -> (GtkBox, Entry) {
         let state = state.clone();
         clear.connect_clicked(move |_| {
             entry.set_text("");
-            *state.search_text.lock() = String::new();
+            *state.navigation.search_text.lock() = String::new();
         });
     }
 
     let submit = {
         let state = state.clone();
         Rc::new(move |entry: &Entry| {
-            *state.search_text.lock() = entry.text().to_string();
+            *state.navigation.search_text.lock() = entry.text().to_string();
             state.request_search();
         }) as Rc<dyn Fn(&Entry)>
     };
@@ -844,11 +901,15 @@ fn build_toolbar(state: &Arc<AppState>) -> (GtkBox, Entry) {
         let state = state.clone();
         let suggest_list = suggest_list.clone();
         let suggest_pop = suggest_pop.clone();
-        let search_c = search.clone();
+        let search_c = search.downgrade();
         let submit = submit.clone();
         let suppress = suppress.clone();
         let snapshot = snapshot.clone();
         Rc::new(move |entry: &Entry| {
+            if !state.settings.read().search_show_history {
+                suggest_pop.popdown();
+                return;
+            }
             if suppress.get() {
                 return;
             }
@@ -888,12 +949,17 @@ fn build_toolbar(state: &Arc<AppState>) -> (GtkBox, Entry) {
                 let search_c = search_c.clone();
                 let submit = submit.clone();
                 let suppress = suppress.clone();
-                let pop = suggest_pop.clone();
+                let pop = suggest_pop.downgrade();
                 row.connect_clicked(move |_| {
+                    let Some(search_c) = search_c.upgrade() else {
+                        return;
+                    };
                     suppress.set(true);
                     search_c.set_text(&keyword);
                     suppress.set(false);
-                    pop.popdown();
+                    if let Some(pop) = pop.upgrade() {
+                        pop.popdown();
+                    }
                     submit(&search_c);
                 });
                 suggest_list.append(&row);
@@ -985,7 +1051,7 @@ fn build_search_page(state: &Arc<AppState>) -> GtkBox {
     kinds.add_css_class("lx-segmented");
     kinds.set_valign(Align::Center);
     kinds.set_margin_end(10);
-    let kind_now = state.search_type.lock().clone();
+    let kind_now = state.navigation.search_type.lock().clone();
     for (id, name) in [("music", "歌曲"), ("songlist", "歌单")] {
         let btn = Button::with_label(name);
         if kind_now == id {
@@ -995,15 +1061,19 @@ fn build_search_page(state: &Arc<AppState>) -> GtkBox {
         let kinds_c = kinds.clone();
         let title_c = title.clone();
         btn.connect_clicked(move |clicked| {
-            *state_k.search_type.lock() = id.to_string();
-            state_k.search_page.store(1, Ordering::Relaxed);
+            *state_k.navigation.search_type.lock() = id.to_string();
+            state_k.navigation.search_page.store(1, Ordering::Relaxed);
             let mut child = kinds_c.first_child();
             while let Some(widget) = child {
                 widget.remove_css_class("active");
                 child = widget.next_sibling();
             }
             clicked.add_css_class("active");
-            title_c.set_text(if id == "songlist" { "搜索歌单" } else { "搜索音乐" });
+            title_c.set_text(if id == "songlist" {
+                "搜索歌单"
+            } else {
+                "搜索音乐"
+            });
             bus::emit(UiWake::Search);
             state_k.persist();
         });
@@ -1021,14 +1091,14 @@ fn build_search_page(state: &Arc<AppState>) -> GtkBox {
         ("wy", "网易云"),
     ] {
         let btn = Button::with_label(name);
-        if *state.search_source.lock() == id {
+        if *state.navigation.search_source.lock() == id {
             btn.add_css_class("active");
         }
         let state_b = state.clone();
         let segmented_c = segmented.clone();
         btn.connect_clicked(move |clicked| {
-            *state_b.search_source.lock() = id.to_string();
-            state_b.search_page.store(1, Ordering::Relaxed);
+            *state_b.navigation.search_source.lock() = id.to_string();
+            state_b.navigation.search_page.store(1, Ordering::Relaxed);
             let mut child = segmented_c.first_child();
             while let Some(widget) = child {
                 widget.remove_css_class("active");
@@ -1048,22 +1118,29 @@ fn build_search_page(state: &Arc<AppState>) -> GtkBox {
     let pop = Popover::new();
     pop.add_css_class("lx-menu-popover");
     let pop_box = GtkBox::new(Orientation::Vertical, 2);
-    for (id, name) in [("tx", "企鹅音乐"), ("mg", "咪咕音乐")] {
+    for (id, name) in [
+        ("tx", "企鹅音乐"),
+        ("mg", "咪咕音乐"),
+        ("local", "本地与收藏"),
+        ("custom", "HTTP 音源"),
+    ] {
         let item = Button::with_label(name);
         item.add_css_class("lx-menu-item");
         item.set_halign(Align::Fill);
         let state_b = state.clone();
         let segmented_c = segmented.clone();
-        let pop_c = pop.clone();
+        let pop_c = pop.downgrade();
         item.connect_clicked(move |_| {
-            *state_b.search_source.lock() = id.to_string();
-            state_b.search_page.store(1, Ordering::Relaxed);
+            *state_b.navigation.search_source.lock() = id.to_string();
+            state_b.navigation.search_page.store(1, Ordering::Relaxed);
             let mut child = segmented_c.first_child();
             while let Some(widget) = child {
                 widget.remove_css_class("active");
                 child = widget.next_sibling();
             }
-            pop_c.popdown();
+            if let Some(pop) = pop_c.upgrade() {
+                pop.popdown();
+            }
             bus::emit(UiWake::Search);
         });
         pop_box.append(&item);
@@ -1114,8 +1191,9 @@ fn build_search_page(state: &Arc<AppState>) -> GtkBox {
     let songlist_items_c = songlist_items.clone();
     let state_r = state.clone();
     let search_gen = Arc::new(AtomicU64::new(0));
-    let search_pending: Arc<SyncMutex<Option<(u64, SearchPayload)>>> = Arc::new(SyncMutex::new(None));
-    let last_search = Rc::new(RefCell::new(None::<(String, String, SearchType, u64, u32)>));
+    let search_pending: Arc<SyncMutex<Option<(u64, SearchPayload)>>> =
+        Arc::new(SyncMutex::new(None));
+    let last_search = Rc::new(RefCell::new(None::<SearchKey>));
     let pager = GtkBox::new(Orientation::Horizontal, 8);
     pager.add_css_class("lx-pager");
     pager.set_halign(Align::Center);
@@ -1123,8 +1201,8 @@ fn build_search_page(state: &Arc<AppState>) -> GtkBox {
     pager.set_visible(false);
     let pager_c = pager.clone();
     let refresh: Rc<dyn Fn()> = Rc::new(move || {
-        let keyword = state_r.search_text.lock().clone();
-        let noun = if *state_r.search_type.lock() == "songlist" {
+        let keyword = state_r.navigation.search_text.lock().clone();
+        let noun = if *state_r.navigation.search_type.lock() == "songlist" {
             "歌单"
         } else {
             "音乐"
@@ -1161,16 +1239,12 @@ fn build_search_page(state: &Arc<AppState>) -> GtkBox {
     page
 }
 
-/// Page size used by the search API (30 hits per request).
-const SEARCH_PAGE_SIZE: u32 = 30;
-
 /// Rebuilds the pagination strip: ‹ 1 2 3 4 ›, five numbers around the active page.
-fn rebuild_search_pager(pager: &GtkBox, state: &Arc<AppState>, total: u32, page: u32) {
+fn rebuild_search_pager(pager: &GtkBox, state: &Arc<AppState>, pages: u32, page: u32) {
     while let Some(child) = pager.first_child() {
         pager.remove(&child);
     }
-    let pages = total.div_ceil(SEARCH_PAGE_SIZE).max(1);
-    if total <= SEARCH_PAGE_SIZE {
+    if pages <= 1 {
         pager.set_visible(false);
         return;
     }
@@ -1183,7 +1257,10 @@ fn rebuild_search_pager(pager: &GtkBox, state: &Arc<AppState>, total: u32, page:
         btn.set_sensitive(enabled);
         let state = state.clone();
         btn.connect_clicked(move |_| {
-            state.search_page.store(target, Ordering::Relaxed);
+            state
+                .navigation
+                .search_page
+                .store(target, Ordering::Relaxed);
             bus::emit(UiWake::Search);
         });
         btn
@@ -1195,7 +1272,7 @@ fn rebuild_search_pager(pager: &GtkBox, state: &Arc<AppState>, total: u32, page:
     ));
 
     let mut start = page.saturating_sub(2).max(1);
-    let end = (start + 4).min(pages);
+    let end = start.saturating_add(4).min(pages);
     start = end.saturating_sub(4).max(1);
     for num in start..=end {
         let btn = Button::with_label(&num.to_string());
@@ -1206,7 +1283,7 @@ fn rebuild_search_pager(pager: &GtkBox, state: &Arc<AppState>, total: u32, page:
         }
         let state = state.clone();
         btn.connect_clicked(move |_| {
-            state.search_page.store(num, Ordering::Relaxed);
+            state.navigation.search_page.store(num, Ordering::Relaxed);
             bus::emit(UiWake::Search);
         });
         pager.append(&btn);
@@ -1214,7 +1291,7 @@ fn rebuild_search_pager(pager: &GtkBox, state: &Arc<AppState>, total: u32, page:
 
     pager.append(&arrow(
         "go-next-symbolic",
-        (page + 1).min(pages),
+        page.saturating_add(1).min(pages),
         page < pages,
     ));
 }
@@ -1261,6 +1338,8 @@ fn cell_wrap<T: IsA<gtk::Widget>>(child: &T, width: i32) -> GtkBox {
     cell
 }
 
+type FetchResult<T> = Result<T, String>;
+
 enum SearchPayload {
     Music {
         list: Vec<MusicInfo>,
@@ -1268,9 +1347,12 @@ enum SearchPayload {
         source: String,
         total: u32,
         page: u32,
+        pages: u32,
     },
-    SongLists(Vec<OnlineSongList>),
+    SongLists(FetchResult<Vec<OnlineSongList>>),
 }
+
+type SearchKey = (String, String, SearchType, u64, u32, u64);
 
 fn refresh_search_view(
     store: &gio::ListStore,
@@ -1283,14 +1365,41 @@ fn refresh_search_view(
     state: &Arc<AppState>,
     gen: &Arc<AtomicU64>,
     pending: &Arc<SyncMutex<Option<(u64, SearchPayload)>>>,
-    last_key: &Rc<RefCell<Option<(String, String, SearchType, u64, u32)>>>,
+    last_key: &Rc<RefCell<Option<SearchKey>>>,
     pager: &GtkBox,
 ) {
-    sync_search_text_from_toolbar(state);
+    let keyword = state.navigation.search_text.lock().clone();
+    let source = state.navigation.search_source.lock().clone();
+    let search_type = match state.navigation.search_type.lock().as_str() {
+        "songlist" => SearchType::SongList,
+        _ => SearchType::Music,
+    };
+    let nonce = state.navigation.search_nonce.load(Ordering::Relaxed);
+    let page = state.navigation.search_page.load(Ordering::Relaxed).max(1);
+    let key = (
+        keyword.clone(),
+        source.clone(),
+        search_type,
+        nonce,
+        page,
+        state.source_epoch.load(Ordering::Relaxed),
+    );
+    if last_key.borrow().as_ref() != Some(&key) {
+        gen.fetch_add(1, Ordering::Relaxed);
+        pending.lock().take();
+    }
 
     if let Some(payload) = take_if_current(pending, gen) {
         match payload {
-            SearchPayload::SongLists(lists) => {
+            SearchPayload::SongLists(result) => {
+                let lists = match result {
+                    Ok(lists) => lists,
+                    Err(error) => {
+                        status.set_text(&format!("歌单搜索失败: {error}"));
+                        return;
+                    }
+                };
+                rebuild_search_pager(pager, &state, 0, 1);
                 if results.visible_child_name().as_deref() != Some("songlists") {
                     results.set_visible_child_name("songlists");
                 }
@@ -1309,13 +1418,21 @@ fn refresh_search_view(
                 source,
                 total,
                 page,
+                pages,
             } => {
                 if results.visible_child_name().as_deref() != Some("music") {
                     results.set_visible_child_name("music");
                 }
                 if list.is_empty() {
-                    set_virtual_music_list(&state, store, songs, list_id, Arc::from([]), LIST_DEFAULT);
-                    rebuild_search_pager(pager, &state, 0, 1);
+                    set_virtual_music_list(
+                        &state,
+                        store,
+                        songs,
+                        list_id,
+                        Arc::from([]),
+                        LIST_DEFAULT,
+                    );
+                    rebuild_search_pager(pager, &state, pages, page);
                     let tip = if let Some(err) = err {
                         format!("搜索失败（{source}）：{err}")
                     } else {
@@ -1330,14 +1447,13 @@ fn refresh_search_view(
                         status.set_text(&format!("找到 {} 首单曲", list.len()));
                     }
                     set_virtual_music_list(&state, store, songs, list_id, next, LIST_DEFAULT);
-                    rebuild_search_pager(pager, &state, total, page);
+                    rebuild_search_pager(pager, &state, pages, page);
                 }
             }
         }
         // Fall through: a newer keyword/nonce may already be waiting.
     }
 
-    let keyword = state.search_text.lock().clone();
     if keyword.is_empty() {
         *last_key.borrow_mut() = None;
         let _ = gen.fetch_add(1, Ordering::Relaxed);
@@ -1351,14 +1467,6 @@ fn refresh_search_view(
         rebuild_search_pager(pager, &state, 0, 1);
         return;
     }
-    let source = state.search_source.lock().clone();
-    let search_type = match state.search_type.lock().as_str() {
-        "songlist" => SearchType::SongList,
-        _ => SearchType::Music,
-    };
-    let nonce = state.search_nonce.load(Ordering::Relaxed);
-    let page = state.search_page.load(Ordering::Relaxed).max(1);
-    let key = (keyword.clone(), source.clone(), search_type, nonce, page);
     if *last_key.borrow() == Some(key.clone()) {
         return;
     }
@@ -1385,17 +1493,29 @@ fn refresh_search_view(
         move || {
             if search_type == SearchType::SongList {
                 SearchPayload::SongLists(
-                    state_w.sources.search_songlists(&keyword, &source, page),
+                    state_w
+                        .sources
+                        .search_songlists(&keyword, &source, page)
+                        .map_err(|error| error.to_string()),
                 )
             } else {
-                let result = state_w.sources.search(&keyword, &source, page);
-                let total = result.total;
-                SearchPayload::Music {
-                    list: result.list,
-                    err: state_w.sources.take_last_search_error(),
-                    source,
-                    total,
-                    page,
+                match state_w.sources.search(&keyword, &source, page) {
+                    Ok((result, pages)) => SearchPayload::Music {
+                        list: result.list,
+                        err: None,
+                        source,
+                        total: result.total,
+                        page,
+                        pages,
+                    },
+                    Err(error) => SearchPayload::Music {
+                        list: Vec::new(),
+                        err: Some(error.to_string()),
+                        source,
+                        total: 0,
+                        page,
+                        pages: 0,
+                    },
                 }
             }
         },
@@ -1606,11 +1726,7 @@ fn bind_songlist_labels(root: &impl glib::object::IsA<gtk::Widget>, item: &Onlin
 fn virtual_songlist_grid(
     state: &Arc<AppState>,
     return_to: Page,
-) -> (
-    GridView,
-    gio::ListStore,
-    Rc<RefCell<Arc<[OnlineSongList]>>>,
-) {
+) -> (GridView, gio::ListStore, Rc<RefCell<Arc<[OnlineSongList]>>>) {
     let items: Rc<RefCell<Arc<[OnlineSongList]>>> = Rc::new(RefCell::new(Arc::from([])));
     let store = gio::ListStore::new::<StringObject>();
     let factory = SignalListItemFactory::new();
@@ -1644,7 +1760,7 @@ fn virtual_songlist_grid(
             // 143 + the footer's 12px padding on both sides = the 167px tile width.
             footer.set_size_request(141, -1);
             // Caps track the user's type size so the tile width stays 167px.
-            let font_size = state.settings.lock().font_size;
+            let font_size = state.settings.read().font_size;
             let title = Label::new(None);
             title.set_widget_name("title");
             title.add_css_class("lx-tile-title");
@@ -1669,10 +1785,13 @@ fn virtual_songlist_grid(
 
             let items_c = items.clone();
             let state_c = state.clone();
-            let li = list_item.clone();
+            let li = list_item.downgrade();
             let click = gtk::GestureClick::new();
             click.set_button(1);
             click.connect_released(move |_, _, _, _| {
+                let Some(li) = li.upgrade() else {
+                    return;
+                };
                 let index = li.position() as usize;
                 if let Some(item) = items_c.borrow().get(index).cloned() {
                     open_online_songlist(&state_c, item, return_to);
@@ -1750,7 +1869,7 @@ fn render_songlist_tiles(
         footer.add_css_class("lx-tile-footer");
         footer.set_size_request(141, -1);
         // Caps track the user's type size so the tile width stays 165px.
-        let font_size = state.settings.lock().font_size;
+        let font_size = state.settings.read().font_size;
         let title = Label::new(None);
         title.set_widget_name("title");
         title.add_css_class("lx-tile-title");
@@ -1813,15 +1932,15 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
         } else {
             source_leader = Some(btn.clone());
         }
-        if state.songlist_source.lock().as_str() == src.id() {
+        if state.navigation.songlist_source.lock().as_str() == src.id() {
             btn.set_active(true);
         }
         let state = state.clone();
         let id = src.id().to_string();
         btn.connect_toggled(move |b| {
             if b.is_active() {
-                *state.songlist_source.lock() = id.clone();
-                state.songlist_tag_id.lock().clear();
+                *state.navigation.songlist_source.lock() = id.clone();
+                state.navigation.songlist_tag_id.lock().clear();
                 bus::emit(UiWake::Data);
             }
         });
@@ -1841,13 +1960,13 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
         } else {
             sort_leader = Some(btn.clone());
         }
-        if state.songlist_sort.lock().as_str() == id {
+        if state.navigation.songlist_sort.lock().as_str() == id {
             btn.set_active(true);
         }
         let state = state.clone();
         btn.connect_toggled(move |b| {
             if b.is_active() {
-                *state.songlist_sort.lock() = id.to_string();
+                *state.navigation.songlist_sort.lock() = id.to_string();
                 bus::emit(UiWake::Data);
             }
         });
@@ -1978,16 +2097,26 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     let tag_popover_box_c = tag_popover_box.clone();
     let tag_popover_c = tag_popover.clone();
     let grid_gen = Arc::new(AtomicU64::new(0));
-    let grid_pending: Arc<SyncMutex<Option<(u64, (Source, Vec<OnlineSongList>))>>> =
-        Arc::new(SyncMutex::new(None));
+    let grid_pending: Arc<
+        SyncMutex<
+            Option<(
+                u64,
+                (
+                    (String, String, String, u64),
+                    Source,
+                    FetchResult<Vec<OnlineSongList>>,
+                ),
+            )>,
+        >,
+    > = Arc::new(SyncMutex::new(None));
     let tags_gen = Arc::new(AtomicU64::new(0));
-    let tags_pending: Arc<SyncMutex<Option<(u64, (String, SongListTags))>>> =
+    let tags_pending: Arc<SyncMutex<Option<(u64, (String, FetchResult<SongListTags>))>>> =
         Arc::new(SyncMutex::new(None));
 
     let select_tag: Rc<dyn Fn(String)> = Rc::new({
         let state = state.clone();
         move |id: String| {
-            *state.songlist_tag_id.lock() = id;
+            *state.navigation.songlist_tag_id.lock() = id;
             bus::emit(UiWake::Data);
         }
     });
@@ -2079,14 +2208,16 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
         let grid_gen = grid_gen.clone();
         let grid_pending = grid_pending.clone();
         let list_status_c = list_status_c.clone();
+        let requested_songlist = requested_songlist.clone();
         move || {
             list_status_c.set_text("加载中…");
             let current = (
-                state_g.songlist_source.lock().clone(),
-                state_g.songlist_sort.lock().clone(),
-                state_g.songlist_tag_id.lock().clone(),
+                state_g.navigation.songlist_source.lock().clone(),
+                state_g.navigation.songlist_sort.lock().clone(),
+                state_g.navigation.songlist_tag_id.lock().clone(),
                 state_g.source_epoch.load(Ordering::Relaxed),
             );
+            *requested_songlist.borrow_mut() = Some(current.clone());
             let my_gen = grid_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let state_w = state_g.clone();
             spawn_fetch(
@@ -2097,8 +2228,11 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                 UiWake::Data,
                 move || {
                     let source = Source::from_id(&current.0);
-                    let lists = state_w.sources.song_lists(source, &current.1, &current.2);
-                    (source, lists)
+                    let lists = state_w
+                        .sources
+                        .song_lists(source, &current.1, &current.2)
+                        .map_err(|error| error.to_string());
+                    (current, source, lists)
                 },
             );
         }
@@ -2107,8 +2241,10 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
         let state_g = state_g.clone();
         let tags_gen = tags_gen.clone();
         let tags_pending = tags_pending.clone();
+        let tags_requested_for = tags_requested_for.clone();
         move || {
-            let source_id = state_g.songlist_source.lock().clone();
+            let source_id = state_g.navigation.songlist_source.lock().clone();
+            *tags_requested_for.borrow_mut() = Some(source_id.clone());
             let my_gen = tags_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let state_w = state_g.clone();
             spawn_fetch(
@@ -2119,7 +2255,10 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                 UiWake::Data,
                 move || {
                     let source = Source::from_id(&source_id);
-                    let tags = state_w.sources.song_list_tags(source);
+                    let tags = state_w
+                        .sources
+                        .song_list_tags(source)
+                        .map_err(|error| error.to_string());
                     (source_id, tags)
                 },
             );
@@ -2136,7 +2275,7 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
             *cached_tags.borrow_mut() = None;
             *tags_requested_for.borrow_mut() = None;
             *requested_songlist.borrow_mut() = None;
-            state.songlist_tag_id.lock().clear();
+            state.navigation.songlist_tag_id.lock().clear();
             fetch_tags();
             fetch();
         }
@@ -2150,12 +2289,24 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
         let tags_requested_for = tags_requested_for.clone();
         let requested_songlist = requested_songlist.clone();
         move || {
-            if !matches!(*state_g.page.lock(), Page::SongList | Page::SongListDetail) {
+            if !matches!(
+                *state_g.navigation.page.lock(),
+                Page::SongList | Page::SongListDetail
+            ) {
                 return;
             }
-            let source_id = state_g.songlist_source.lock().clone();
-            let selected_tag = state_g.songlist_tag_id.lock().clone();
-            if let Some((sid, tags)) = take_if_current(&tags_pending, &tags_gen) {
+            let source_id = state_g.navigation.songlist_source.lock().clone();
+            let selected_tag = state_g.navigation.songlist_tag_id.lock().clone();
+            if let Some((sid, tags)) =
+                take_if_current(&tags_pending, &tags_gen).filter(|(sid, _)| sid == &source_id)
+            {
+                let tags = match tags {
+                    Ok(tags) => tags,
+                    Err(error) => {
+                        state_g.toast(format!("标签加载失败: {error}"));
+                        return;
+                    }
+                };
                 let sel = if sid == source_id {
                     selected_tag.as_str()
                 } else {
@@ -2187,12 +2338,21 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                 }
             }
             let current = (
-                state_g.songlist_source.lock().clone(),
-                state_g.songlist_sort.lock().clone(),
-                state_g.songlist_tag_id.lock().clone(),
+                state_g.navigation.songlist_source.lock().clone(),
+                state_g.navigation.songlist_sort.lock().clone(),
+                state_g.navigation.songlist_tag_id.lock().clone(),
                 state_g.source_epoch.load(Ordering::Relaxed),
             );
-            if let Some((source, lists)) = take_if_current(&grid_pending, &grid_gen) {
+            if let Some((key, source, lists)) =
+                take_if_current(&grid_pending, &grid_gen).filter(|payload| payload.0 == current)
+            {
+                let lists = match lists {
+                    Ok(lists) => lists,
+                    Err(error) => {
+                        list_status_c.set_text(&format!("歌单加载失败: {error}"));
+                        return;
+                    }
+                };
                 *flow_items_c.borrow_mut() = lists.clone();
                 let count = lists.len();
                 render_songlist_tiles(&flow_c, &state_g, &lists, Page::SongList);
@@ -2201,9 +2361,12 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                 } else {
                     " · 已按分类筛选".into()
                 };
-                list_status_c.set_text(&format!("{}{tag_hint}", songlist_status_text(source, count)));
-                *fetched_songlist_c.borrow_mut() = Some(current.clone());
-                *requested_songlist.borrow_mut() = Some(current.clone());
+                list_status_c.set_text(&format!(
+                    "{}{tag_hint}",
+                    songlist_status_text(source, count)
+                ));
+                *fetched_songlist_c.borrow_mut() = Some(key.clone());
+                *requested_songlist.borrow_mut() = Some(key);
             }
             if *fetched_songlist_c.borrow() != Some(current.clone()) {
                 *flow_items_c.borrow_mut() = Vec::new();
@@ -2215,10 +2378,7 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
             }
         }
     });
-    let scroll = ScrolledWindow::builder()
-        .vexpand(true)
-        .child(&flow)
-        .build();
+    let scroll = ScrolledWindow::builder().vexpand(true).child(&flow).build();
     scroll.set_hexpand(true);
 
     // Detail songs stay in the ListView template; coming back only rebinds labels.
@@ -2231,12 +2391,19 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     let detail_store_back = detail_store.clone();
     let detail_songs_back = detail_songs.clone();
     let detail_list_id_back = detail_list_id.clone();
-    let last_detail: Rc<RefCell<Option<(Option<String>, u64)>>> = Rc::new(RefCell::new(None));
+    let last_detail: Rc<RefCell<Option<(Option<(Source, String)>, u64, u32)>>> =
+        Rc::new(RefCell::new(None));
     let last_detail_back = last_detail.clone();
     let detail_gen = Arc::new(AtomicU64::new(0));
     let detail_gen_back = detail_gen.clone();
-    let detail_pending: Arc<SyncMutex<Option<(u64, (String, String, Vec<MusicInfo>))>>> =
-        Arc::new(SyncMutex::new(None));
+    let detail_pending: Arc<
+        SyncMutex<
+            Option<(
+                u64,
+                (String, String, FetchResult<crate::core::models::MusicPage>),
+            )>,
+        >,
+    > = Arc::new(SyncMutex::new(None));
     let detail_pending_back = detail_pending.clone();
 
     back.connect_clicked(move |_| {
@@ -2252,8 +2419,8 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
             Arc::from([]),
             "",
         );
-        *state_back.selected_songlist.lock() = None;
-        let return_to = *state_back.songlist_return_page.lock();
+        *state_back.navigation.selected_songlist.lock() = None;
+        let return_to = *state_back.navigation.songlist_return_page.lock();
         state_back.goto_page(return_to);
     });
     detail_header.append(&back);
@@ -2262,12 +2429,46 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     detail_status.set_halign(Align::Start);
     detail_status.set_hexpand(true);
     detail_header.append(&detail_status);
-    detail_header.append(&make_play_all_button(
+    let detail_play = make_play_all_button(
         state.clone(),
         detail_songs.clone(),
         detail_list_id.clone(),
         detail_store.clone(),
-    ));
+    );
+    detail_play.set_label("播放当前页");
+    detail_header.append(&detail_play);
+    let detail_pager = GtkBox::new(Orientation::Horizontal, 8);
+    detail_pager.set_halign(Align::Center);
+    let previous = Button::with_label("上一页");
+    let next_page = Button::with_label("下一页");
+    let page_label = Label::new(Some("第 1 页 · 每页最多 100 首"));
+    for (button, forward) in [(&previous, false), (&next_page, true)] {
+        let state = state.clone();
+        button.connect_clicked(move |_| {
+            let page = state.navigation.songlist_page.load(Ordering::Relaxed);
+            state.navigation.songlist_page.store(
+                if forward {
+                    page.saturating_add(1).min(100_000)
+                } else {
+                    page.saturating_sub(1).max(1)
+                },
+                Ordering::Relaxed,
+            );
+            bus::emit(UiWake::Data);
+        });
+    }
+    let retry = Button::with_label("重新加载");
+    {
+        let last = last_detail.clone();
+        retry.connect_clicked(move |_| {
+            *last.borrow_mut() = None;
+            bus::emit(UiWake::Data);
+        });
+    }
+    detail_pager.append(&previous);
+    detail_pager.append(&page_label);
+    detail_pager.append(&next_page);
+    detail_pager.append(&retry);
 
     let detail_scroll = ScrolledWindow::builder()
         .vexpand(true)
@@ -2285,6 +2486,7 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     let detail_box = GtkBox::new(Orientation::Vertical, 8);
     detail_box.append(&detail_header);
     detail_box.append(&detail_scroll);
+    detail_box.append(&detail_pager);
     body.add_named(&detail_box, Some("detail"));
     page.append(&body);
     let state_d = state.clone();
@@ -2295,18 +2497,48 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     let detail_status_c = detail_status.clone();
     let last_detail_c = last_detail.clone();
     bind_page_refresh(&page, &[Page::SongList, Page::SongListDetail], move || {
-        if !matches!(*state_d.page.lock(), Page::SongList | Page::SongListDetail) {
+        if !matches!(
+            *state_d.navigation.page.lock(),
+            Page::SongList | Page::SongListDetail
+        ) {
             return;
         }
-        let on_detail = *state_d.page.lock() == Page::SongListDetail;
+        let on_detail = *state_d.navigation.page.lock() == Page::SongListDetail;
         let want = if on_detail { "detail" } else { "list" };
         if body_c.visible_child_name().as_deref() != Some(want) {
             body_c.set_visible_child_name(want);
         }
+        let current = (
+            state_d
+                .navigation
+                .selected_songlist
+                .lock()
+                .as_ref()
+                .map(|list| (list.source, list.id.clone())),
+            state_d.source_epoch.load(Ordering::Relaxed),
+            state_d.navigation.songlist_page.load(Ordering::Relaxed),
+        );
+        if last_detail_c.borrow().as_ref() != Some(&current) {
+            detail_gen.fetch_add(1, Ordering::Relaxed);
+            detail_pending.lock().take();
+        }
         if let Some((name, author, songs)) = take_if_current(&detail_pending, &detail_gen) {
-            let songs: Arc<[MusicInfo]> = Arc::from(songs);
+            let songs = match songs {
+                Ok(songs) => songs,
+                Err(error) => {
+                    detail_status_c.set_text(&format!("歌单加载失败: {error}"));
+                    previous.set_sensitive(current.2 > 1);
+                    retry.set_sensitive(true);
+                    return;
+                }
+            };
+            previous.set_sensitive(current.2 > 1);
+            next_page.set_sensitive(songs.has_more && current.2 < 100_000);
+            retry.set_sensitive(true);
+            page_label.set_text(&format!("第 {} 页 · 每页最多 100 首", current.2));
+            let songs: Arc<[MusicInfo]> = Arc::from(songs.songs);
             if songs.is_empty() {
-                detail_status_c.set_text("歌单为空或加载失败，请确认网络后重试。");
+                detail_status_c.set_text("本页没有可显示的歌曲。");
             } else {
                 detail_status_c.set_text(&format!("{} · {} · {} 首", name, author, songs.len()));
             }
@@ -2322,14 +2554,15 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
         if !on_detail {
             return;
         }
-        let current = (
-            state_d.selected_songlist.lock().as_ref().map(|list| list.id.clone()),
-            state_d.source_epoch.load(Ordering::Relaxed),
-        );
         if *last_detail_c.borrow() == Some(current.clone()) {
             return;
         }
+        let requested_page = current.2;
         *last_detail_c.borrow_mut() = Some(current);
+        previous.set_sensitive(false);
+        next_page.set_sensitive(false);
+        retry.set_sensitive(false);
+        page_label.set_text(&format!("正在加载第 {requested_page} 页…"));
         // Drop previous playlist immediately so the UI never shows the last songlist.
         set_virtual_music_list(
             &state_d,
@@ -2339,7 +2572,7 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
             Arc::from([]),
             "",
         );
-        if let Some(list) = state_d.selected_songlist.lock().clone() {
+        if let Some(list) = state_d.navigation.selected_songlist.lock().clone() {
             detail_status_c.set_text(&format!("加载中 · {} · {}", list.name, list.author));
             let my_gen = detail_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let state_w = state_d.clone();
@@ -2350,7 +2583,10 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                 &detail_pending,
                 UiWake::Data,
                 move || {
-                    let songs = state_w.sources.song_list_detail(&list);
+                    let songs = state_w
+                        .sources
+                        .song_list_detail_page(&list, requested_page)
+                        .map_err(|error| error.to_string());
                     (list.name, list.author, songs)
                 },
             );
@@ -2365,7 +2601,7 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
     let page = page_frame();
     page.add_css_class("lx-list-page");
     page.set_spacing(0);
-    state.selected_board_id.lock().clear();
+    state.navigation.selected_board_id.lock().clear();
 
     // ---- left card: board list (160 × 520 as in the mock-up)
     let card = GtkBox::new(Orientation::Vertical, 0);
@@ -2470,7 +2706,7 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
     let fetched_boards = Rc::new(RefCell::new(None::<(String, u64)>));
 
     let board_gen = Arc::new(AtomicU64::new(0));
-    let board_pending: Arc<SyncMutex<Option<(u64, (String, Vec<Board>))>>> =
+    let board_pending: Arc<SyncMutex<Option<(u64, ((String, u64), FetchResult<Vec<Board>>))>>> =
         Arc::new(SyncMutex::new(None));
     let loading = Rc::new(std::cell::Cell::new(false));
     let state_b = state.clone();
@@ -2483,7 +2719,8 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
         move || {
             hint.set_text("加载中…");
             loading.set(true);
-            let source_id = state_b.board_source.lock().clone();
+            let source_id = state_b.navigation.board_source.lock().clone();
+            let epoch = state_b.source_epoch.load(Ordering::Relaxed);
             let my_gen = board_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let state_w = state_b.clone();
             spawn_fetch(
@@ -2494,7 +2731,13 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
                 UiWake::Data,
                 move || {
                     let source = Source::from_id(&source_id);
-                    (source_id, state_w.sources.boards(source))
+                    (
+                        (source_id, epoch),
+                        state_w
+                            .sources
+                            .boards(source)
+                            .map_err(|error| error.to_string()),
+                    )
                 },
             );
         }
@@ -2512,14 +2755,16 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
             let state_s = state.clone();
             let cached = cached_boards.clone();
             let fetched = fetched_boards.clone();
-            let pop_c = pop.clone();
+            let pop_c = pop.downgrade();
             let fetch = fetch_boards.clone();
             item.connect_clicked(move |_| {
-                *state_s.board_source.lock() = src.id().to_string();
-                state_s.selected_board_id.lock().clear();
+                *state_s.navigation.board_source.lock() = src.id().to_string();
+                state_s.navigation.selected_board_id.lock().clear();
                 cached.borrow_mut().clear();
                 *fetched.borrow_mut() = None;
-                pop_c.popdown();
+                if let Some(pop) = pop_c.upgrade() {
+                    pop.popdown();
+                }
                 fetch();
             });
             pop_box.append(&item);
@@ -2528,10 +2773,12 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
         refresh_item.add_css_class("lx-menu-item");
         refresh_item.set_halign(Align::Fill);
         {
-            let pop_c = pop.clone();
+            let pop_c = pop.downgrade();
             let fetch = fetch_boards.clone();
             refresh_item.connect_clicked(move |_| {
-                pop_c.popdown();
+                if let Some(pop) = pop_c.upgrade() {
+                    pop.popdown();
+                }
                 fetch();
             });
         }
@@ -2544,7 +2791,7 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
     let cached_boards_fetch = cached_boards.clone();
     let cached_boards_songs = cached_boards.clone();
     let songs_gen = Arc::new(AtomicU64::new(0));
-    let songs_pending: Arc<SyncMutex<Option<(u64, (String, Vec<MusicInfo>))>>> =
+    let songs_pending: Arc<SyncMutex<Option<(u64, (String, FetchResult<Vec<MusicInfo>>))>>> =
         Arc::new(SyncMutex::new(None));
     let last_board: Rc<RefCell<Option<(String, String, u64)>>> = Rc::new(RefCell::new(None));
     let last_board_c = last_board.clone();
@@ -2552,24 +2799,33 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
     let fetch_boards_c = fetch_boards.clone();
     let boards_loading = loading.clone();
     bind_page_refresh(&page, &[Page::Leaderboard], move || {
-        if *state_l2.page.lock() != Page::Leaderboard {
+        if *state_l2.navigation.page.lock() != Page::Leaderboard {
             return;
         }
         // First visit (or platform switch): pull the board index once.
         let epoch_now = (
-            state_l2.board_source.lock().clone(),
+            state_l2.navigation.board_source.lock().clone(),
             state_l2.source_epoch.load(Ordering::Relaxed),
         );
-        if *fetched_boards_c.borrow() != Some(epoch_now) && !boards_loading.get() {
-            fetch_boards_c();
-        }
-        if let Some((_src, board_items)) = take_if_current(&board_pending, &board_gen) {
+        let received = take_if_current(&board_pending, &board_gen);
+        if received.is_some() {
             boards_loading.set(false);
-            let selected = state_l2.selected_board_id.lock().clone();
+        }
+        if let Some((key, board_items)) = received.filter(|(key, _)| key == &epoch_now) {
+            boards_loading.set(false);
+            let board_items = match board_items {
+                Ok(items) => items,
+                Err(error) => {
+                    *fetched_boards_c.borrow_mut() = Some(key);
+                    board_hint_c.set_text(&format!("榜单加载失败: {error}"));
+                    return;
+                }
+            };
+            let selected = state_l2.navigation.selected_board_id.lock().clone();
             if !selected.is_empty() && !board_items.iter().any(|b| b.id == selected) {
-                state_l2.selected_board_id.lock().clear();
+                state_l2.navigation.selected_board_id.lock().clear();
             }
-            let selected_id = state_l2.selected_board_id.lock().clone();
+            let selected_id = state_l2.navigation.selected_board_id.lock().clone();
             while let Some(c) = boards_c.first_child() {
                 boards_c.remove(&c);
             }
@@ -2600,27 +2856,43 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
                 let state_c = state_l2.clone();
                 let id = board.id.clone();
                 btn.connect_clicked(move |_| {
-                    *state_c.selected_board_id.lock() = id.clone();
+                    *state_c.navigation.selected_board_id.lock() = id.clone();
                     bus::emit(UiWake::Data);
                 });
                 boards_c.append(&btn);
             }
             board_hint_c.set_text(&format!("共 {count} 个榜单"));
-            if state_l2.selected_board_id.lock().is_empty() {
+            if state_l2.navigation.selected_board_id.lock().is_empty() {
                 if let Some(first) = cached_boards_fetch.borrow().first() {
-                    *state_l2.selected_board_id.lock() = first.id.clone();
+                    *state_l2.navigation.selected_board_id.lock() = first.id.clone();
                 }
             }
-            *fetched_boards_c.borrow_mut() = Some((
-                state_l2.board_source.lock().clone(),
-                state_l2.source_epoch.load(Ordering::Relaxed),
-            ));
+            *fetched_boards_c.borrow_mut() = Some(key);
         }
-        let selected_id = state_l2.selected_board_id.lock().clone();
+        if *fetched_boards_c.borrow() != Some(epoch_now) && !boards_loading.get() {
+            fetch_boards_c();
+        }
+        let selected_id = state_l2.navigation.selected_board_id.lock().clone();
         mark_active_list(&boards_c, &selected_id);
 
         // songs for the selected board
+        let current = (
+            state_l2.navigation.board_source.lock().clone(),
+            state_l2.navigation.selected_board_id.lock().clone(),
+            state_l2.source_epoch.load(Ordering::Relaxed),
+        );
+        if last_board_c.borrow().as_ref() != Some(&current) {
+            songs_gen.fetch_add(1, Ordering::Relaxed);
+            songs_pending.lock().take();
+        }
         if let Some((name, list)) = take_if_current(&songs_pending, &songs_gen) {
+            let list = match list {
+                Ok(list) => list,
+                Err(error) => {
+                    subtitle_c.set_text(&format!("榜单歌曲加载失败: {error}"));
+                    return;
+                }
+            };
             let list: Arc<[MusicInfo]> = Arc::from(list);
             title_c.set_text(&format!("{name} · Top 100"));
             subtitle_c.set_text(&format!("共 {} 首", list.len()));
@@ -2633,15 +2905,18 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
                 crate::core::models::LIST_TEMP,
             );
         }
-        let current = (
-            state_l2.board_source.lock().clone(),
-            state_l2.selected_board_id.lock().clone(),
-            state_l2.source_epoch.load(Ordering::Relaxed),
-        );
         if *last_board_c.borrow() == Some(current.clone()) {
             return;
         }
         *last_board_c.borrow_mut() = Some(current.clone());
+        set_virtual_music_list(
+            &state_l2,
+            &song_store_c,
+            &visible_songs_c,
+            &visible_list_id_c,
+            Arc::from([]),
+            "",
+        );
         if current.1.is_empty() {
             set_virtual_music_list(
                 &state_l2,
@@ -2669,10 +2944,13 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
             move || {
                 if let Some(board) = board {
                     let name = board.name.clone();
-                    let songs = state_w.sources.board_songs(&board);
+                    let songs = state_w
+                        .sources
+                        .board_songs(&board)
+                        .map_err(|error| error.to_string());
                     (name, songs)
                 } else {
-                    ("未找到该榜单".into(), Vec::new())
+                    ("未找到该榜单".into(), Err("未找到该榜单".into()))
                 }
             },
         );
@@ -2682,7 +2960,10 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
 
 /// Short label drawn inside the coloured board badge.
 fn board_badge(name: &str) -> String {
-    name.chars().next().map(|c| c.to_string()).unwrap_or_default()
+    name.chars()
+        .next()
+        .map(|c| c.to_string())
+        .unwrap_or_default()
 }
 
 fn board_badge_class(index: usize) -> &'static str {
@@ -2726,14 +3007,17 @@ fn build_list_page(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox 
     let state_a = state.clone();
     add.connect_clicked(move |_| {
         let id = uuid::Uuid::new_v4().to_string();
-        let _ = state_a.db.add_list(&crate::core::models::Playlist {
+        if let Err(error) = state_a.db.add_list(&crate::core::models::Playlist {
             id: id.clone(),
             name: "新建列表".into(),
             source: None,
             source_list_id: None,
             position: 50,
-        });
-        *state_a.current_list_id.lock() = id;
+        }) {
+            state_a.toast(format!("新建列表失败: {error}"));
+            return;
+        }
+        *state_a.navigation.current_list_id.lock() = id;
         state_a.toast("已新建列表");
         bus::emit(UiWake::Data);
     });
@@ -2787,9 +3071,85 @@ fn build_list_page(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox 
     let batch = Button::with_label("批量");
     batch.add_css_class("lx-pill-white");
     batch.set_margin_start(10);
+    {
+        let state = state.clone();
+        let songs = visible_songs.clone();
+        let list = visible_list_id.clone();
+        batch.connect_clicked(move |button| {
+            library_actions::batch_menu(
+                button,
+                state.clone(),
+                songs.borrow().clone(),
+                list.borrow().clone(),
+            );
+        });
+    }
     head.append(&batch);
 
     right.append(&head);
+    let query = Rc::new(RefCell::new(String::new()));
+    let query_page = Rc::new(Cell::new(1u32));
+    let last_list_page = Rc::new(RefCell::new((String::new(), String::new(), 1u32, 0u64)));
+    let search_row = GtkBox::new(Orientation::Horizontal, 6);
+    search_row.set_margin_top(8);
+    let search = Entry::new();
+    search.set_widget_name("playlist-search");
+    search.set_placeholder_text(Some("在此歌单查找歌名、歌手、专辑，按回车搜索"));
+    search.set_max_length(256);
+    search.set_hexpand(true);
+    let clear_search = Button::with_label("清除搜索");
+    let search_prev = Button::with_label("上一页");
+    let search_next = Button::with_label("下一页");
+    search_prev.set_sensitive(false);
+    search_next.set_sensitive(false);
+    {
+        let query = query.clone();
+        let query_page = query_page.clone();
+        let last = last_list_page.clone();
+        search.connect_activate(move |entry| {
+            *query.borrow_mut() = entry.text().trim().to_string();
+            query_page.set(1);
+            last.borrow_mut().0.clear();
+            bus::emit(UiWake::Data);
+        });
+    }
+    {
+        let search = search.downgrade();
+        clear_search.connect_clicked(move |_| {
+            if let Some(search) = search.upgrade() {
+                search.set_text("");
+                search.emit_activate();
+            }
+        });
+    }
+    for (button, forward) in [(&search_prev, false), (&search_next, true)] {
+        let query_page = query_page.clone();
+        button.connect_clicked(move |_| {
+            query_page.set(if forward {
+                query_page.get().saturating_add(1)
+            } else {
+                query_page.get().saturating_sub(1).max(1)
+            });
+            bus::emit(UiWake::Data);
+        });
+    }
+    let keys = gtk::EventControllerKey::new();
+    let search_weak = search.downgrade();
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
+        if key == gdk4::Key::f && modifiers.contains(gdk4::ModifierType::CONTROL_MASK) {
+            if let Some(search) = search_weak.upgrade() {
+                search.grab_focus();
+            }
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    page.add_controller(keys);
+    search_row.append(&search);
+    search_row.append(&clear_search);
+    search_row.append(&search_prev);
+    search_row.append(&search_next);
+    right.append(&search_row);
     right.append(&playlist_table_head());
 
     let scroll = ScrolledWindow::builder()
@@ -2811,20 +3171,63 @@ fn build_list_page(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox 
     let song_store_c = song_store.clone();
     let visible_songs_c = visible_songs.clone();
     let visible_list_id_c = visible_list_id.clone();
-    let last_list_page = Rc::new(RefCell::new((String::new(), 0u64)));
+    let search_list = RefCell::new(state.navigation.current_list_id.lock().clone());
+    let last_list_epoch = Cell::new(0);
+    let click_generation = Arc::new(AtomicU64::new(0));
     let last_sidebar_lists = Rc::new(RefCell::new(Vec::<(Playlist, usize)>::new()));
     let list_gen = Arc::new(AtomicU64::new(0));
     let list_pending: Arc<
-        SyncMutex<Option<(u64, (Vec<(Playlist, usize)>, String, Vec<MusicInfo>, u64))>>,
+        SyncMutex<
+            Option<(
+                u64,
+                (
+                    FetchResult<Vec<(Playlist, usize)>>,
+                    String,
+                    FetchResult<crate::core::models::MusicPage>,
+                    u64,
+                    String,
+                    u32,
+                ),
+            )>,
+        >,
     > = Arc::new(SyncMutex::new(None));
     let last_sidebar_lists_c = last_sidebar_lists.clone();
     bind_page_refresh(&page, &[Page::List], move || {
-        if *state_l.page.lock() != Page::List {
+        if *state_l.navigation.page.lock() != Page::List {
             return;
         }
-        if let Some((all, current_list_id, musics, revision)) =
-            take_if_current(&list_pending, &list_gen)
+        let active_id = state_l.navigation.current_list_id.lock().clone();
+        if *search_list.borrow() != active_id {
+            *search_list.borrow_mut() = active_id;
+            query.borrow_mut().clear();
+            query_page.set(1);
+            search.set_text("");
+        }
+        let epoch = state_l.source_epoch.load(Ordering::Relaxed);
+        if last_list_epoch.replace(epoch) != epoch {
+            *last_list_page.borrow_mut() = (String::new(), String::new(), 1, 0);
+            list_gen.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some((all, current_list_id, musics, revision, requested_query, requested_page)) =
+            take_if_current(&list_pending, &list_gen).filter(|(_, id, _, _, q, p)| {
+                *id == *state_l.navigation.current_list_id.lock()
+                    && *q == *query.borrow()
+                    && *p == query_page.get()
+            })
         {
+            let (all, musics) = match (all, musics) {
+                (Ok(all), Ok(musics)) => (all, musics),
+                (Err(error), _) | (_, Err(error)) => {
+                    state_l.toast(format!("读取音乐库失败: {error}；按回车重试"));
+                    search_prev.set_sensitive(query_page.get() > 1);
+                    return;
+                }
+            };
+            let current_name = all
+                .iter()
+                .find(|(list, _)| list.id == current_list_id)
+                .map(|(list, _)| list.name.clone())
+                .unwrap_or_else(|| list_label(&current_list_id).into());
             let sidebar_changed = *last_sidebar_lists_c.borrow() != all;
             if sidebar_changed {
                 while let Some(c) = lists_c.first_child() {
@@ -2855,24 +3258,36 @@ fn build_list_page(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox 
                     }
                     let state = state_l.clone();
                     let id = list.id.clone();
+                    let click_generation = click_generation.clone();
                     btn.connect_clicked(move |_| {
-                        *state.current_list_id.lock() = id.clone();
+                        let request = click_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                        *state.navigation.current_list_id.lock() = id.clone();
                         bus::emit(UiWake::Data);
-                        if state.settings.lock().list_is_click_play_list {
+                        if state.settings.read().list_is_click_play_list {
                             let state_p = state.clone();
                             let id_p = id.clone();
-                            let _ = std::thread::Builder::new()
-                                .name("lx-list-play".into())
-                                .stack_size(crate::core::mem::WORKER_STACK)
-                                .spawn(move || {
-                                    let musics = state_p.db.list_musics(&id_p).unwrap_or_default();
-                                    if musics.is_empty() {
+                            let generation = click_generation.clone();
+                            let ui_generation = UI_GENERATION.load(Ordering::Relaxed);
+                            crate::core::worker::spawn_urgent(move || {
+                                let musics = state_p.db.list_musics(&id_p);
+                                let _ = glib::idle_add_once(move || {
+                                    if generation.load(Ordering::Relaxed) != request
+                                        || UI_GENERATION.load(Ordering::Relaxed) != ui_generation
+                                        || *state_p.navigation.current_list_id.lock() != id_p
+                                    {
                                         return;
                                     }
-                                    let _ = glib::idle_add_once(move || {
-                                        state_p.play_from_list(&id_p, Arc::from(musics), 0);
-                                    });
+                                    match musics {
+                                        Ok(musics) if !musics.is_empty() => {
+                                            state_p.play_from_list(&id_p, Arc::from(musics), 0)
+                                        }
+                                        Err(error) => {
+                                            state_p.toast(format!("读取播放列表失败: {error}"))
+                                        }
+                                        _ => {}
+                                    }
                                 });
+                            });
                         }
                     });
                     if !matches!(
@@ -2890,25 +3305,57 @@ fn build_list_page(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox 
             } else {
                 mark_active_list(&lists_c, &current_list_id);
             }
-            title_c.set_text(&list_label(&current_list_id));
-            count_c.set_text(&format!("共收藏 {} 首", musics.len()));
+            title_c.set_text(&current_name);
+            search_prev.set_sensitive(requested_page > 1);
+            search_next.set_sensitive(musics.has_more);
+            count_c.set_text(&if requested_query.is_empty() {
+                format!("共收藏 {} 首", musics.songs.len())
+            } else {
+                format!("搜索第 {requested_page} 页 · {} 首", musics.songs.len())
+            });
+            play_all.set_label(if requested_query.is_empty() {
+                "播放全部"
+            } else {
+                "播放当前结果"
+            });
             set_virtual_music_list(
                 &state_l,
                 &song_store_c,
                 &visible_songs_c,
                 &visible_list_id_c,
-                Arc::from(musics),
+                Arc::from(musics.songs),
                 &current_list_id,
             );
-            *last_list_page.borrow_mut() = (current_list_id, revision);
+            *last_list_page.borrow_mut() =
+                (current_list_id, requested_query, requested_page, revision);
         }
-        let id = state_l.current_list_id.lock().clone();
+        let id = state_l.navigation.current_list_id.lock().clone();
         let revision = state_l.db.revision();
-        if *last_list_page.borrow() == (id.clone(), revision) {
+        let requested_query = query.borrow().clone();
+        let requested_page = query_page.get();
+        let request_key = (
+            id.clone(),
+            requested_query.clone(),
+            requested_page,
+            revision,
+        );
+        if *last_list_page.borrow() == request_key {
             mark_active_list(&lists_c, &id);
+            refresh_music_list_store(&song_store_c);
             return;
         }
-        *last_list_page.borrow_mut() = (id.clone(), revision);
+        *last_list_page.borrow_mut() = request_key;
+        search_prev.set_sensitive(false);
+        search_next.set_sensitive(false);
+        count_c.set_text("加载中…");
+        set_virtual_music_list(
+            &state_l,
+            &song_store_c,
+            &visible_songs_c,
+            &visible_list_id_c,
+            Arc::from([]),
+            &id,
+        );
         let my_gen = list_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let state_w = state_l.clone();
         spawn_fetch(
@@ -2920,16 +3367,23 @@ fn build_list_page(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox 
             move || {
                 let all = state_w
                     .db
-                    .lists()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|list| {
-                        let songs_count = state_w.db.list_musics(&list.id).map(|m| m.len()).unwrap_or(0);
-                        (list, songs_count)
-                    })
-                    .collect::<Vec<_>>();
-                let musics = state_w.db.list_musics(&id).unwrap_or_default();
-                (all, id, musics, revision)
+                    .lists_with_counts()
+                    .map_err(|error| error.to_string());
+                let musics = if requested_query.is_empty() {
+                    state_w
+                        .db
+                        .list_musics(&id)
+                        .map(|songs| crate::core::models::MusicPage {
+                            songs,
+                            has_more: false,
+                        })
+                } else {
+                    state_w
+                        .db
+                        .search_list_musics(&id, &requested_query, requested_page)
+                }
+                .map_err(|error| error.to_string());
+                (all, id, musics, revision, requested_query, requested_page)
             },
         );
     });
@@ -2988,21 +3442,33 @@ fn attach_list_menu(btn: &Button, state: Arc<AppState>, id: String, name: String
     pop.set_parent(btn);
 
     let state_r = state.clone();
-    let pop_r = pop.clone();
+    let pop_r = pop.downgrade();
     let id_r = id.clone();
+    let anchor = btn.downgrade();
     ren.connect_clicked(move |_| {
-        let next = format!("{name}+");
-        let _ = state_r.db.rename_list(&id_r, &next);
-        state_r.toast(format!("已重命名为 {next}"));
-        pop_r.popdown();
+        if let Some(anchor) = anchor.upgrade() {
+            library_actions::rename(&anchor, state_r.clone(), id_r.clone(), &name);
+        }
+        if let Some(pop) = pop_r.upgrade() {
+            pop.popdown();
+        }
     });
 
     let state_d = state;
-    let pop_d = pop.clone();
+    let pop_d = pop.downgrade();
     del.connect_clicked(move |_| {
-        let _ = state_d.db.remove_list(&id);
-        *state_d.current_list_id.lock() = LIST_DEFAULT.into();
-        pop_d.popdown();
+        match state_d.db.remove_list(&id) {
+            Ok(()) => {
+                if *state_d.navigation.current_list_id.lock() == id {
+                    *state_d.navigation.current_list_id.lock() = LIST_DEFAULT.into();
+                }
+                bus::emit(UiWake::Data);
+            }
+            Err(error) => state_d.toast(format!("删除列表失败: {error}")),
+        }
+        if let Some(pop) = pop_d.upgrade() {
+            pop.popdown();
+        }
     });
 
     let gesture = gtk::GestureClick::new();
@@ -3040,15 +3506,19 @@ fn build_download_page(state: &Arc<AppState>) -> GtkBox {
     let segmented = GtkBox::new(Orientation::Horizontal, 0);
     segmented.add_css_class("lx-segmented");
     segmented.set_valign(Align::Center);
-    for (id, name) in [("all", "全部"), ("run", "正在下载"), ("completed", "已完成")] {
+    for (id, name) in [
+        ("all", "全部"),
+        ("run", "正在下载"),
+        ("completed", "已完成"),
+    ] {
         let btn = Button::with_label(name);
-        if state.download_tab.lock().as_str() == id {
+        if state.navigation.download_tab.lock().as_str() == id {
             btn.add_css_class("active");
         }
         let state_b = state.clone();
         let segmented_c = segmented.clone();
         btn.connect_clicked(move |clicked| {
-            *state_b.download_tab.lock() = id.to_string();
+            *state_b.navigation.download_tab.lock() = id.to_string();
             let mut child = segmented_c.first_child();
             while let Some(widget) = child {
                 widget.remove_css_class("active");
@@ -3077,15 +3547,30 @@ fn build_download_page(state: &Arc<AppState>) -> GtkBox {
     let list_c = list.clone();
     let count_c = count.clone();
     let last_downloads = Rc::new(RefCell::new((String::new(), 0u64)));
+    let last_download_epoch = Cell::new(0);
     let last_downloads_c = last_downloads.clone();
     let dl_gen = Arc::new(AtomicU64::new(0));
-    let dl_pending: Arc<SyncMutex<Option<(u64, (String, u64, Vec<DownloadTask>))>>> =
+    let dl_pending: Arc<SyncMutex<Option<(u64, (String, u64, FetchResult<Vec<DownloadTask>>))>>> =
         Arc::new(SyncMutex::new(None));
     bind_page_refresh(&page, &[Page::Download], move || {
-        if *state_l.page.lock() != Page::Download {
+        if *state_l.navigation.page.lock() != Page::Download {
             return;
         }
-        if let Some((tab, revision, tasks)) = take_if_current(&dl_pending, &dl_gen) {
+        let epoch = state_l.source_epoch.load(Ordering::Relaxed);
+        if last_download_epoch.replace(epoch) != epoch {
+            *last_downloads_c.borrow_mut() = (String::new(), 0);
+            dl_gen.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some((tab, revision, tasks)) = take_if_current(&dl_pending, &dl_gen)
+            .filter(|(tab, _, _)| *tab == *state_l.navigation.download_tab.lock())
+        {
+            let tasks = match tasks {
+                Ok(tasks) => tasks,
+                Err(error) => {
+                    state_l.toast(format!("读取下载列表失败: {error}；可点击刷新重试"));
+                    return;
+                }
+            };
             while let Some(c) = list_c.first_child() {
                 list_c.remove(&c);
             }
@@ -3111,7 +3596,7 @@ fn build_download_page(state: &Arc<AppState>) -> GtkBox {
             count_c.set_text(&format!("共 {shown} 首"));
             *last_downloads_c.borrow_mut() = (tab, revision);
         }
-        let tab = state_l.download_tab.lock().clone();
+        let tab = state_l.navigation.download_tab.lock().clone();
         let revision = state_l.db.download_revision();
         if *last_downloads_c.borrow() == (tab.clone(), revision) {
             return;
@@ -3125,7 +3610,16 @@ fn build_download_page(state: &Arc<AppState>) -> GtkBox {
             my_gen,
             &dl_pending,
             UiWake::Download,
-            move || (tab, revision, state_w.db.downloads()),
+            move || {
+                (
+                    tab,
+                    revision,
+                    state_w
+                        .db
+                        .try_downloads()
+                        .map_err(|error| error.to_string()),
+                )
+            },
         );
     });
     page
@@ -3159,6 +3653,21 @@ fn download_table_head() -> GtkBox {
 }
 
 /// One download task row: number / artwork / title+sub / singer / size / status / play / more.
+fn downloaded_music(task: &DownloadTask) -> anyhow::Result<MusicInfo> {
+    anyhow::ensure!(
+        matches!(task.status, crate::core::models::DownloadStatus::Completed),
+        "下载尚未完成"
+    );
+    let metadata = std::fs::metadata(&task.save_path)?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() > 0,
+        "下载文件为空或不是普通文件"
+    );
+    let mut music = task.music.clone();
+    music.file_path = Some(task.save_path.clone());
+    Ok(music)
+}
+
 fn download_row(state: &Arc<AppState>, task: &DownloadTask, index: usize) -> GtkBox {
     let row = GtkBox::new(Orientation::Horizontal, 0);
     row.add_css_class("lx-row");
@@ -3233,8 +3742,15 @@ fn download_row(state: &Arc<AppState>, task: &DownloadTask, index: usize) -> Gtk
     }));
     {
         let state_p = state.clone();
-        let music = task.music.clone();
-        play.connect_clicked(move |_| state_p.player.play_music(music.clone()));
+        let task = task.clone();
+        play.set_sensitive(matches!(
+            task.status,
+            crate::core::models::DownloadStatus::Completed
+        ));
+        play.connect_clicked(move |_| match downloaded_music(&task) {
+            Ok(music) => state_p.player.play_music(music),
+            Err(error) => state_p.toast(format!("无法播放下载文件: {error}")),
+        });
     }
     row.append(&play);
 
@@ -3255,36 +3771,35 @@ fn download_row(state: &Arc<AppState>, task: &DownloadTask, index: usize) -> Gtk
         btn
     };
     match task.status {
-        crate::core::models::DownloadStatus::Run
-        | crate::core::models::DownloadStatus::Waiting => {
+        crate::core::models::DownloadStatus::Run | crate::core::models::DownloadStatus::Waiting => {
             let pause = add_action("暂停");
             let state_p = state.clone();
             let id = task.id.clone();
-            let pop_c = pop.clone();
+            let pop_c = pop.downgrade();
             pause.connect_clicked(move |_| {
-                state_p.db.set_download_status(
-                    &id,
-                    crate::core::models::DownloadStatus::Pause,
-                    "已暂停",
-                );
-                pop_c.popdown();
+                if let Err(error) = state_p.downloads.pause(&id) {
+                    state_p.toast(format!("暂停失败: {error}"));
+                    return;
+                }
+                if let Some(pop) = pop_c.upgrade() {
+                    pop.popdown();
+                }
                 state_p.toast("下载已暂停");
             });
         }
-        crate::core::models::DownloadStatus::Pause
-        | crate::core::models::DownloadStatus::Error => {
+        crate::core::models::DownloadStatus::Pause | crate::core::models::DownloadStatus::Error => {
             let resume = add_action("继续");
             let state_r = state.clone();
             let id = task.id.clone();
-            let pop_c = pop.clone();
+            let pop_c = pop.downgrade();
             resume.connect_clicked(move |_| {
-                state_r.db.set_download_status(
-                    &id,
-                    crate::core::models::DownloadStatus::Waiting,
-                    "等待下载",
-                );
-                state_r.ensure_download_worker();
-                pop_c.popdown();
+                if let Err(error) = state_r.downloads.resume(&id) {
+                    state_r.toast(format!("继续失败: {error}"));
+                    return;
+                }
+                if let Some(pop) = pop_c.upgrade() {
+                    pop.popdown();
+                }
                 state_r.toast("下载已加入队列");
             });
         }
@@ -3294,10 +3809,15 @@ fn download_row(state: &Arc<AppState>, task: &DownloadTask, index: usize) -> Gtk
     {
         let state_r = state.clone();
         let id = task.id.clone();
-        let pop_c = pop.clone();
+        let pop_c = pop.downgrade();
         remove.connect_clicked(move |_| {
-            state_r.db.remove_download(&id);
-            pop_c.popdown();
+            if let Err(error) = state_r.downloads.remove(&id) {
+                state_r.toast(format!("移除失败: {error}"));
+                return;
+            }
+            if let Some(pop) = pop_c.upgrade() {
+                pop.popdown();
+            }
             state_r.toast("已移除下载任务");
         });
     }
@@ -3339,26 +3859,25 @@ pub(crate) fn show_dislike_list(window: &ApplicationWindow, state: &Arc<AppState
         let del = Button::with_label("删除");
         let state_d = state.clone();
         let rule_d = rule.clone();
-        let dialog_d = dialog.clone();
+        let dialog_d = dialog.downgrade();
         del.connect_clicked(move |_| {
             state_d.db.remove_dislike(&rule_d);
             state_d.toast("已删除规则");
-            dialog_d.close();
+            if let Some(dialog) = dialog_d.upgrade() {
+                dialog.close();
+            }
         });
         row.append(&del);
         list.append(&row);
     }
-    let scroll = ScrolledWindow::builder()
-        .vexpand(true)
-        .child(&list)
-        .build();
+    let scroll = ScrolledWindow::builder().vexpand(true).child(&list).build();
     root.append(&scroll);
     let entry = Entry::new();
     entry.set_placeholder_text(Some("输入关键词（匹配歌名/歌手/专辑）"));
     let add = Button::with_label("添加");
     let state_a = state.clone();
     let entry_a = entry.clone();
-    let dialog_a = dialog.clone();
+    let dialog_a = dialog.downgrade();
     add.connect_clicked(move |_| {
         let text = entry_a.text().trim().to_string();
         if text.is_empty() {
@@ -3366,7 +3885,9 @@ pub(crate) fn show_dislike_list(window: &ApplicationWindow, state: &Arc<AppState
         }
         state_a.db.add_dislike(&text);
         state_a.toast("已添加规则");
-        dialog_a.close();
+        if let Some(dialog) = dialog_a.upgrade() {
+            dialog.close();
+        }
     });
     let bottom = GtkBox::new(Orientation::Horizontal, 8);
     bottom.append(&entry);
@@ -3388,25 +3909,27 @@ fn playbar_status_line(state: &AppState, qlen: usize) -> String {
 }
 
 fn playbar_lyric_line(state: &AppState) -> String {
-    if !state.settings.lock().status_bar_lyric {
+    if !state.settings.read().status_bar_lyric {
         return String::new();
     }
-    let prefer_lx = state.settings.lock().is_play_lxlrc;
+    let prefer_lx = state.settings.read().is_play_lxlrc;
     let lines = state.player.lyric_lines(prefer_lx);
     if lines.is_empty() {
         return String::new();
     }
-    let idx = crate::source::lyric::current_line(&lines, state.player.position_ms());
+    let position = state.player.position_ms();
+    let idx = crate::source::lyric::current_line(&lines, position);
     lines
         .get(idx)
+        .filter(|line| line.time_ms <= position)
         .map(|l| l.text.clone())
         .filter(|t| !t.is_empty())
         .unwrap_or_default()
 }
 
-fn fetch_cover_bytes(url: &str) -> Option<Vec<u8>> {
+fn fetch_cover_bytes(http: &crate::core::http::HttpClient, url: &str) -> Option<Vec<u8>> {
     const MAX: u64 = 2 * 1024 * 1024;
-    let client = crate::source::builtin_search::http_client().ok()?;
+    let client = http.client().ok()?;
     let resp = client.get(url).send().ok()?;
     if !resp.status().is_success() {
         return None;
@@ -3414,17 +3937,29 @@ fn fetch_cover_bytes(url: &str) -> Option<Vec<u8>> {
     if resp.content_length().is_some_and(|n| n > MAX) {
         return None;
     }
-    let bytes = resp.bytes().ok()?;
-    if bytes.len() as u64 > MAX {
-        return None;
-    }
-    Some(bytes.to_vec())
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    resp.take(MAX + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX).then_some(bytes)
 }
 
 fn decode_cover_pixbuf(bytes: &[u8]) -> Option<gtk::gdk_pixbuf::Pixbuf> {
     let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+    let oversized = Rc::new(Cell::new(false));
+    let invalid = oversized.clone();
+    loader.connect_size_prepared(move |loader, width, height| {
+        if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > 16_777_216 {
+            invalid.set(true);
+            loader.set_size(1, 1);
+        } else {
+            loader.set_size(96, 96);
+        }
+    });
     loader.write(bytes).ok()?;
     loader.close().ok()?;
+    if oversized.get() {
+        return None;
+    }
     let pixbuf = loader.pixbuf()?;
     if pixbuf.width() > 128 || pixbuf.height() > 128 {
         pixbuf.scale_simple(96, 96, gtk::gdk_pixbuf::InterpType::Bilinear)
@@ -3463,10 +3998,7 @@ impl CoverView {
                     let ph = pixbuf.height().max(1) as f64;
                     let scale = (w as f64 / pw).max(h as f64 / ph);
                     cr.save().ok();
-                    cr.translate(
-                        (w as f64 - pw * scale) / 2.0,
-                        (h as f64 - ph * scale) / 2.0,
-                    );
+                    cr.translate((w as f64 - pw * scale) / 2.0, (h as f64 - ph * scale) / 2.0);
                     cr.scale(scale, scale);
                     cr.set_source_pixbuf(pixbuf, 0.0, 0.0);
                     let _ = cr.paint();
@@ -3515,7 +4047,13 @@ fn rounded_rect(cr: &gtk::cairo::Context, w: f64, h: f64, r: f64) {
     cr.new_sub_path();
     cr.arc(w - r, r, r, -std::f64::consts::FRAC_PI_2, 0.0);
     cr.arc(w - r, h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
-    cr.arc(r, h - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+    cr.arc(
+        r,
+        h - r,
+        r,
+        std::f64::consts::FRAC_PI_2,
+        std::f64::consts::PI,
+    );
     cr.arc(r, r, r, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
     let _ = tau;
     cr.close_path();
@@ -3555,6 +4093,7 @@ fn volume_icon_name(muted: bool, volume: f32) -> &'static str {
 }
 
 fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
+    let ui_generation = UI_GENERATION.load(Ordering::Relaxed);
     let outer = GtkBox::new(Orientation::Vertical, 0);
     outer.add_css_class("lx-dock");
     outer.set_size_request(-1, 84);
@@ -3577,17 +4116,48 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     let seeking = Rc::new(RefCell::new(false));
     let state_seek = state.clone();
     let seeking_c = seeking.clone();
-    progress.connect_change_value(move |_, _scroll, value| {
-        *seeking_c.borrow_mut() = true;
-        let dur = state_seek.player.duration_ms();
-        if dur > 0 {
-            let pos = (value * dur as f64) as u64;
-            state_seek.player.seek(pos);
+    let seek_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let seek_generation = Arc::new(AtomicU64::new(0));
+    progress.connect_change_value(move |scale, _scroll, value| {
+        if !value.is_finite() {
+            return glib::Propagation::Stop;
         }
+        *seeking_c.borrow_mut() = true;
+        scale.set_value(value.clamp(0.0, 1.0));
+        if let Some(timer) = seek_timer.borrow_mut().take() {
+            timer.remove();
+        }
+        let position = (value.clamp(0.0, 1.0) * state_seek.player.duration_ms() as f64) as u64;
+        let music = state_seek.player.current();
+        let player = state_seek.player.clone();
+        let generation = seek_generation.clone();
+        let request = generation.fetch_add(1, Ordering::Relaxed) + 1;
         let seeking_end = seeking_c.clone();
-        glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
-            *seeking_end.borrow_mut() = false;
-        });
+        let timer_slot = seek_timer.clone();
+        let timer =
+            glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
+                timer_slot.borrow_mut().take();
+                *seeking_end.borrow_mut() = false;
+                if UI_GENERATION.load(Ordering::Relaxed) != ui_generation {
+                    return;
+                }
+                crate::core::worker::spawn_urgent(move || {
+                    if UI_GENERATION.load(Ordering::Relaxed) != ui_generation
+                        || generation.load(Ordering::Relaxed) != request
+                    {
+                        return;
+                    }
+                    if let Some(music) = music {
+                        if player
+                            .current()
+                            .is_some_and(|current| Arc::ptr_eq(&current, &music))
+                        {
+                            player.set_position(&music.id, position);
+                        }
+                    }
+                });
+            });
+        *seek_timer.borrow_mut() = Some(timer);
         glib::Propagation::Stop
     });
 
@@ -3726,8 +4296,7 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
         state_v.persist();
     });
     let state_md = state.clone();
-    let mode_btn = mode.clone();
-    mode.connect_clicked(move |_| {
+    mode.connect_clicked(move |mode_btn| {
         let m = state_md.player.cycle_mode();
         mode_btn.set_icon_name(m.icon());
         state_md.toast(m.label());
@@ -3738,31 +4307,22 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
         let Some(m) = state_a.player.current() else {
             return;
         };
-        let loved = state_a.db.has_in_list(LIST_LOVE, &m.id);
-        if loved {
-            let _ = state_a.db.remove_musics(LIST_LOVE, &[m.id.clone()]);
-            state_a.toast("已取消收藏");
-        } else if state_a
-            .db
-            .add_musics(LIST_LOVE, std::slice::from_ref(&m), true)
-            .is_ok()
-        {
-            state_a.toast(format!("已收藏到「{}」", list_label(LIST_LOVE)));
+        if let Some(loved) = toggle_favorite(&state_a, &m) {
+            set_fav(btn, loved);
         }
-        set_fav(btn, !loved);
     });
 
     // Lyric toggles live in the dock's "more" popover.
     let lyric_box = GtkBox::new(Orientation::Vertical, 4);
     {
         let status_chk = gtk::CheckButton::with_label("状态栏歌词");
-        status_chk.set_active(state.settings.lock().status_bar_lyric);
+        status_chk.set_active(state.settings.read().status_bar_lyric);
         let desk_chk = gtk::CheckButton::with_label("桌面歌词");
-        desk_chk.set_active(state.settings.lock().desktop_lyric_enable);
+        desk_chk.set_active(state.settings.read().desktop_lyric_enable);
         let state_sb = state.clone();
         let lyric_line_chk = lyric_line.clone();
         status_chk.connect_toggled(move |b| {
-            state_sb.settings.lock().status_bar_lyric = b.is_active();
+            state_sb.update_settings(|s| s.status_bar_lyric = b.is_active());
             state_sb.persist();
             let text = playbar_lyric_line(&state_sb);
             lyric_line_chk.set_text(if b.is_active() { &text } else { "" });
@@ -3774,7 +4334,7 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
         });
         let state_dl = state.clone();
         desk_chk.connect_toggled(move |b| {
-            state_dl.settings.lock().desktop_lyric_enable = b.is_active();
+            state_dl.update_settings(|s| s.desktop_lyric_enable = b.is_active());
             state_dl.persist();
             bus::emit(UiWake::Lyric);
             state_dl.toast(if b.is_active() {
@@ -3847,11 +4407,7 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
                     title.set_halign(Align::Start);
                     title.set_ellipsize(EllipsizeMode::End);
                     title.set_max_width_chars(22);
-                    let sub = Label::new(Some(&format!(
-                        "{} · {}",
-                        alt.singer,
-                        alt.interval_or()
-                    )));
+                    let sub = Label::new(Some(&format!("{} · {}", alt.singer, alt.interval_or())));
                     sub.add_css_class("lx-sub");
                     sub.set_halign(Align::Start);
                     sub.set_ellipsize(EllipsizeMode::End);
@@ -3862,7 +4418,7 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
                     row_box.append(&meta);
                     row.set_child(Some(&row_box));
                     let state_c = state.clone();
-                    let pop_c = toggle_popover.clone();
+                    let pop_c = toggle_popover.downgrade();
                     row.connect_clicked(move |_| {
                         state_c.toast(format!(
                             "已换源为 {} · {}",
@@ -3870,7 +4426,9 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
                             alt.display_title()
                         ));
                         state_c.player.replace_current(alt.clone());
-                        pop_c.popdown();
+                        if let Some(pop) = pop_c.upgrade() {
+                            pop.popdown();
+                        }
                     });
                     toggle_list.append(&row);
                 }
@@ -3903,6 +4461,9 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
                         return;
                     }
                     let _ = glib::idle_add_once(move || {
+                        if UI_GENERATION.load(Ordering::Relaxed) != ui_generation {
+                            return;
+                        }
                         TOGGLE_SRC_APPLY.with(|slot| {
                             if let Some(apply) = slot.borrow().clone() {
                                 apply(my_gen, found);
@@ -3927,6 +4488,7 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     extras_box.set_margin_end(8);
     extras_box.set_size_request(220, -1);
     extras_box.append(&lyric_box);
+    extras_box.append(&playback_tools::lyric_offset_controls(state));
     let extras_pop = Popover::new();
     extras_pop.set_child(Some(&extras_box));
     extras.set_popover(Some(&extras_pop));
@@ -3977,6 +4539,7 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     actions.append(&mode);
     actions.append(&vol_btn);
     actions.append(&toggle_src);
+    actions.append(&playback_tools::later_button(state));
     actions.append(&extras);
     row.append(&actions);
 
@@ -4044,7 +4607,10 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
                 let (track_id, loved) = match state_tick.player.current() {
                     Some(m) => (
                         m.id.clone(),
-                        state_tick.db.try_has_in_list(LIST_LOVE, &m.id).unwrap_or(false),
+                        state_tick
+                            .db
+                            .try_has_in_list(LIST_LOVE, &m.id)
+                            .unwrap_or(false),
                     ),
                     None => (String::new(), false),
                 };
@@ -4079,11 +4645,16 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
                     let gen_w = cover_gen.clone();
                     crate::core::worker::spawn_work(move || {
                         let url = state_w.sources.pic(&music);
-                        let bytes = url.as_deref().and_then(fetch_cover_bytes);
+                        let bytes = url
+                            .as_deref()
+                            .and_then(|url| fetch_cover_bytes(state_w.sources.http(), url));
                         if gen_w.load(Ordering::Relaxed) != my_gen {
                             return;
                         }
                         let _ = glib::idle_add_once(move || {
+                            if UI_GENERATION.load(Ordering::Relaxed) != ui_generation {
+                                return;
+                            }
                             COVER_APPLY.with(|slot| {
                                 if let Some(apply) = slot.borrow().clone() {
                                     apply(my_gen, bytes);
@@ -4116,7 +4687,7 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
             if *last_playbar_meta.borrow() != meta {
                 mode_c.set_icon_name(mode_icon);
                 title_c.set_text(&title);
-                let show_lyric = state_tick.settings.lock().status_bar_lyric;
+                let show_lyric = state_tick.settings.read().status_bar_lyric;
                 let lyric = if show_lyric { &lyric_text } else { "" };
                 lyric_line_c.set_text(lyric);
                 lyric_line_c.set_visible(!lyric.is_empty());
@@ -4158,11 +4729,7 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
                     *last_progress_milli.borrow_mut() = milli;
                 }
             }
-            let time = format!(
-                "{}|{}",
-                format_interval(pos_ms),
-                format_interval(dur_ms)
-            );
+            let time = format!("{}|{}", format_interval(pos_ms), format_interval(dur_ms));
             if *last_time.borrow() != time {
                 let (pos, dur) = time.split_once('|').unwrap_or(("00:00", "00:00"));
                 time_pos_c.set_text(pos);
@@ -4180,7 +4747,7 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
             let title = lines.get(1).copied().unwrap_or("");
             let next = format!("{mode}\n{title}\n{lyric_text}\n{status}");
             if *meta != next {
-                let show_lyric = state_tick.settings.lock().status_bar_lyric;
+                let show_lyric = state_tick.settings.read().status_bar_lyric;
                 let lyric = if show_lyric { &lyric_text } else { "" };
                 lyric_line_c.set_text(lyric);
                 lyric_line_c.set_visible(!lyric.is_empty());
@@ -4222,19 +4789,6 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
             let state_tick = state_tick.clone();
             let progress_src_c = progress_src.clone();
             let id = glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
-                state_tick.player.maybe_auto_next();
-                let timeout = state_tick.settings.lock().play_timeout_minutes;
-                if timeout > 0
-                    && state_tick.player.is_playing()
-                    && state_tick.player.position_ms() >= timeout as u64 * 60_000
-                {
-                    state_tick.player.stop();
-                    state_tick.toast("播放已按超时设置停止");
-                    *progress_src_c.borrow_mut() = None;
-                    paint_meta();
-                    paint_progress();
-                    return glib::ControlFlow::Break;
-                }
                 paint_progress();
                 if !state_tick.player.is_playing() {
                     *progress_src_c.borrow_mut() = None;
@@ -4250,12 +4804,11 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
         let paint = paint.clone();
         let start_progress = start_progress.clone();
         let stop_progress = stop_progress.clone();
-        let state_tick = state_tick.clone();
         Rc::new(move |ev: PlayerEvent| {
             match ev {
                 PlayerEvent::Play => start_progress(),
                 PlayerEvent::Pause | PlayerEvent::Stop => stop_progress(),
-                PlayerEvent::TrackEnded => state_tick.player.maybe_auto_next(),
+                PlayerEvent::TrackEnded | PlayerEvent::LoadFailed => {}
                 // Auto-next, hotkeys, OpenAPI and MPRIS all emit TrackChange;
                 // rebind visible lists so the active-row highlight follows.
                 PlayerEvent::TrackChange(_) => {
@@ -4268,31 +4821,60 @@ fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     };
     PLAYBAR_HOOK.with(|slot| *slot.borrow_mut() = Some(on_event));
     let events = state.player.subscribe();
-    let _ = std::thread::Builder::new()
+    let (stop, stopped) = crossbeam_channel::bounded(1);
+    let worker = std::thread::Builder::new()
         .name("lx-ui-events".into())
         .stack_size(crate::core::mem::WORKER_STACK)
-        .spawn(move || {
-            while let Ok(first) = events.recv() {
-                let mut batch = vec![first];
-                while let Ok(more) = events.try_recv() {
-                    batch.push(more);
-                }
-                let _ = glib::idle_add_once(move || {
-                    PLAYBAR_HOOK.with(|slot| {
-                        if let Some(hook) = slot.borrow().clone() {
-                            for ev in batch {
-                                hook(ev);
-                            }
-                        }
-                    });
-                });
+        .spawn(move || loop {
+            let first = crossbeam_channel::select_biased! {
+                recv(stopped) -> _ => break,
+                recv(events) -> event => match event { Ok(event) => event, Err(_) => break },
+            };
+            let mut batch = vec![first];
+            while batch.len() < 128 {
+                let Ok(more) = events.try_recv() else {
+                    break;
+                };
+                batch.push(more);
             }
+            let _ = glib::idle_add_once(move || {
+                if UI_GENERATION.load(Ordering::Relaxed) != ui_generation {
+                    return;
+                }
+                PLAYBAR_HOOK.with(|slot| {
+                    if let Some(hook) = slot.borrow().clone() {
+                        for ev in batch {
+                            hook(ev);
+                        }
+                    }
+                });
+            });
         });
+    let worker = match worker {
+        Ok(worker) => Some(worker),
+        Err(error) => {
+            state.toast(format!("无法启动播放界面事件处理: {error}"));
+            None
+        }
+    };
+    if state.player.is_playing() {
+        start_progress();
+    }
+    PLAYBAR_RUNTIME.with(|slot| {
+        *slot.borrow_mut() = Some(PlaybarRuntime {
+            stop,
+            worker,
+            progress: progress_src,
+        })
+    });
     let _ = window;
     outer
 }
 
-fn named_widget<T: glib::object::IsA<gtk::Widget>>(root: &impl glib::object::IsA<gtk::Widget>, name: &str) -> Option<T> {
+fn named_widget<T: glib::object::IsA<gtk::Widget>>(
+    root: &impl glib::object::IsA<gtk::Widget>,
+    name: &str,
+) -> Option<T> {
     fn walk(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
         if widget.widget_name().as_str() == name {
             return Some(widget.clone());
@@ -4400,6 +4982,7 @@ fn setup_music_row(
     list_item: ListItem,
     style: RowStyle,
 ) -> GtkBox {
+    let list_item = list_item.downgrade();
     let row = GtkBox::new(Orientation::Horizontal, 0);
     row.add_css_class("lx-row");
     row.set_hexpand(true);
@@ -4432,7 +5015,10 @@ fn setup_music_row(
 
     // Title + quality chip on one line (preview); optional subtitle only with cover.
     let meta = GtkBox::new(Orientation::Vertical, 1);
-    meta.set_size_request(style.artist_x - style.meta_x, -1);
+    // Let the title absorb width changes so the menu remains reachable at the
+    // minimum window size; fixed design coordinates used to clip the last action.
+    meta.set_size_request((style.artist_x - style.meta_x).min(200), -1);
+    meta.set_hexpand(true);
     let meta_pad = if style.cover > 0 {
         style.meta_x - style.lead_w - style.cover
     } else {
@@ -4441,12 +5027,13 @@ fn setup_music_row(
     meta.set_margin_start(meta_pad);
     meta.set_valign(Align::Center);
     let title_row = GtkBox::new(Orientation::Horizontal, 6);
-    title_row.set_halign(Align::Start);
+    title_row.set_halign(Align::Fill);
     let title = Label::new(None);
     title.add_css_class("lx-row-title");
     title.set_xalign(0.0);
     title.set_ellipsize(EllipsizeMode::End);
     title.set_max_width_chars(22);
+    title.set_hexpand(true);
     let badge = Label::new(None);
     badge.add_css_class("lx-sq-badge");
     badge.set_valign(Align::Center);
@@ -4465,7 +5052,11 @@ fn setup_music_row(
     row.append(&meta);
 
     // Singer column (and album when the style has one).
-    let artist_end = if style.album_x > 0 { style.album_x } else { style.dur_x };
+    let artist_end = if style.album_x > 0 {
+        style.album_x
+    } else {
+        style.dur_x
+    };
     let (artist_cell, artist) = column_label(artist_end - style.artist_x, "lx-row-artist");
     row.append(&artist_cell);
     let album = if style.album_x > 0 {
@@ -4495,7 +5086,7 @@ fn setup_music_row(
     cluster.set_valign(Align::Center);
     cluster.set_halign(Align::End);
     if style.tail_gap > 0 {
-        cluster.set_margin_start(style.tail_gap.saturating_sub(8));
+        cluster.set_margin_start(style.tail_gap.saturating_sub(8).max(0));
     }
 
     let play = Button::from_icon_name("media-playback-start-symbolic");
@@ -4514,6 +5105,9 @@ fn setup_music_row(
         let list_item = list_item.clone();
         let store = store.clone();
         play.connect_clicked(move |_| {
+            let Some(list_item) = list_item.upgrade() else {
+                return;
+            };
             let index = list_item.position() as usize;
             let list = songs.borrow().clone();
             if index < list.len() {
@@ -4535,22 +5129,15 @@ fn setup_music_row(
         let songs = songs.clone();
         let list_item = list_item.clone();
         fav.connect_clicked(move |btn| {
+            let Some(list_item) = list_item.upgrade() else {
+                return;
+            };
             let index = list_item.position() as usize;
             let Some(music) = songs.borrow().get(index).cloned() else {
                 return;
             };
-            let loved = state.db.has_in_list(LIST_LOVE, &music.id);
-            if loved {
-                let _ = state.db.remove_musics(LIST_LOVE, &[music.id.clone()]);
-                set_fav(btn, false);
-                state.toast("已取消收藏");
-            } else if state
-                .db
-                .add_musics(LIST_LOVE, std::slice::from_ref(&music), true)
-                .is_ok()
-            {
-                set_fav(btn, true);
-                state.toast(format!("已收藏到「{}」", list_label(LIST_LOVE)));
+            if let Some(loved) = toggle_favorite(&state, &music) {
+                set_fav(btn, loved);
             }
         });
     }
@@ -4570,6 +5157,9 @@ fn setup_music_row(
         let songs = songs.clone();
         let list_item = list_item.clone();
         dl.connect_clicked(move |_| {
+            let Some(list_item) = list_item.upgrade() else {
+                return;
+            };
             let index = list_item.position() as usize;
             if let Some(music) = songs.borrow().get(index) {
                 state.enqueue_download(music.clone());
@@ -4583,8 +5173,7 @@ fn setup_music_row(
     more.add_css_class("lx-row-more");
     more.set_valign(Align::Center);
     more.set_size_request(30, 30);
-    // Still removes from the current list (legacy behavior); tooltip must match.
-    more.set_tooltip_text(Some("从列表移除"));
+    more.set_tooltip_text(Some("稍后播放、添加到歌单或移除"));
     if let Some(img) = more.child().and_downcast::<Image>() {
         img.set_pixel_size(14);
     }
@@ -4593,13 +5182,16 @@ fn setup_music_row(
         let songs = songs.clone();
         let list_id = list_id.clone();
         let list_item = list_item.clone();
-        more.connect_clicked(move |_| {
-            let index = list_item.position() as usize;
-            let id = songs.borrow().get(index).map(|music| music.id.clone());
-            if let Some(id) = id {
-                let _ = state.db.remove_musics(&list_id.borrow(), &[id]);
-                state.toast("已从列表移除");
-            }
+        more.connect_clicked(move |button| {
+            let Some(item) = list_item.upgrade() else {
+                return;
+            };
+            let Some(music) = songs.borrow().get(item.position() as usize).cloned() else {
+                return;
+            };
+            let stored_list =
+                (*state.navigation.page.lock() == Page::List).then(|| list_id.borrow().clone());
+            library_actions::song_menu(button, state.clone(), music, stored_list);
         });
     }
     cluster.append(&more);
@@ -4625,6 +5217,9 @@ fn setup_music_row(
             if n_press != 2 {
                 return;
             }
+            let Some(list_item) = list_item.upgrade() else {
+                return;
+            };
             let index = list_item.position() as usize;
             let list = songs.borrow().clone();
             if index < list.len() {
@@ -4715,9 +5310,11 @@ fn quality_tag(music: &MusicInfo) -> Option<(&'static str, bool)> {
 }
 
 fn bind_music_row(row: &GtkBox, state: &Arc<AppState>, index: usize, music: &MusicInfo) {
-    let show_actions = state.settings.lock().list_action_buttons;
-    let Some(parts) = (unsafe { row.data::<MusicRowParts>("lx-parts").map(|ptr| ptr.as_ref()) })
-    else {
+    let show_actions = state.settings.read().list_action_buttons;
+    let Some(parts) = (unsafe {
+        row.data::<MusicRowParts>("lx-parts")
+            .map(|ptr| ptr.as_ref())
+    }) else {
         return;
     };
     let is_curr = state.player.current_id_eq(&music.id);
@@ -4765,9 +5362,11 @@ fn bind_music_row(row: &GtkBox, state: &Arc<AppState>, index: usize, music: &Mus
             parts.badge.set_text(text);
             parts.badge.remove_css_class("lx-hq-badge");
             parts.badge.remove_css_class("lx-sq-badge");
-            parts
-                .badge
-                .add_css_class(if lossless { "lx-sq-badge" } else { "lx-hq-badge" });
+            parts.badge.add_css_class(if lossless {
+                "lx-sq-badge"
+            } else {
+                "lx-hq-badge"
+            });
             parts.badge.set_visible(true);
         }
         None => parts.badge.set_visible(false),
@@ -4788,6 +5387,23 @@ fn bind_music_row(row: &GtkBox, state: &Arc<AppState>, index: usize, music: &Mus
 }
 
 /// 收藏 toggle: outline heart when not collected, filled red one when it is.
+fn toggle_favorite(state: &AppState, music: &MusicInfo) -> Option<bool> {
+    match state.library.toggle_favorite(music) {
+        Ok(loved) => {
+            state.toast(if loved {
+                "已收藏到「我喜欢的音乐」"
+            } else {
+                "已取消收藏"
+            });
+            Some(loved)
+        }
+        Err(error) => {
+            state.toast(format!("更新收藏失败: {error}"));
+            None
+        }
+    }
+}
+
 fn set_fav(btn: &Button, loved: bool) {
     let label = if loved { "♥" } else { "♡" };
     if btn.label().as_deref() != Some(label) {
@@ -4829,7 +5445,9 @@ fn pick_local_files(window: &ApplicationWindow, state: Arc<AppState>) {
     dialog.set_title("导入本地音乐");
     let filter = gtk::FileFilter::new();
     filter.set_name(Some("音频文件"));
-    for pattern in ["*.mp3", "*.flac", "*.wav", "*.ogg", "*.m4a", "*.aac", "*.opus", "*.wma"] {
+    for pattern in [
+        "*.mp3", "*.flac", "*.wav", "*.ogg", "*.m4a", "*.aac", "*.opus", "*.wma",
+    ] {
         filter.add_pattern(pattern);
     }
     let filters = gio::ListStore::new::<gtk::FileFilter>();
@@ -4838,34 +5456,43 @@ fn pick_local_files(window: &ApplicationWindow, state: Arc<AppState>) {
     dialog.open_multiple(Some(window), None::<&gio::Cancellable>, move |res| {
         match res {
             Ok(files) => {
-                let mut musics = Vec::new();
-                let mut failed = 0u32;
-                for i in 0..files.n_items() {
-                    if let Some(f) = files.item(i).and_downcast::<gio::File>() {
-                        if let Some(path) = f.path() {
-                            match import_local_file(&path) {
-                                Ok(m) => musics.push(m),
-                                Err(_) => failed += 1,
-                            }
+                let paths: Vec<_> = (0..files.n_items())
+                    .filter_map(|i| {
+                        files
+                            .item(i)
+                            .and_downcast::<gio::File>()
+                            .and_then(|file| file.path())
+                    })
+                    .collect();
+                crate::core::worker::spawn_work(move || {
+                    let mut musics = Vec::new();
+                    let mut failed = 0u32;
+                    for path in paths {
+                        match import_local_file(&path) {
+                            Ok(m) => musics.push(m),
+                            Err(_) => failed += 1,
                         }
                     }
-                }
-                if musics.is_empty() {
-                    state.toast(if failed > 0 {
-                        format!("未能导入音频（失败 {failed} 个）")
-                    } else {
-                        "未选择可导入的音频文件".into()
-                    });
-                    return;
-                }
-                let n = musics.len();
-                let _ = state.db.add_musics(LIST_DEFAULT, &musics, false);
-                state.bump_settings_ui();
-                // The page wake is dispatched synchronously, so the target
-                // list must be set before goto_page reads it.
-                *state.current_list_id.lock() = LIST_DEFAULT.into();
-                state.goto_page(Page::List);
-                state.toast(format!("已导入 {n} 首到试听列表"));
+                    if musics.is_empty() {
+                        state.toast(if failed > 0 {
+                            format!("未能导入音频（失败 {failed} 个）")
+                        } else {
+                            "未选择可导入的音频文件".into()
+                        });
+                        return;
+                    }
+                    let n = musics.len();
+                    if let Err(error) = state.db.add_musics(LIST_DEFAULT, &musics, false) {
+                        state.toast(format!("导入失败: {error}"));
+                        return;
+                    }
+                    state.bump_settings_ui();
+                    // The page wake is dispatched synchronously, so the target
+                    // list must be set before goto_page reads it.
+                    *state.navigation.current_list_id.lock() = LIST_DEFAULT.into();
+                    state.goto_page(Page::List);
+                    state.toast(format!("已导入 {n} 首到试听列表"));
+                });
             }
             Err(e) => {
                 if !e.matches(gio::IOErrorEnum::Cancelled) {
@@ -4879,19 +5506,25 @@ fn pick_local_files(window: &ApplicationWindow, state: Arc<AppState>) {
 fn pick_local_dir(window: &ApplicationWindow, state: Arc<AppState>) {
     let dialog = FileDialog::new();
     dialog.set_title("导入文件夹");
-    let list_id = state.current_list_id.lock().clone();
-    dialog.select_folder(Some(window), None::<&gio::Cancellable>, move |res| {
-        match res {
+    let list_id = state.navigation.current_list_id.lock().clone();
+    dialog.select_folder(
+        Some(window),
+        None::<&gio::Cancellable>,
+        move |res| match res {
             Ok(file) => {
                 if let Some(path) = file.path() {
-                    let musics = import_local_dir(&path);
-                    let n = musics.len();
-                    if n == 0 {
-                        state.toast("文件夹里没有可识别的音频文件");
-                        return;
-                    }
-                    let _ = state.db.add_musics(&list_id, &musics, false);
-                    state.toast(format!("已导入 {n} 首"));
+                    crate::core::worker::spawn_work(move || {
+                        let musics = import_local_dir(&path);
+                        let n = musics.len();
+                        if n == 0 {
+                            state.toast("文件夹里没有可识别的音频文件");
+                            return;
+                        }
+                        match state.db.add_musics(&list_id, &musics, false) {
+                            Ok(()) => state.toast(format!("已导入 {n} 首")),
+                            Err(error) => state.toast(format!("导入失败: {error}")),
+                        }
+                    });
                 } else {
                     state.toast("无法读取所选文件夹路径");
                 }
@@ -4901,8 +5534,8 @@ fn pick_local_dir(window: &ApplicationWindow, state: Arc<AppState>) {
                     state.toast(format!("打开文件夹失败: {e}"));
                 }
             }
-        }
-    });
+        },
+    );
 }
 
 /// Importing a script boots it, which can take seconds — keep it off the UI thread.
@@ -4917,42 +5550,48 @@ pub(crate) fn import_user_api_async(
         return;
     }
     state.toast(format!("正在从{origin}导入自定义源…"));
+    let failure_state = state.clone();
     let state = state.clone();
-    std::thread::Builder::new()
+    if let Err(error) = std::thread::Builder::new()
         .name("lx-import-api".into())
         .stack_size(crate::core::mem::JS_THREAD_STACK)
         .spawn(move || {
-        match state.sources.import_user_api(&raw, filename.as_deref()) {
-            Ok(info) if info.is_js() => {
-                state.toast(format!("已导入并启用 JS 源 {}", info.name));
+            match state.sources.import_user_api(&raw, filename.as_deref()) {
+                Ok(info) if info.is_js() => {
+                    state.toast(format!("已导入并启用 JS 源 {}", info.name));
+                }
+                Ok(info) => match state.set_custom_source(&info.endpoint) {
+                    Ok(v) => state.toast(format!("已导入源 {} → {v}", info.name)),
+                    Err(e) => state.toast(format!("导入后启用失败: {e}")),
+                },
+                Err(e) => state.toast(format!("导入失败: {e}")),
             }
-            Ok(info) => match state.set_custom_source(&info.endpoint) {
-                Ok(v) => state.toast(format!("已导入源 {} → {v}", info.name)),
-                Err(e) => state.toast(format!("导入后启用失败: {e}")),
-            },
-            Err(e) => state.toast(format!("导入失败: {e}")),
-        }
-        state.bump_source_epoch();
-        state.bump_settings_ui();
-    })
-    .ok();
+            state.bump_source_epoch();
+            state.bump_settings_ui();
+        })
+    {
+        failure_state.toast(format!("无法启动导入任务: {error}"));
+    }
 }
 
 pub(crate) fn activate_user_api_async(state: &Arc<AppState>, id: String) {
     state.toast("正在启动自定义源脚本…");
+    let failure_state = state.clone();
     let state = state.clone();
-    std::thread::Builder::new()
+    if let Err(error) = std::thread::Builder::new()
         .name("lx-activate-api".into())
         .stack_size(crate::core::mem::JS_THREAD_STACK)
         .spawn(move || {
-        match state.sources.activate_user_api(&id) {
-            Ok(()) => state.toast("自定义源脚本已就绪"),
-            Err(e) => state.toast(format!("启动失败: {e}")),
-        }
-        state.bump_source_epoch();
-        state.bump_settings_ui();
-    })
-    .ok();
+            match state.sources.activate_user_api(&id) {
+                Ok(()) => state.toast("自定义源脚本已就绪"),
+                Err(e) => state.toast(format!("启动失败: {e}")),
+            }
+            state.bump_source_epoch();
+            state.bump_settings_ui();
+        })
+    {
+        failure_state.toast(format!("无法启动音源任务: {error}"));
+    }
 }
 
 pub(crate) fn pick_custom_source_file(window: &ApplicationWindow, state: Arc<AppState>) {
@@ -4966,28 +5605,41 @@ pub(crate) fn pick_custom_source_file(window: &ApplicationWindow, state: Arc<App
     let filters = gio::ListStore::new::<gtk::FileFilter>();
     filters.append(&filter);
     dialog.set_filters(Some(&filters));
-    dialog.open(Some(window), None::<&gio::Cancellable>, move |res| {
-        match res {
+    dialog.open(
+        Some(window),
+        None::<&gio::Cancellable>,
+        move |res| match res {
             Ok(file) => {
                 let Some(path) = file.path() else {
                     state.toast("无法读取所选文件路径");
                     return;
                 };
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned());
-                match std::fs::read_to_string(&path) {
-                    Ok(raw) => import_user_api_async(&state, raw, name, "文件"),
-                    Err(e) => state.toast(format!("读取文件失败: {e}")),
-                }
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                crate::core::worker::spawn_work(move || {
+                    use std::io::Read;
+                    let read = (|| -> anyhow::Result<String> {
+                        let mut raw = String::new();
+                        std::fs::File::open(&path)?
+                            .take(2 * 1024 * 1024 + 1)
+                            .read_to_string(&mut raw)?;
+                        if raw.len() > 2 * 1024 * 1024 {
+                            anyhow::bail!("源文件超过 2 MiB");
+                        }
+                        Ok(raw)
+                    })();
+                    match read {
+                        Ok(raw) => import_user_api_async(&state, raw, name, "文件"),
+                        Err(e) => state.toast(format!("读取文件失败: {e}")),
+                    }
+                });
             }
             Err(e) => {
                 if !e.matches(gio::IOErrorEnum::Cancelled) {
                     state.toast(format!("打开文件失败: {e}"));
                 }
             }
-        }
-    });
+        },
+    );
 }
 
 fn show_pact(window: &ApplicationWindow, state: &Arc<AppState>) {
@@ -5008,13 +5660,98 @@ fn show_pact(window: &ApplicationWindow, state: &Arc<AppState>) {
     )));
     let ok = Button::with_label("同意并继续");
     let state = state.clone();
-    let d = dialog.clone();
+    let d = dialog.downgrade();
     ok.connect_clicked(move |_| {
-        state.settings.lock().is_agree_pact = true;
+        state.update_settings(|s| s.is_agree_pact = true);
         state.persist();
-        d.close();
+        if let Some(dialog) = d.upgrade() {
+            dialog.close();
+        }
     });
     box_.append(&ok);
     dialog.set_child(Some(&box_));
     dialog.present();
+}
+
+/// Release UI-owned event subscriptions and callbacks before a new application instance.
+pub fn shutdown() {
+    UI_GENERATION.fetch_add(1, Ordering::Relaxed);
+    bus::clear_handler();
+    PLAYBAR_RUNTIME.with(|slot| slot.borrow_mut().take());
+    let ui = MAIN_UI.with(|slot| slot.borrow_mut().take());
+    if let Some(ui) = ui {
+        if let Some(window) = ui.lyric.borrow_mut().take() {
+            window.destroy();
+        }
+    }
+    PLAYBAR_HOOK.with(|slot| slot.borrow_mut().take());
+    TOGGLE_SRC_APPLY.with(|slot| slot.borrow_mut().take());
+    COVER_APPLY.with(|slot| slot.borrow_mut().take());
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::core::models::{DownloadStatus, Quality};
+
+    #[test]
+    fn completed_download_uses_local_file_and_rejects_invalid_paths() {
+        let path = std::env::temp_dir().join(format!("lx-ui-download-{}", uuid::Uuid::new_v4()));
+        let mut task = DownloadTask {
+            id: "download-test".into(),
+            music: MusicInfo::local(
+                "track".into(),
+                "测试".into(),
+                String::new(),
+                String::new(),
+                "unused.mp3".into(),
+                1000,
+            ),
+            status: DownloadStatus::Completed,
+            status_text: String::new(),
+            downloaded: 3,
+            total: 3,
+            quality: Quality::default(),
+            save_path: path.to_string_lossy().into_owned(),
+        };
+        task.music.file_path = None;
+        assert!(downloaded_music(&task).is_err());
+        std::fs::write(&path, []).unwrap();
+        assert!(downloaded_music(&task).is_err());
+        std::fs::write(&path, b"abc").unwrap();
+        let music = downloaded_music(&task).unwrap();
+        assert_eq!(music.file_path.as_deref(), Some(task.save_path.as_str()));
+        assert_eq!(music.id, task.music.id);
+        task.status = DownloadStatus::Run;
+        assert!(downloaded_music(&task).is_err());
+        std::fs::remove_file(path).unwrap();
+        task.status = DownloadStatus::Completed;
+        task.save_path = std::env::temp_dir().to_string_lossy().into_owned();
+        assert!(downloaded_music(&task).is_err());
+    }
+
+    #[test]
+    fn playbar_runtime_stops_and_joins_its_receiver() {
+        let (stop, stopped) = crossbeam_channel::bounded(1);
+        let (done, finished) = crossbeam_channel::bounded(1);
+        let worker = std::thread::spawn(move || {
+            stopped.recv().unwrap();
+            done.send(()).unwrap();
+        });
+        drop(PlaybarRuntime {
+            stop,
+            worker: Some(worker),
+            progress: Rc::new(RefCell::new(None)),
+        });
+        assert!(finished.try_recv().is_ok());
+    }
+
+    #[test]
+    fn pending_fetch_discards_stale_result() {
+        let generation = Arc::new(AtomicU64::new(2));
+        let pending = Arc::new(SyncMutex::new(Some((1, "old"))));
+        assert!(take_if_current(&pending, &generation).is_none());
+        *pending.lock() = Some((2, "new"));
+        assert_eq!(take_if_current(&pending, &generation), Some("new"));
+    }
 }

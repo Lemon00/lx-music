@@ -1,0 +1,1238 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LX Music GTK — 右侧整个界面悬浮大浮岛效果图（全栏目 1:1）</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    /* 针对 24 英寸 1080p (92 PPI) 与 Windows ClearType (微软雅黑) 深度调优 */
+    * {
+      box-sizing: border-box;
+      user-select: none;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: #D6DCE4;
+    }
+    body {
+      font-family: "Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-synthesis: none;
+      text-rendering: optimizeLegibility;
+      -webkit-font-smoothing: subpixel-antialiased;
+      -moz-osx-font-smoothing: auto;
+      color: #1C1C1E;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 16px 0 32px 0;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* 原生 GPU 硬件合成过渡 (零额外 CPU/内存开销) */
+    .m3-transition {
+      transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1),
+                  color 160ms cubic-bezier(0.2, 0, 0, 1),
+                  border-color 160ms cubic-bezier(0.2, 0, 0, 1),
+                  box-shadow 160ms cubic-bezier(0.2, 0, 0, 1),
+                  transform 160ms cubic-bezier(0.2, 0, 0, 1),
+                  opacity 160ms cubic-bezier(0.2, 0, 0, 1);
+    }
+    svg.icon {
+      width: 15px;
+      height: 15px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.8;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex-shrink: 0;
+    }
+
+    /* 滚动条: 6px 紧凑圆角 */
+    .lx-scroll::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .lx-scroll::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .lx-scroll::-webkit-scrollbar-thumb {
+      background: rgba(71, 85, 105, 0.28);
+      border-radius: 9999px;
+    }
+    .lx-scroll::-webkit-scrollbar-thumb:hover {
+      background: rgba(71, 85, 105, 0.50);
+    }
+
+    /* 窗口底座容器: 1200x800 基准物理视口 */
+    #app-window {
+      width: 1200px;
+      height: 800px;
+      background: var(--theme-bg, #E8EDF3); /* 底座暖灰背景，烘托上层悬浮大卡片 */
+      border-radius: 16px;
+      box-shadow: 0 20px 50px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.08);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      transition: width 250ms cubic-bezier(0.2, 0, 0, 1),
+                  height 250ms cubic-bezier(0.2, 0, 0, 1),
+                  border-radius 200ms ease;
+    }
+    #app-window.is-maximized {
+      width: min(1900px, calc(100vw - 32px));
+      height: min(1010px, calc(100vh - 84px));
+      border-radius: 8px;
+    }
+
+    /* 顶栏: 56px 居中轴布局 */
+    .lx-header {
+      height: 56px;
+      min-height: 56px;
+      background: var(--theme-bg, #E8EDF3);
+      border-bottom: 1px solid var(--theme-border, #DFE4EA);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 18px;
+    }
+
+    /* 主体区: 悬浮双岛架构 */
+    .lx-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      background: var(--theme-bg, #E8EDF3);
+      padding: 10px 12px 12px 12px;
+      gap: 12px;
+      overflow: hidden;
+    }
+
+    /* 左侧边栏: 锁定 200px 悬浮岛 */
+    .lx-sidebar {
+      width: 200px;
+      min-width: 200px;
+      max-width: 200px;
+      height: 100%;
+      background: #F1F5F9;
+      border-radius: 16px;
+      border: 1px solid rgba(223, 228, 234, 0.85);
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.05);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 12px 8px;
+    }
+
+    /* =========================================================================
+       核心焦点：右侧整个界面（.lx-main）的整体悬浮大浮岛效果
+       右侧整个面板作为一整块纯白大卡片，带有大圆角、深景深微阴影，悬浮在底座之上！
+       ========================================================================= */
+    .lx-main {
+      flex: 1;
+      min-width: 0;
+      height: 100%;
+      background: #FFFFFF; /* 纯白高光大卡片 */
+      border-radius: 18px; /* 饱满大圆角胶囊感 */
+      border: 1px solid rgba(223, 228, 234, 0.95);
+      /* 整个右侧界面整体的悬浮效果：深景深立体投影，让右侧整块面板明显浮于底座之上 */
+      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.10), 0 2px 6px rgba(15, 23, 42, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      position: relative;
+      transition: all 200ms cubic-bezier(0.2, 0, 0, 1);
+    }
+
+    /* 底栏: 78px 播放控制条 */
+    .lx-dock {
+      height: 78px;
+      min-height: 78px;
+      max-height: 78px;
+      background: #FFFFFF;
+      border-top: 1px solid var(--theme-border, #DFE4EA);
+      box-shadow: 0 -4px 16px rgba(15, 23, 42, 0.04);
+      display: flex;
+      align-items: center;
+      padding: 0 20px;
+    }
+
+    /* 胶囊分段选择器 */
+    .capsule-segment-bar {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px;
+      border-radius: 9999px;
+      background: #F1F4F8;
+      border: 1px solid #DFE4EA;
+      gap: 2px;
+    }
+    .capsule-segment-item {
+      padding: 5px 13px;
+      border-radius: 9999px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: #475569;
+      cursor: pointer;
+      border: none;
+      background: transparent;
+      outline: none;
+      transition: all 160ms cubic-bezier(0.2, 0, 0, 1);
+    }
+    .capsule-segment-item:hover {
+      color: #1C1C1E;
+      background: rgba(255, 255, 255, 0.7);
+    }
+    .capsule-segment-item.is-active {
+      font-weight: 600;
+      color: var(--theme-primary-dark, #15803D);
+      background: #FFFFFF;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+      transform: translateY(-0.5px);
+    }
+
+    /* 通用胶囊按钮 */
+    .capsule-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 9999px;
+      transition: all 160ms cubic-bezier(0.2, 0, 0, 1);
+      cursor: pointer;
+      outline: none;
+      border: none;
+    }
+    .capsule-btn:hover {
+      transform: translateY(-1px);
+      box-shadow: 0 4px 10px rgba(0, 0, 0, 0.12);
+    }
+    .capsule-btn:active {
+      transform: translateY(0);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
+    }
+
+    /* 内部歌曲行：整齐精致的轻胶囊行 */
+    .song-capsule-row {
+      display: flex;
+      align-items: center;
+      height: 52px;
+      border-radius: 12px;
+      padding: 0 12px;
+      cursor: pointer;
+      border: 1px solid transparent;
+      margin-bottom: 2px;
+      width: 100%;
+      position: relative;
+      transition: all 160ms cubic-bezier(0.2, 0, 0, 1);
+    }
+    .song-capsule-row:hover {
+      background-color: #F8FAFC;
+      border-color: #E2E8F0;
+      transform: translateY(-0.5px);
+    }
+    .song-capsule-row.is-active {
+      background-color: var(--theme-container, #DCFCE7) !important;
+      border-color: rgba(40, 167, 69, 0.35);
+    }
+
+    /* 歌曲行：右侧四钮胶囊悬浮簇（播放 / 收藏 / 极速下载 / 更多） */
+    .action-capsule-cluster {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      height: 32px;
+      padding: 3px;
+      border-radius: 9999px;
+      background: #FFFFFF;
+      border: 1px solid #DFE4EA;
+      box-shadow: 0 2px 4px rgba(15, 23, 42, 0.06);
+      flex-shrink: 0;
+    }
+    .song-capsule-row.is-active .action-capsule-cluster {
+      background: #FFFFFF;
+      border-color: rgba(40, 167, 69, 0.28);
+      box-shadow: 0 2px 4px rgba(40, 167, 69, 0.12);
+    }
+    .action-circle-btn {
+      width: 26px;
+      height: 26px;
+      border-radius: 9999px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      transition: background-color 150ms cubic-bezier(0.2, 0, 0, 1),
+                  color 150ms cubic-bezier(0.2, 0, 0, 1),
+                  transform 150ms cubic-bezier(0.2, 0, 0, 1);
+      cursor: pointer;
+      outline: none;
+      border: none;
+      background: transparent;
+      color: #64748B;
+    }
+    .action-circle-btn:hover {
+      transform: translateY(-0.5px);
+      color: #1C1C1E;
+      background: #F1F4F8;
+    }
+    .action-circle-btn.btn-play {
+      background: #DCFCE7;
+      color: #15803D;
+    }
+    .action-circle-btn.btn-play:hover {
+      background: #28A745;
+      color: #FFFFFF;
+    }
+    .action-circle-btn.btn-fav.is-loved {
+      color: #EF4444;
+      background: #FEE2E2;
+    }
+    .song-capsule-row.is-active .action-circle-btn.btn-play {
+      background: #28A745;
+      color: #FFFFFF;
+    }
+
+    /* 设置页：左侧导轨 + 右侧悬浮卡片 */
+    .setting-rail {
+      width: 172px;
+      min-width: 172px;
+      max-width: 172px;
+      border-radius: 18px;
+      padding: 10px;
+      background: #FFFFFF;
+      border: 1px solid #DFE4EA;
+      box-shadow: 0 2px 4px rgba(15, 23, 42, 0.05);
+      flex-shrink: 0;
+    }
+    .setting-card {
+      border-radius: 18px;
+      padding: 16px 18px;
+      background: #FFFFFF;
+      border: 1px solid #DFE4EA;
+      box-shadow: 0 2px 4px rgba(15, 23, 42, 0.05);
+    }
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      min-height: 44px;
+      padding: 10px 0;
+      border-bottom: 1px solid #F1F4F8;
+    }
+    .setting-row:last-child {
+      border-bottom: none;
+      padding-bottom: 0;
+    }
+    .setting-row:first-of-type {
+      padding-top: 0;
+    }
+    .setting-switch {
+      width: 44px;
+      height: 26px;
+      border-radius: 9999px;
+      display: inline-flex;
+      align-items: center;
+      padding: 3px;
+      cursor: pointer;
+      background: #E2E8F0;
+      transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1);
+      flex-shrink: 0;
+    }
+    .setting-switch.is-on {
+      background: var(--theme-primary, #28A745);
+      justify-content: flex-end;
+    }
+    .setting-switch > span {
+      width: 20px;
+      height: 20px;
+      border-radius: 9999px;
+      background: #FFFFFF;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.18);
+    }
+    .setting-stepper {
+      display: inline-flex;
+      align-items: center;
+      border: 1px solid #DFE4EA;
+      border-radius: 9999px;
+      background: #F8FAFC;
+      padding: 3px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+    }
+    .setting-stepper button {
+      width: 28px;
+      height: 28px;
+      border-radius: 9999px;
+      border: none;
+      background: #FFFFFF;
+      color: #475569;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+    }
+    .setting-stepper button:hover {
+      color: #15803D;
+      background: #DCFCE7;
+    }
+    .setting-theme-chip {
+      border-radius: 14px;
+      padding: 10px;
+      border: 1px solid #DFE4EA;
+      background: #F8FAFC;
+      cursor: pointer;
+      transition: border-color 160ms cubic-bezier(0.2, 0, 0, 1),
+                  background-color 160ms cubic-bezier(0.2, 0, 0, 1),
+                  box-shadow 160ms cubic-bezier(0.2, 0, 0, 1);
+    }
+    .setting-theme-chip:hover {
+      background: #FFFFFF;
+      border-color: #CBD5E1;
+      box-shadow: 0 2px 4px rgba(15, 23, 42, 0.05);
+    }
+    .setting-theme-chip.is-active {
+      background: #DCFCE7;
+      border-color: rgba(40, 167, 69, 0.45);
+      box-shadow: 0 2px 4px rgba(40, 167, 69, 0.12);
+    }
+
+    /* 侧边栏导航项 */
+    .sidebar-nav-item {
+      width: 100%;
+      height: 38px;
+      border-radius: 9999px;
+      display: flex;
+      align-items: center;
+      padding: 0 14px;
+      font-size: 13.5px;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: all 160ms cubic-bezier(0.2, 0, 0, 1);
+    }
+    .sidebar-nav-item:hover {
+      background-color: #FFFFFF;
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
+      transform: translateY(-0.5px);
+    }
+    .sidebar-nav-item.is-active {
+      background-color: var(--theme-container, #DCFCE7);
+      color: var(--theme-primary-dark, #15803D);
+      border-color: rgba(40, 167, 69, 0.3);
+      box-shadow: 0 2px 8px rgba(40, 167, 69, 0.15);
+      font-weight: 700;
+    }
+
+    /* 导轨胶囊项 */
+    .rail-item {
+      width: 100%;
+      text-align: left;
+      padding: 9px 14px;
+      border-radius: 9999px;
+      font-size: 13px;
+      font-weight: 500;
+      color: #475569;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: all 160ms cubic-bezier(0.2, 0, 0, 1);
+    }
+    .rail-item:hover {
+      background-color: #FFFFFF;
+      color: #1C1C1E;
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
+    }
+    .rail-item.is-active {
+      background-color: var(--theme-container, #DCFCE7);
+      color: var(--theme-primary-dark, #15803D);
+      border-color: rgba(40, 167, 69, 0.3);
+      box-shadow: 0 2px 8px rgba(40, 167, 69, 0.15);
+      font-weight: 700;
+    }
+
+    /* 歌单网格卡片 */
+    .playlist-card {
+      position: relative;
+      border-radius: 16px;
+      padding: 10px;
+      background: #F8FAFC;
+      border: 1px solid #DFE4EA;
+      cursor: pointer;
+      transition: all 200ms cubic-bezier(0.2, 0, 0, 1);
+    }
+    .playlist-card:hover {
+      transform: translateY(-2px);
+      background: #FFFFFF;
+      box-shadow: 0 8px 20px rgba(15, 23, 42, 0.08);
+      border-color: rgba(40, 167, 69, 0.4);
+    }
+  </style>
+</head>
+<body>
+
+  <!-- =========================================================================
+       顶部控制与说明条
+       ========================================================================= -->
+  <div id="top-spec-bar" class="w-[1200px] mb-3 flex items-center justify-between bg-white border border-[#DFE4EA] rounded-2xl px-4 py-2.5 shadow-xs m3-transition">
+    <div class="flex items-center gap-3">
+      <div class="flex items-center gap-2">
+        <span class="w-3 h-3 rounded-full bg-[#28A745]"></span>
+        <span class="text-[14px] font-bold text-[#1C1C1E]">字号上调 · 歌曲四钮胶囊簇 · 设置页悬浮卡片</span>
+      </div>
+      <span class="text-[11.5px] px-2.5 py-0.5 rounded-full bg-[#DCFCE7] text-[#15803D] font-bold">预览确认后落地 GTK</span>
+      <span class="text-[12.5px] text-[#64748B]">正文约 14.5px · 操作钮统一胶囊悬浮 · 零额外 CPU</span>
+    </div>
+
+    <!-- 导航与主题 -->
+    <div class="flex items-center gap-2">
+      <div id="quick-page-tabs" class="capsule-segment-bar"></div>
+
+      <!-- 8 套主题切换 -->
+      <div class="relative group">
+        <button class="px-3 py-1 rounded-full text-[12px] font-semibold border border-[#DFE4EA] text-[#475569] hover:text-[#1C1C1E] bg-[#F8FAFC] flex items-center gap-1.5 m3-transition">
+          <span class="w-3 h-3 rounded-full" style="background: var(--theme-primary, #28A745);"></span>
+          <span id="current-theme-name">苍岭绿</span>
+          <span class="text-[10px]">▾</span>
+        </button>
+        <div class="absolute right-0 top-full mt-1.5 w-48 bg-white border border-[#DFE4EA] rounded-xl shadow-lg p-1.5 hidden group-hover:block z-50 space-y-1">
+          <div class="text-[11px] font-bold text-[#64748B] px-2 py-1">预设主题切换 (8 套)</div>
+          <div id="theme-dropdown-list"></div>
+        </div>
+      </div>
+
+      <!-- 最大化切换 -->
+      <button id="btn-toggle-max" onclick="toggleMaximize()" class="px-3.5 py-1 rounded-full text-[12px] font-semibold bg-[#28A745] text-white hover:bg-[#15803D] m3-transition flex items-center gap-1.5 shadow-xs">
+        <svg class="icon" style="width:12px; height:12px; stroke-width:2.2;" viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+        <span>最大化演示</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- =========================================================================
+       主视口应用窗口：1200x800 GTK 物理视口
+       ========================================================================= -->
+  <div id="app-window">
+    
+    <!-- 1. 顶栏 (lx-header: 高 56px, 居中轴布局) -->
+    <header class="lx-header">
+      <!-- 左侧: 三色红绿灯 + 标题 + 徽章 -->
+      <div class="flex items-center" style="width: 320px;">
+        <div class="flex items-center gap-2">
+          <span class="w-3 h-3 rounded-full border border-black/10 inline-block cursor-pointer hover:opacity-80 m3-transition" style="background:#ff5f56;" title="关闭"></span>
+          <span class="w-3 h-3 rounded-full border border-black/10 inline-block cursor-pointer hover:opacity-80 m3-transition" style="background:#ffbd2e;" title="最小化"></span>
+          <span onclick="toggleMaximize()" class="w-3 h-3 rounded-full border border-black/10 inline-block cursor-pointer hover:opacity-80 m3-transition" style="background:#27c93f;" title="最大化 / 还原"></span>
+        </div>
+        <span class="text-[15px] font-bold tracking-tight text-[#1C1C1E] ml-6 leading-none">LX Music</span>
+        <span class="text-[11px] font-bold px-2.5 py-0.5 rounded-full ml-3 leading-none shadow-2xs border" style="background:var(--theme-container, #DCFCE7); color:var(--theme-primary-dark, #15803D); border-color:rgba(40,167,69,0.2);">GTK4 · M3E</span>
+      </div>
+
+      <!-- 中间: 460px 居中悬浮搜索胶囊 -->
+      <div class="flex-1 flex justify-center max-w-[460px]">
+        <div class="w-full h-[36px] rounded-full flex items-center px-3.5 border m3-transition bg-white" style="border-color:var(--theme-border, #DFE4EA); box-shadow: 0 2px 6px rgba(15,23,42,0.06), inset 0 1px 1px rgba(0,0,0,0.02);">
+          <svg class="icon text-[#475569] opacity-70" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+          <input id="search-input" type="text" placeholder="搜索歌曲、歌手、歌单或专辑..." value="周杰伦" class="w-full bg-transparent border-none outline-none text-[13px] px-2.5 text-[#1C1C1E] placeholder:text-[#64748B]" />
+          <button onclick="document.getElementById('search-input').value=''" class="w-4 h-4 rounded-full flex items-center justify-center text-[10px] text-[#64748B] hover:text-[#1C1C1E] bg-[#E2E8F0] m3-transition">✕</button>
+        </div>
+      </div>
+
+      <!-- 右侧: 工具胶囊按钮组 -->
+      <div class="flex items-center justify-end gap-2" style="width: 320px;">
+        <button class="capsule-btn w-8 h-8 border text-[#475569] hover:text-[#15803D] hover:bg-white shadow-2xs" style="border-color:var(--theme-border, #DFE4EA); background:#FFFFFF;" title="刷新当前内容">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        </button>
+        <button class="capsule-btn w-8 h-8 border text-[#475569] hover:text-[#15803D] hover:bg-white shadow-2xs" style="border-color:var(--theme-border, #DFE4EA); background:#FFFFFF;" title="本地导入与系统信息">
+          <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M20 21a8 8 0 0 0-16 0"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- 2. 主体区: 悬浮双岛 (左侧边栏 200px 悬浮岛 + 右侧整个界面整体大悬浮岛) -->
+    <div class="lx-body">
+      <!-- 左侧边栏: 锁定 200px 盒模型 -->
+      <aside class="lx-sidebar">
+        <div class="space-y-1">
+          <div class="text-[11px] font-bold px-3 pt-1 pb-1 tracking-wider text-[#64748B]">发现</div>
+          <button data-page="search" class="sidebar-nav-item">
+            <span class="nav-dot w-2 h-2 rounded-full mr-2.5 bg-[#28A745] shrink-0"></span>
+            <span class="nav-label">搜索音乐</span>
+          </button>
+          <button data-page="songlist" class="sidebar-nav-item">
+            <span class="nav-dot w-2 h-2 rounded-full mr-2.5 bg-transparent shrink-0"></span>
+            <span class="nav-label">歌单精选</span>
+          </button>
+          <button data-page="board" class="sidebar-nav-item">
+            <span class="nav-dot w-2 h-2 rounded-full mr-2.5 bg-transparent shrink-0"></span>
+            <span class="nav-label">巅峰榜单</span>
+          </button>
+
+          <div class="mx-2 my-1.5 border-t border-[#DFE4EA]"></div>
+
+          <div class="text-[11px] font-bold px-3 pt-1 pb-1 tracking-wider text-[#64748B]">我的音乐</div>
+          <button data-page="list" class="sidebar-nav-item">
+            <span class="nav-dot w-2 h-2 rounded-full mr-2.5 bg-transparent shrink-0"></span>
+            <span class="nav-label">我喜欢</span>
+          </button>
+          <button data-page="download" class="sidebar-nav-item justify-between">
+            <div class="flex items-center">
+              <span class="nav-dot w-2 h-2 rounded-full mr-2.5 bg-transparent shrink-0"></span>
+              <span class="nav-label">下载管理</span>
+            </div>
+            <span class="text-[11px] font-bold px-2 py-0.5 rounded-full tabular-nums leading-none" style="background:var(--theme-container, #DCFCE7); color:var(--theme-primary-dark, #15803D);">12</span>
+          </button>
+
+          <div class="mx-2 my-1.5 border-t border-[#DFE4EA]"></div>
+
+          <div class="text-[11px] font-bold px-3 pt-1 pb-1 tracking-wider text-[#64748B]">系统</div>
+          <button data-page="setting" class="sidebar-nav-item">
+            <span class="nav-dot w-2 h-2 rounded-full mr-2.5 bg-transparent shrink-0"></span>
+            <span class="nav-label">偏好设置</span>
+          </button>
+        </div>
+
+        <div class="p-2.5 rounded-2xl flex items-center gap-2.5 border m3-transition hover:shadow-xs" style="background: #FFFFFF; border-color:var(--theme-border, #DFE4EA); box-shadow: 0 2px 6px rgba(15,23,42,0.04);">
+          <span class="w-2.5 h-2.5 rounded-full shrink-0 shadow-2xs" style="background:var(--theme-primary, #28A745);"></span>
+          <div class="min-w-0">
+            <div class="text-[12px] font-bold text-[#1C1C1E] truncate leading-tight">高解析引擎就绪</div>
+            <div class="text-[11px] font-medium text-[#64748B] truncate mt-0.5 leading-tight">FLAC · 24bit/96kHz</div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- =====================================================================
+           右侧整个大界面：作为一个整体呈现大悬浮卡片效果 (.lx-main)
+           净宽 ≥ 930px，四周留白与底座形成鲜明的高低落差与立体投影
+           ===================================================================== -->
+      <main class="lx-main">
+        <div id="page-viewport" class="w-full h-full p-4 lx-scroll overflow-y-auto overflow-x-hidden"></div>
+      </main>
+    </div>
+
+    <!-- 3. 底栏播放条 (78px 高) -->
+    <footer class="lx-dock">
+      <!-- 正在播放封面 + 歌名/歌手 (260px) -->
+      <div class="flex items-center gap-3 w-[260px] shrink-0">
+        <div id="dock-cover" class="w-12 h-12 rounded-2xl shrink-0 flex items-center justify-center text-white border border-black/5" style="background: linear-gradient(135deg, var(--theme-primary, #28A745), var(--theme-primary-dark, #15803D)); box-shadow: 0 4px 10px rgba(40,167,69,0.22);">
+          <svg class="icon" style="width:20px; height:20px;" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+        </div>
+        <div class="min-w-0 flex-1">
+          <div class="flex items-center gap-1.5">
+            <span id="dock-title" class="text-[14.5px] font-bold text-[#1C1C1E] truncate leading-tight">晴天</span>
+            <span class="text-[11px] font-bold px-2 py-0.5 rounded-full leading-none shrink-0" style="background:var(--theme-container, #DCFCE7); color:var(--theme-primary-dark, #15803D);">FLAC</span>
+          </div>
+          <div id="dock-artist" class="text-[13px] text-[#64748B] truncate mt-1 leading-tight font-medium">周杰伦 · 叶惠美</div>
+        </div>
+      </div>
+
+      <!-- 控制播放组 -->
+      <div class="flex items-center gap-2 mx-3 shrink-0">
+        <button class="capsule-btn w-7 h-7 text-[#475569] hover:text-[#15803D] hover:bg-slate-100" title="上一曲">
+          <svg class="icon" style="width:14px; height:14px;" viewBox="0 0 24 24"><polygon points="19 20 9 12 19 4 19 20" fill="currentColor" stroke="none"/><line x1="5" y1="19" x2="5" y2="5"/></svg>
+        </button>
+        
+        <button id="dock-play-btn" onclick="togglePlay()" class="capsule-btn w-10 h-10 text-white" style="background:var(--theme-primary, #28A745); box-shadow: 0 4px 12px rgba(40,167,69,0.35);" title="播放/暂停">
+          <svg id="dock-play-icon" class="icon" style="width:16px; height:16px; fill:currentColor; stroke:none;" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+        </button>
+
+        <button class="capsule-btn w-7 h-7 text-[#475569] hover:text-[#15803D] hover:bg-slate-100" title="下一曲">
+          <svg class="icon" style="width:14px; height:14px;" viewBox="0 0 24 24"><polygon points="5 4 15 12 5 20 5 4" fill="currentColor" stroke="none"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+        </button>
+      </div>
+
+      <!-- 进度条 -->
+      <div class="flex-1 flex items-center gap-3 px-3 min-w-[200px]">
+        <span class="text-[12px] font-medium text-[#64748B] tabular-nums">01:24</span>
+        <div class="flex-1 h-1.5 rounded-full bg-[#DFE4EA] relative cursor-pointer group">
+          <div class="h-full rounded-full relative" style="width: 32%; background:var(--theme-primary, #28A745);">
+            <span class="w-3.5 h-3.5 rounded-full bg-white border-2 absolute -right-1.5 -top-[4px] opacity-0 group-hover:opacity-100 shadow-sm m3-transition" style="border-color:var(--theme-primary, #28A745);"></span>
+          </div>
+        </div>
+        <span id="dock-dur" class="text-[12px] font-medium text-[#64748B] tabular-nums">04:29</span>
+      </div>
+
+      <!-- 右侧工具 -->
+      <div class="flex items-center gap-1.5 shrink-0 pl-2">
+        <button id="dock-fav-btn" onclick="toggleDockLove()" class="capsule-btn w-7 h-7 text-[#EF4444] hover:bg-[#E4E9EF]" title="收藏单曲">
+          <span id="dock-fav-heart" class="text-[14px]">♥</span>
+        </button>
+        <button class="capsule-btn w-7 h-7 text-[#475569] hover:text-[#15803D] hover:bg-[#E4E9EF]" title="播放模式">
+          <svg class="icon" style="width:14px; height:14px;" viewBox="0 0 24 24"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+        </button>
+        <button class="capsule-btn w-7 h-7 text-[#475569] hover:text-[#15803D] hover:bg-[#E4E9EF]" title="音量调节">
+          <svg class="icon" style="width:14px; height:14px;" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+        </button>
+        <button class="capsule-btn w-7 h-7 text-[#475569] hover:text-[#15803D] hover:bg-[#E4E9EF]" title="换源匹配">
+          <svg class="icon" style="width:14px; height:14px;" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+        </button>
+        <button class="capsule-btn w-7 h-7 text-[#475569] hover:text-[#15803D] hover:bg-[#E4E9EF]" title="桌面歌词">
+          <svg class="icon" style="width:14px; height:14px;" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+        </button>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    const THEMES = [
+      { id: 'ios_alpine_light', name: '苍岭绿 (浅色)', primary: '#28A745', primaryDark: '#15803D', container: '#DCFCE7', bg: '#E8EDF3', card: '#FFFFFF', sidebar: '#F1F5F9', border: '#DFE4EA' },
+      { id: 'ios_alpine_dark', name: '苍岭绿 (深色)', primary: '#30D158', primaryDark: '#22C55E', container: '#1C2E22', bg: '#101012', card: '#1C1C1E', sidebar: '#161618', border: '#2C2C2E' },
+      { id: 'blue', name: '晴空湛蓝', primary: '#007AFF', primaryDark: '#0369A1', container: '#E5F2FF', bg: '#E8EDF3', card: '#FFFFFF', sidebar: '#F1F5F9', border: '#DFE4EA' },
+      { id: 'orange', name: '暮色落日', primary: '#F59E0B', primaryDark: '#D97706', container: '#FEF3C7', bg: '#E8EDF3', card: '#FFFFFF', sidebar: '#F1F5F9', border: '#DFE4EA' },
+      { id: 'purple', name: '星河鸢尾', primary: '#8B5CF6', primaryDark: '#6D28D9', container: '#EDE9FE', bg: '#E8EDF3', card: '#FFFFFF', sidebar: '#F1F5F9', border: '#DFE4EA' },
+      { id: 'pink', name: '浅樱珊瑚', primary: '#F43F5E', primaryDark: '#BE123C', container: '#FFE4E6', bg: '#E8EDF3', card: '#FFFFFF', sidebar: '#F1F5F9', border: '#DFE4EA' },
+      { id: 'canghai', name: '沧海碧澜', primary: '#0D9488', primaryDark: '#0F766E', container: '#CCFBF1', bg: '#E8EDF3', card: '#FFFFFF', sidebar: '#F1F5F9', border: '#DFE4EA' },
+      { id: 'ink_night', name: '墨夜金粟 (深色)', primary: '#F59E0B', primaryDark: '#FBBF24', container: '#2A2215', bg: '#101012', card: '#1C1C1E', sidebar: '#161618', border: '#2C2C2E' },
+    ];
+
+    let currentTheme = THEMES[0];
+
+    const PAGES = [
+      { id: 'search', name: '搜索音乐' },
+      { id: 'songlist', name: '歌单精选' },
+      { id: 'board', name: '巅峰榜单' },
+      { id: 'list', name: '我喜欢' },
+      { id: 'download', name: '下载管理' },
+      { id: 'setting', name: '偏好设置' },
+    ];
+
+    const SONGS = [
+      { idx: '01', title: '晴天', artist: '周杰伦', album: '叶惠美', badge: 'SQ', dur: '04:29', loved: true },
+      { idx: '02', title: '稻香', artist: '周杰伦', album: '魔杰座', badge: 'FLAC', dur: '03:43', loved: false },
+      { idx: '03', title: '七里香', artist: '周杰伦', album: '七里香', badge: 'SQ', dur: '04:59', loved: false },
+      { idx: '04', title: '夜曲', artist: '周杰伦', album: '十一月的萧邦', badge: 'FLAC', dur: '03:46', loved: true },
+      { idx: '05', title: '青花瓷', artist: '周杰伦', album: '我很忙', badge: 'SQ', dur: '03:59', loved: false },
+      { idx: '06', title: '告白气球', artist: '周杰伦', album: '周杰伦的床边故事', badge: 'FLAC', dur: '03:35', loved: false },
+      { idx: '07', title: '枫', artist: '周杰伦', album: '十一月的萧邦', badge: 'FLAC', dur: '04:37', loved: false },
+      { idx: '08', title: '一路向北', artist: '周杰伦', album: 'J III MP3', badge: 'SQ', dur: '04:54', loved: true },
+    ];
+
+    const PLAYLISTS = [
+      { id: 'pl-1', name: '华语经典怀旧金曲精选 · 岁月回响', author: '官方精选', tracks: '45 首', plays: '128.5万', tag: '华语', desc: '收录周杰伦、陈奕迅、孙燕姿等黄金一代经典之作，每一首都藏着一段关于青春的独家记忆。', c1: '#15803D', c2: '#0F766E' },
+      { id: 'pl-2', name: '深夜安静纯音乐 · 伴你安然入眠', author: '治愈电台', tracks: '38 首', plays: '92.1万', tag: '治愈', desc: '极简钢琴与温暖大提琴交织，滤掉白日的喧嚣，在每一个静谧长夜给你最温柔的陪伴。', c1: '#0D9488', c2: '#134E4A' },
+      { id: 'pl-3', name: '沉浸代码心流 · 高能电子脉冲节奏', author: 'Geek Beats', tracks: '50 首', plays: '210.4万', tag: '电子', desc: '精选 Cyberpunk Synthwave 与低频节奏，为深度专注编码与思考注入无尽灵感与能量。', c1: '#2563EB', c2: '#1D4ED8' },
+      { id: 'pl-4', name: '午后惬意爵士与独立民谣慢生活', author: '日光漫步', tracks: '32 首', plays: '64.8万', tag: '民谣', desc: '暖阳透过窗棂洒在桌前，一杯咖啡与松弛小调，让时光在轻快吉他声中慢慢流淌。', c1: '#D97706', c2: '#B45309' },
+      { id: 'pl-5', name: '流行热歌狂欢节 · 循环洗脑百听不厌', author: 'Billboard Top', tracks: '60 首', plays: '345.9万', tag: '流行', desc: '实时搜罗全网爆款热单与各大音乐平台飙升金曲，带你一键掌握流行乐坛最新脉动。', c1: '#7C3AED', c2: '#6D28D9' },
+      { id: 'pl-6', name: '重燃摇滚之魂 · 震撼热血现场精选', author: 'Live Nation', tracks: '42 首', plays: '88.3万', tag: '摇滚', desc: '激荡狂暴的失真吉他与直击心房的强劲底鼓，随时随地释放内心压抑已久的荷尔蒙。', c1: '#DC2626', c2: '#991B1B' },
+    ];
+
+    let activePage = 'search';
+    let playingIndex = 0;
+    let isPlaying = true;
+    let isDockLoved = true;
+    let isMaximized = false;
+    let activeSonglistDetail = null;
+    let activeSonglistTag = '全部';
+    let activeBoardIndex = 0;
+    let activeLikeIndex = 0;
+
+    function applyTheme(theme) {
+      currentTheme = theme;
+      document.getElementById('current-theme-name').textContent = theme.name.split(' ')[0];
+      const root = document.documentElement;
+      root.style.setProperty('--theme-primary', theme.primary);
+      root.style.setProperty('--theme-primary-dark', theme.primaryDark);
+      root.style.setProperty('--theme-container', theme.container);
+      root.style.setProperty('--theme-bg', theme.bg);
+      root.style.setProperty('--theme-card', theme.card);
+      root.style.setProperty('--theme-sidebar', theme.sidebar);
+      root.style.setProperty('--theme-border', theme.border);
+      updateView();
+    }
+
+    function toggleMaximize() {
+      isMaximized = !isMaximized;
+      const win = document.getElementById('app-window');
+      const bar = document.getElementById('top-spec-bar');
+      const btn = document.getElementById('btn-toggle-max');
+      if (isMaximized) {
+        win.classList.add('is-maximized');
+        bar.style.width = 'min(1900px, calc(100vw - 32px))';
+        btn.innerHTML = `<svg class="icon" style="width:12px; height:12px; stroke-width:2.2;" viewBox="0 0 24 24"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7"/></svg><span>还原窗口 (1200×800)</span>`;
+      } else {
+        win.classList.remove('is-maximized');
+        bar.style.width = '1200px';
+        btn.innerHTML = `<svg class="icon" style="width:12px; height:12px; stroke-width:2.2;" viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg><span>最大化演示</span>`;
+      }
+    }
+
+    function togglePlay() {
+      isPlaying = !isPlaying;
+      const icon = document.getElementById('dock-play-icon');
+      if (isPlaying) {
+        icon.innerHTML = '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>';
+      } else {
+        icon.innerHTML = '<polygon points="6 4 20 12 6 20 6 4"/>';
+      }
+    }
+
+    function toggleDockLove() {
+      isDockLoved = !isDockLoved;
+      const heart = document.getElementById('dock-fav-heart');
+      heart.textContent = isDockLoved ? '♥' : '♡';
+      heart.style.color = isDockLoved ? '#EF4444' : '#64748B';
+    }
+
+    function selectSong(i) {
+      playingIndex = i;
+      const s = SONGS[i];
+      document.getElementById('dock-title').textContent = s.title;
+      document.getElementById('dock-artist').textContent = `${s.artist} · ${s.album}`;
+      document.getElementById('dock-dur').textContent = s.dur;
+      updateView();
+    }
+
+    function openSonglistDetail(id) {
+      activeSonglistDetail = PLAYLISTS.find(p => p.id === id) || PLAYLISTS[0];
+      updateView();
+    }
+
+    function closeSonglistDetail() {
+      activeSonglistDetail = null;
+      updateView();
+    }
+
+    function renderMusicTable(mode = 'wide') {
+      const hasAlbum = mode === 'wide';
+
+      return `
+        <!-- 表头 -->
+        <div class="flex items-center text-[12.5px] font-semibold text-[#64748B] px-3 py-2 rounded-lg bg-[#F8FAFC] mb-1.5 w-full border-b border-[#F1F4F8]">
+          <div class="w-[40px] text-center shrink-0">#</div>
+          <div class="flex-1 min-w-[180px] pl-2">歌曲名称</div>
+          <div class="${hasAlbum ? 'w-[150px]' : 'w-[160px]'} shrink-0">歌手</div>
+          ${hasAlbum ? '<div class="w-[160px] shrink-0">专辑</div>' : ''}
+          <div class="w-[64px] text-right pr-3 shrink-0">时长</div>
+          <div class="w-[148px] text-right pr-1 shrink-0">快捷操作</div>
+        </div>
+
+        <div class="space-y-0.5 w-full">
+          ${SONGS.map((s, i) => {
+            const isCur = i === playingIndex;
+            return `
+              <div onclick="selectSong(${i})" class="song-capsule-row group ${isCur ? 'is-active' : ''} w-full">
+                <div class="w-[40px] text-center shrink-0 text-[13.5px] tabular-nums font-semibold flex items-center justify-center" style="color: ${isCur ? 'var(--theme-primary-dark, #15803D)' : (mode === 'board' && i < 3 ? '#D97706' : '#64748B')};">
+                  ${isCur 
+                    ? '<span class="w-2.5 h-2.5 rounded-full shrink-0 shadow-2xs" style="background:var(--theme-primary, #28A745);"></span>' 
+                    : `<span class="group-hover:hidden">${mode === 'playlist' ? '<span class="text-rose-500 font-bold text-[14px]">♥</span>' : s.idx}</span>
+                       <span class="hidden group-hover:inline text-[13px] leading-none" style="color:var(--theme-primary, #28A745);">▶</span>`
+                  }
+                </div>
+
+                <div class="flex-1 min-w-[180px] flex items-center gap-2 min-w-0 pl-1 pr-2">
+                  <span class="text-[14.5px] font-bold truncate" style="color: ${isCur ? 'var(--theme-primary-dark, #15803D)' : '#1C1C1E'};">${s.title}</span>
+                  ${isCur ? '<span class="w-1.5 h-1.5 rounded-full shrink-0" style="background:var(--theme-primary, #28A745);"></span>' : ''}
+                  <span class="text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 leading-none shadow-2xs border" style="background:${isCur ? '#FFFFFF' : 'var(--theme-container, #DCFCE7)'}; color:var(--theme-primary-dark, #15803D); border-color:rgba(40,167,69,0.25);">${s.badge}</span>
+                </div>
+
+                <div class="${hasAlbum ? 'w-[150px]' : 'w-[160px]'} shrink-0 text-[13.5px] font-medium text-[#475569] truncate">${s.artist}</div>
+
+                ${hasAlbum ? `<div class="w-[160px] shrink-0 text-[13.5px] font-medium text-[#475569] truncate">${s.album}</div>` : ''}
+
+                <div class="w-[64px] shrink-0 text-right pr-3 text-[13.5px] font-medium text-[#64748B] tabular-nums">${s.dur}</div>
+
+                <div class="w-[148px] shrink-0 flex items-center justify-end">
+                  <div class="action-capsule-cluster">
+                    <button onclick="event.stopPropagation(); selectSong(${i});" class="action-circle-btn btn-play" title="立即播放">
+                      <svg class="icon" style="width:12px; height:12px; fill:currentColor; stroke:none;" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                    </button>
+                    <button onclick="event.stopPropagation(); SONGS[${i}].loved = !SONGS[${i}].loved; updateView();" class="action-circle-btn btn-fav ${s.loved ? 'is-loved' : ''}" title="收藏">
+                      <span class="text-[13px] leading-none">${s.loved ? '♥' : '♡'}</span>
+                    </button>
+                    <button onclick="event.stopPropagation();" class="action-circle-btn" title="极速下载">
+                      <svg class="icon" style="width:13px; height:13px;" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+                    </button>
+                    <button onclick="event.stopPropagation();" class="action-circle-btn" title="更多选项">
+                      <svg class="icon" style="width:13px; height:13px;" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `;
+    }
+
+    function renderPageContent() {
+      const viewport = document.getElementById('page-viewport');
+
+      if (activePage === 'search') {
+        viewport.innerHTML = `
+          <div class="flex items-center justify-between mb-3 pb-2.5 border-b border-[#F1F4F8]">
+            <div class="flex items-baseline gap-3">
+              <h1 class="text-[18px] font-bold tracking-tight text-[#1C1C1E]">搜索音乐</h1>
+              <span class="text-[13px] font-medium text-[#64748B]">找到 128 首单曲 · 聚合全网音源</span>
+            </div>
+
+            <div class="flex items-center gap-2.5">
+              <div class="capsule-segment-bar">
+                <button class="capsule-segment-item is-active">单曲</button>
+                <button class="capsule-segment-item">歌单</button>
+              </div>
+              <div class="capsule-segment-bar">
+                <button class="capsule-segment-item is-active">聚合搜索</button>
+                <button class="capsule-segment-item">酷我音乐</button>
+                <button class="capsule-segment-item">酷狗音乐</button>
+                <button class="capsule-segment-item">网易云</button>
+                <button class="capsule-segment-item">更多 ▾</button>
+              </div>
+            </div>
+          </div>
+          ${renderMusicTable('wide')}
+        `;
+      } else if (activePage === 'songlist') {
+        if (activeSonglistDetail) {
+          const pl = activeSonglistDetail;
+          viewport.innerHTML = `
+            <div>
+              <div class="flex items-center justify-between mb-3.5 pb-2.5 border-b border-[#F1F4F8]">
+                <button onclick="closeSonglistDetail()" class="capsule-btn flex items-center gap-1.5 px-3.5 py-1.5 text-[12.5px] font-semibold text-[#15803D] bg-[#DCFCE7] border border-[#bbf7d0] hover:bg-[#28A745] hover:text-white shadow-xs">
+                  <svg class="icon" style="width:14px; height:14px;" viewBox="0 0 24 24"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+                  <span>← 返回</span>
+                </button>
+                <div class="text-[12px] text-[#64748B] font-medium">来源：聚合音源库 · ${pl.tag}</div>
+              </div>
+
+              <div class="rounded-2xl p-4 mb-4 border border-[#DFE4EA] bg-[#F8FAFC] flex gap-5 items-center">
+                <div class="relative w-[130px] h-[120px] shrink-0">
+                  <div class="relative w-[120px] h-[120px] rounded-2xl flex items-center justify-center text-white" style="background: linear-gradient(135deg, ${pl.c1}, ${pl.c2}); box-shadow: 0 4px 12px rgba(0,0,0,0.15);">
+                    <svg class="icon" style="width:44px; height:44px;" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+                  </div>
+                </div>
+
+                <div class="flex-1 min-w-0">
+                  <div class="flex items-center gap-2 mb-1.5">
+                    <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-[#DCFCE7] text-[#15803D]">精品精选</span>
+                    <span class="text-[12px] text-[#64748B] font-medium">创建者：${pl.author} · 播放量 ${pl.plays}</span>
+                  </div>
+                  <h1 class="text-[18px] font-bold text-[#1C1C1E] tracking-tight leading-tight">${pl.name}</h1>
+                  <p class="text-[12px] text-[#475569] mt-1.5 line-clamp-2 leading-relaxed">${pl.desc}</p>
+                  
+                  <div class="flex items-center gap-2.5 mt-3">
+                    <button class="capsule-btn px-4 py-1.5 text-[12.5px] font-bold text-white shadow-xs" style="background:var(--theme-primary, #28A745);">
+                      ▶ 播放全部 (45)
+                    </button>
+                    <button class="capsule-btn px-3.5 py-1.5 text-[12px] font-semibold border border-[#DFE4EA] text-[#334155] bg-white hover:bg-slate-50">
+                      ♥ 收藏歌单
+                    </button>
+                    <button class="capsule-btn px-3.5 py-1.5 text-[12px] font-semibold border border-[#DFE4EA] text-[#334155] bg-white hover:bg-slate-50">
+                      ↓ 批量下载
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              ${renderMusicTable('wide')}
+            </div>
+          `;
+        } else {
+          viewport.innerHTML = `
+            <div class="flex items-center justify-between mb-3 pb-2.5 border-b border-[#F1F4F8]">
+              <div class="flex items-baseline gap-3">
+                <h1 class="text-[17px] font-bold tracking-tight text-[#1C1C1E]">歌单精选</h1>
+                <span class="text-[12px] font-medium text-[#64748B]">全网精选优质歌单 · 每日精选更新</span>
+              </div>
+              
+              <div class="capsule-segment-bar">
+                ${['全部', '华语', '流行', '摇滚', '民谣', '电子', '治愈'].map(t => `
+                  <button onclick="activeSonglistTag='${t}'; updateView();" class="capsule-segment-item ${activeSonglistTag === t ? 'is-active' : ''}">${t}</button>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="grid grid-cols-3 gap-3.5">
+              ${PLAYLISTS.map(p => `
+                <div onclick="openSonglistDetail('${p.id}')" class="playlist-card group">
+                  <div class="relative h-[136px] rounded-xl flex items-center justify-center text-white mb-2 overflow-hidden" style="background: linear-gradient(135deg, ${p.c1}, ${p.c2});">
+                    <svg class="icon opacity-30" style="width:60px; height:60px;" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+                    <div class="absolute top-2 left-2 px-2 py-0.5 rounded-full text-[10px] font-bold bg-black/30 text-white">
+                      ${p.tag}
+                    </div>
+                    <div class="absolute top-2 right-2 px-2 py-0.5 rounded-full text-[10px] font-medium bg-black/30 text-white flex items-center gap-1">
+                      <span>▶</span>
+                      <span>${p.plays}</span>
+                    </div>
+                  </div>
+                  <div class="text-[13.5px] font-bold text-[#1C1C1E] truncate group-hover:text-[#15803D] m3-transition">${p.name}</div>
+                  <div class="text-[12px] text-[#64748B] mt-0.5 line-clamp-1 font-medium">${p.desc}</div>
+                </div>
+              `).join('')}
+            </div>
+          `;
+        }
+      } else if (activePage === 'board') {
+        const BOARDS = ['热歌榜', '新歌榜', '飙升榜', '怀旧金曲', '欧美流行'];
+        viewport.innerHTML = `
+          <div class="flex gap-3.5 h-full">
+            <div class="w-[156px] min-w-[156px] max-w-[156px] rounded-2xl p-2 bg-[#F8FAFC] border border-[#DFE4EA] flex flex-col gap-1.5 shrink-0">
+              <div class="text-[11px] font-bold px-3 py-1 text-[#64748B] tracking-wider">官方榜单</div>
+              ${BOARDS.map((b, i) => `
+                <button onclick="activeBoardIndex=${i}; updateView();" class="rail-item ${i === activeBoardIndex ? 'is-active' : ''}">
+                  ${b}
+                </button>
+              `).join('')}
+            </div>
+
+            <div class="flex-1 min-w-0">
+              <div class="flex items-center justify-between pb-2 mb-2 border-b border-[#F1F4F8]">
+                <div class="flex items-center gap-3">
+                  <div class="w-9 h-9 rounded-xl flex items-center justify-center text-white" style="background: linear-gradient(135deg, var(--theme-primary, #28A745), var(--theme-primary-dark, #15803D)); box-shadow: 0 2px 6px rgba(40,167,69,0.3);">
+                    <svg class="icon" style="width:16px; height:16px;" viewBox="0 0 24 24"><path d="M4 20V14"/><path d="M10 20V6"/><path d="M16 20V10"/><path d="M22 20V16"/></svg>
+                  </div>
+                  <div>
+                    <div class="flex items-center gap-2">
+                      <h2 class="text-[16px] font-bold text-[#1C1C1E] leading-none">${BOARDS[activeBoardIndex]}</h2>
+                      <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#DCFCE7] text-[#15803D] leading-none">每日更新</span>
+                    </div>
+                    <div class="text-[11.5px] text-[#64748B] mt-1 font-medium">全网热度指标飙升排行榜 · TOP 100</div>
+                  </div>
+                </div>
+                <button class="capsule-btn px-4 py-1.5 text-[12px] font-bold text-white shadow-xs" style="background:var(--theme-primary, #28A745);">▶ 播放全部</button>
+              </div>
+              ${renderMusicTable('board')}
+            </div>
+          </div>
+        `;
+      } else if (activePage === 'list') {
+        const LIKES = ['我喜欢的音乐', '试听收藏夹', '车载无损精选'];
+        viewport.innerHTML = `
+          <div class="flex gap-3.5 h-full">
+            <div class="w-[156px] min-w-[156px] max-w-[156px] rounded-2xl p-2 bg-[#F8FAFC] border border-[#DFE4EA] flex flex-col justify-between shrink-0">
+              <div class="space-y-1.5">
+                <div class="text-[11px] font-bold px-3 py-1 text-[#64748B] tracking-wider">自建歌单</div>
+                ${LIKES.map((l, i) => `
+                  <button onclick="activeLikeIndex=${i}; updateView();" class="rail-item ${i === activeLikeIndex ? 'is-active' : ''}">
+                    ${l}
+                  </button>
+                `).join('')}
+              </div>
+              <button class="capsule-btn w-full py-2 text-[12px] font-semibold border border-dashed border-[#28A745]/60 text-[#15803D] bg-white hover:bg-emerald-50">+ 新建歌单</button>
+            </div>
+
+            <div class="flex-1 min-w-0">
+              <div class="flex items-center justify-between pb-2 mb-2 border-b border-[#F1F4F8]">
+                <div class="flex items-center gap-3">
+                  <div class="w-9 h-9 rounded-xl flex items-center justify-center bg-[#DCFCE7] text-[#15803D]">
+                    <span class="text-[18px]">♥</span>
+                  </div>
+                  <div>
+                    <h2 class="text-[16px] font-bold text-[#1C1C1E] leading-none">${LIKES[activeLikeIndex]}</h2>
+                    <div class="text-[11.5px] text-[#64748B] mt-1 font-medium tabular-nums">48 首单曲 · 34 首无损高解析</div>
+                  </div>
+                </div>
+                <div class="flex items-center gap-2">
+                  <button class="capsule-btn px-4 py-1.5 text-[12px] font-bold text-white shadow-xs" style="background:var(--theme-primary, #28A745);">▶ 播放全部</button>
+                  <button class="capsule-btn px-3.5 py-1.5 text-[12px] font-medium border border-[#DFE4EA] text-[#475569] bg-white hover:bg-slate-50">批量管理</button>
+                </div>
+              </div>
+              ${renderMusicTable('playlist')}
+            </div>
+          </div>
+        `;
+      } else if (activePage === 'download') {
+        viewport.innerHTML = `
+          <div class="flex items-center justify-between mb-3 pb-2.5 border-b border-[#F1F4F8]">
+            <div class="capsule-segment-bar">
+              <button class="capsule-segment-item is-active">全部任务</button>
+              <button class="capsule-segment-item">正在下载 (2)</button>
+              <button class="capsule-segment-item">已完成 (10)</button>
+            </div>
+            <div class="flex items-center gap-2">
+              <button class="capsule-btn px-4 py-1.5 text-[12px] font-bold text-white shadow-xs" style="background:var(--theme-primary, #28A745);">全部开始</button>
+              <button class="capsule-btn px-3.5 py-1.5 text-[12px] font-medium border border-[#DFE4EA] text-[#475569] bg-white hover:bg-slate-50">打开存储目录</button>
+            </div>
+          </div>
+
+          <div class="space-y-2.5">
+            ${[
+              { title: '晴天 - 周杰伦', meta: 'FLAC · 34.2 MB · 2.4 MB/s', pct: 68, running: true },
+              { title: '稻香 - 周杰伦', meta: 'FLAC · 29.8 MB · 1.9 MB/s', pct: 35, running: true },
+              { title: '七里香 - 周杰伦', meta: 'SQ · 12.1 MB · 本地已就绪', pct: 100, running: false },
+              { title: '夜曲 - 周杰伦', meta: 'FLAC · 31.4 MB · 本地已就绪', pct: 100, running: false },
+            ].map(d => `
+              <div class="rounded-2xl p-3.5 border border-[#DFE4EA] bg-[#F8FAFC] flex items-center justify-between m3-transition hover:bg-white hover:shadow-xs">
+                <div class="min-w-0 flex-1 pr-4">
+                  <div class="flex items-center gap-2">
+                    <span class="text-[13.5px] font-bold text-[#1C1C1E] truncate">${d.title}</span>
+                    <span class="text-[10px] font-bold px-2 py-0.5 rounded-full ${d.running ? 'bg-[#DCFCE7] text-[#15803D]' : 'bg-slate-200 text-slate-600'}">${d.running ? '下载中' : '已完成'}</span>
+                  </div>
+                  <div class="text-[11.5px] text-[#64748B] mt-1">${d.meta}</div>
+                  <div class="w-full h-1.5 rounded-full bg-[#E2E8F0] mt-2.5 overflow-hidden">
+                    <div class="h-full rounded-full" style="width: ${d.pct}%; background:var(--theme-primary, #28A745);"></div>
+                  </div>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <button class="capsule-btn w-8 h-8 text-[12px] border border-[#DFE4EA] bg-white text-[#475569] hover:text-[#15803D]" title="${d.running ? '暂停' : '重新下载'}">
+                    ${d.running ? '❚❚' : '↻'}
+                  </button>
+                  <button class="capsule-btn w-8 h-8 text-[12px] border border-[#DFE4EA] bg-white text-rose-500 hover:bg-rose-50" title="删除任务">✕</button>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        `;
+      } else {
+        viewport.innerHTML = `
+          <div class="flex gap-4 h-full" style="background: transparent;">
+            <aside class="setting-rail space-y-2.5">
+              <div>
+                <div class="text-[11.5px] font-bold text-[#15803D] tracking-wide px-3 mb-1.5">外观</div>
+                <button class="rail-item is-active">基本外观</button>
+                <button class="rail-item">播放详情页</button>
+                <button class="rail-item">桌面歌词</button>
+              </div>
+              <div>
+                <div class="text-[11.5px] font-bold text-[#64748B] tracking-wide px-3 mb-1.5">播放</div>
+                <button class="rail-item">播放设置</button>
+                <button class="rail-item">音效扩展</button>
+                <button class="rail-item">全局快捷键</button>
+              </div>
+              <div>
+                <div class="text-[11.5px] font-bold text-[#64748B] tracking-wide px-3 mb-1.5">网络</div>
+                <button class="rail-item">下载与缓存</button>
+                <button class="rail-item">数据同步</button>
+              </div>
+            </aside>
+
+            <div class="flex-1 min-w-[500px] max-w-[880px] space-y-3.5 lx-scroll overflow-y-auto pr-1">
+              <section class="setting-card space-y-1">
+                <div class="text-[15px] font-bold text-[#1C1C1E] mb-2">主题配色方案</div>
+                <div class="text-[12.5px] text-[#64748B] font-medium mb-3">8 套预设 · 胶囊矩阵一键切换</div>
+                <div class="grid grid-cols-4 gap-2.5">
+                  ${THEMES.map(t => {
+                    const isSel = currentTheme.id === t.id;
+                    return `
+                      <div onclick="applyTheme(THEMES.find(x => x.id === '${t.id}'))" class="setting-theme-chip ${isSel ? 'is-active' : ''}">
+                        <div class="flex items-center gap-1.5 h-6 rounded-full px-1.5 mb-2" style="background:${t.bg}; border:1px solid rgba(0,0,0,0.06);">
+                          <span class="w-3.5 h-3.5 rounded-full shrink-0 shadow-2xs" style="background:${t.primary};"></span>
+                          <span class="flex-1 h-2 rounded-full" style="background:${t.container};"></span>
+                          <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${t.primaryDark};"></span>
+                        </div>
+                        <div class="text-[12.5px] font-bold ${isSel ? 'text-[#15803D]' : 'text-[#1C1C1E]'}">${t.name}</div>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+
+                <div class="setting-row mt-2">
+                  <div>
+                    <div class="text-[14px] font-semibold text-[#1C1C1E]">界面基础字号</div>
+                    <div class="text-[12.5px] text-[#64748B] mt-0.5 font-medium">24寸 1080p 推荐 14~15px</div>
+                  </div>
+                  <div class="setting-stepper">
+                    <button type="button">−</button>
+                    <span class="px-3.5 text-[13.5px] font-bold tabular-nums text-[#1C1C1E]">15 px</span>
+                    <button type="button">+</button>
+                  </div>
+                </div>
+              </section>
+
+              <section class="setting-card">
+                <div class="text-[15px] font-bold text-[#1C1C1E] mb-3">音频引擎与解析</div>
+                <div class="setting-row">
+                  <div>
+                    <div class="text-[14px] font-semibold text-[#1C1C1E]">默认在线播放音质</div>
+                    <div class="text-[12.5px] text-[#64748B] mt-0.5 font-medium">优先匹配最高规格音频串流</div>
+                  </div>
+                  <div class="capsule-segment-bar">
+                    <button class="capsule-segment-item">标准 128k</button>
+                    <button class="capsule-segment-item">高品质 320k</button>
+                    <button class="capsule-segment-item is-active">无损 FLAC</button>
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div>
+                    <div class="text-[14px] font-semibold text-[#1C1C1E]">启用桌面歌词浮窗</div>
+                    <div class="text-[12.5px] text-[#64748B] mt-0.5 font-medium">系统最顶层双语滚动歌词胶囊</div>
+                  </div>
+                  <div class="setting-switch is-on" title="开启">
+                    <span></span>
+                  </div>
+                </div>
+              </section>
+
+              <section class="setting-card">
+                <div class="text-[15px] font-bold text-[#1C1C1E] mb-3">启动与行为</div>
+                <div class="setting-row">
+                  <div>
+                    <div class="text-[14px] font-semibold text-[#1C1C1E]">开机自动启动</div>
+                    <div class="text-[12.5px] text-[#64748B] mt-0.5 font-medium">登录后静默拉起播放器</div>
+                  </div>
+                  <div class="setting-switch" title="关闭">
+                    <span></span>
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div>
+                    <div class="text-[14px] font-semibold text-[#1C1C1E]">关闭时最小化到托盘</div>
+                    <div class="text-[12.5px] text-[#64748B] mt-0.5 font-medium">保留后台播放与快捷控制</div>
+                  </div>
+                  <div class="setting-switch is-on" title="开启">
+                    <span></span>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </div>
+        `;
+      }
+    }
+
+    function renderQuickTabs() {
+      const container = document.getElementById('quick-page-tabs');
+      container.innerHTML = '';
+      PAGES.forEach(p => {
+        const btn = document.createElement('button');
+        btn.className = `capsule-segment-item ${p.id === activePage ? 'is-active' : ''}`;
+        btn.textContent = p.name;
+        btn.onclick = () => {
+          activePage = p.id;
+          activeSonglistDetail = null;
+          updateView();
+        };
+        container.appendChild(btn);
+      });
+    }
+
+    function renderThemeDropdown() {
+      const dropdown = document.getElementById('theme-dropdown-list');
+      dropdown.innerHTML = THEMES.map(t => `
+        <div onclick="applyTheme(THEMES.find(x => x.id === '${t.id}'))" class="flex items-center justify-between px-2.5 py-1.5 rounded-lg hover:bg-slate-100 cursor-pointer text-[12px] font-medium text-[#1C1C1E]">
+          <div class="flex items-center gap-2">
+            <span class="w-2.5 h-2.5 rounded-full" style="background:${t.primary};"></span>
+            <span>${t.name}</span>
+          </div>
+          ${currentTheme.id === t.id ? '<span class="text-[#28A745] font-bold">✓</span>' : ''}
+        </div>
+      `).join('');
+    }
+
+    function updateView() {
+      renderQuickTabs();
+      renderThemeDropdown();
+
+      document.querySelectorAll('.sidebar-nav-item').forEach(btn => {
+        const isCur = btn.dataset.page === activePage;
+        const dot = btn.querySelector('.nav-dot');
+        const label = btn.querySelector('.nav-label');
+        if (isCur) {
+          btn.classList.add('is-active');
+          if (dot) { dot.style.background = 'var(--theme-primary, #28A745)'; dot.style.opacity = '1'; }
+        } else {
+          btn.classList.remove('is-active');
+          if (dot) { dot.style.background = 'transparent'; dot.style.opacity = '0'; }
+        }
+        btn.onclick = () => {
+          activePage = btn.dataset.page;
+          activeSonglistDetail = null;
+          updateView();
+        };
+      });
+
+      renderPageContent();
+    }
+
+    updateView();
+  </script>
+</body>
+</html>

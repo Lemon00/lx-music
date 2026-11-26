@@ -56,14 +56,20 @@ impl Source {
     }
 
     pub fn from_id(id: &str) -> Self {
+        Self::try_from_id(id).unwrap_or(Self::Local)
+    }
+
+    /// Strict decoding for persisted data; an unknown platform is not local music.
+    pub fn try_from_id(id: &str) -> Option<Self> {
         match id {
-            "kw" => Self::Kw,
-            "kg" => Self::Kg,
-            "tx" => Self::Tx,
-            "wy" => Self::Wy,
-            "mg" => Self::Mg,
-            "custom" => Self::Custom,
-            _ => Self::Local,
+            "local" => Some(Self::Local),
+            "kw" => Some(Self::Kw),
+            "kg" => Some(Self::Kg),
+            "tx" => Some(Self::Tx),
+            "wy" => Some(Self::Wy),
+            "mg" => Some(Self::Mg),
+            "custom" => Some(Self::Custom),
+            _ => None,
         }
     }
 
@@ -92,11 +98,24 @@ impl Quality {
     }
 
     pub fn from_str(s: &str) -> Self {
+        Self::try_from_str(s).unwrap_or(Self::Q128k)
+    }
+
+    pub fn try_from_str(s: &str) -> Option<Self> {
         match s {
-            "320k" => Self::Q320k,
-            "flac" => Self::Flac,
-            "wav" => Self::Wav,
-            _ => Self::Q128k,
+            "128k" => Some(Self::Q128k),
+            "320k" => Some(Self::Q320k),
+            "flac" => Some(Self::Flac),
+            "wav" => Some(Self::Wav),
+            _ => None,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Q128k | Self::Q320k => "mp3",
+            Self::Flac => "flac",
+            Self::Wav => "wav",
         }
     }
 }
@@ -121,7 +140,14 @@ pub struct MusicInfo {
 }
 
 impl MusicInfo {
-    pub fn local(id: String, name: String, singer: String, album: String, path: String, duration_ms: u64) -> Self {
+    pub fn local(
+        id: String,
+        name: String,
+        singer: String,
+        album: String,
+        path: String,
+        duration_ms: u64,
+    ) -> Self {
         Self {
             id,
             name,
@@ -146,26 +172,8 @@ impl MusicInfo {
         }
     }
 
-    /// Queue entries drop the SDK payload; meta is cached on the player instead.
     pub fn slim_for_queue(&self) -> Self {
-        if self.meta.is_none() {
-            // Already display-slim; still clone strings once for Arc storage.
-            return self.clone();
-        }
-        Self {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            singer: self.singer.clone(),
-            album: self.album.clone(),
-            source: self.source,
-            interval: self.interval.clone(),
-            duration_ms: self.duration_ms,
-            pic_url: self.pic_url.clone(),
-            file_path: self.file_path.clone(),
-            song_id: self.song_id.clone(),
-            qualitys: self.qualitys.clone(),
-            meta: None,
-        }
+        self.clone()
     }
 
     pub fn is_display_slim(&self) -> bool {
@@ -266,6 +274,13 @@ pub struct LyricInfo {
     pub lxlyric: Option<String>,
 }
 
+/// A bounded page; `has_more` comes from source rows, before invalid songs are filtered.
+#[derive(Debug, Default)]
+pub struct MusicPage {
+    pub songs: Vec<MusicInfo>,
+    pub has_more: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PlayMode {
     #[default]
@@ -343,6 +358,27 @@ pub enum DownloadStatus {
 }
 
 impl DownloadStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "Waiting",
+            Self::Run => "Run",
+            Self::Pause => "Pause",
+            Self::Error => "Error",
+            Self::Completed => "Completed",
+        }
+    }
+
+    pub fn from_str(raw: &str) -> Option<Self> {
+        match raw {
+            "Waiting" => Some(Self::Waiting),
+            "Run" => Some(Self::Run),
+            "Pause" => Some(Self::Pause),
+            "Error" => Some(Self::Error),
+            "Completed" => Some(Self::Completed),
+            _ => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Waiting => "等待中",
@@ -465,18 +501,28 @@ pub fn format_interval(ms: u64) -> String {
 }
 
 pub fn parse_interval(s: &str) -> u64 {
-    let parts: Vec<&str> = s.split(':').collect();
-    match parts.as_slice() {
-        [m, sec] => {
-            m.parse::<u64>().unwrap_or(0) * 60_000 + sec.parse::<u64>().unwrap_or(0) * 1000
-        }
-        [h, m, sec] => {
-            h.parse::<u64>().unwrap_or(0) * 3_600_000
-                + m.parse::<u64>().unwrap_or(0) * 60_000
-                + sec.parse::<u64>().unwrap_or(0) * 1000
-        }
-        _ => 0,
-    }
+    let mut parts = s.split(':');
+    let parsed = (|| {
+        let first = parts.next()?.trim().parse::<u64>().ok()?;
+        let second = parts.next()?.trim().parse::<u64>().ok()?;
+        let seconds = if let Some(third) = parts.next() {
+            let third = third.trim().parse::<u64>().ok()?;
+            if second >= 60 || third >= 60 || parts.next().is_some() {
+                return None;
+            }
+            first
+                .checked_mul(3600)?
+                .checked_add(second.checked_mul(60)?)?
+                .checked_add(third)?
+        } else {
+            if second >= 60 {
+                return None;
+            }
+            first.checked_mul(60)?.checked_add(second)?
+        };
+        seconds.checked_mul(1000)
+    })();
+    parsed.unwrap_or(0)
 }
 
 pub fn now_ms() -> u64 {
@@ -485,4 +531,24 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_interval;
+
+    #[test]
+    fn interval_rejects_invalid_and_overflowing_values() {
+        assert_eq!(parse_interval("03:42"), 222_000);
+        assert_eq!(parse_interval("1:02:03"), 3_723_000);
+        for invalid in [
+            "abc:12",
+            "1:60",
+            "1:99:00",
+            "18446744073709551615:59",
+            "1:2:3:4",
+        ] {
+            assert_eq!(parse_interval(invalid), 0, "{invalid}");
+        }
+    }
 }

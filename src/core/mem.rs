@@ -28,16 +28,15 @@ pub const FETCH_POOL_SIZE: usize = 8;
 /// Ask glibc to return unused heap pages after dropping large buffers.
 /// Other allocators ignore this. Debounced so list refreshes don't spike CPU.
 pub fn trim_rss() {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{SystemTime, UNIX_EPOCH};
+        use std::sync::OnceLock;
+        use std::time::Instant;
 
         static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        static START: OnceLock<Instant> = OnceLock::new();
+        let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 5_000;
         let prev = LAST_TRIM_MS.load(Ordering::Relaxed);
         if now.saturating_sub(prev) < 5_000 {
             return;
@@ -60,7 +59,7 @@ pub fn trim_rss() {
 /// Force a trim regardless of debounce (e.g. after large cache drops).
 #[allow(dead_code)]
 pub fn trim_rss_now() {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         extern "C" {
             fn malloc_trim(pad: usize) -> i32;

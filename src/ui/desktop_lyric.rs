@@ -1,8 +1,8 @@
 //! Desktop lyric window: DrawingArea karaoke, spectrum, keep-above, lock-screen,
 //! and cross-monitor follow.
 
+use crate::application::state::AppState;
 use crate::source::lyric::{current_line, display_text, line_word_progress};
-use crate::core::state::AppState;
 use cairo::{Context, FontWeight};
 use gdk4::prelude::*;
 use gtk::prelude::*;
@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub fn open(state: &Arc<AppState>) -> Window {
-    let settings = state.settings.lock().clone();
+    let settings = state.settings.read().clone();
     let win = Window::builder()
         .title("桌面歌词")
         .decorated(false)
@@ -42,8 +42,15 @@ pub fn open(state: &Arc<AppState>) -> Window {
     // GTK4: interactive window move via GdkToplevel::begin_move.
     let click = GestureClick::new();
     click.set_button(1);
-    let win_move = win.clone();
+    let win_move = win.downgrade();
+    let state_move = state.clone();
     click.connect_pressed(move |g, n_press, x, y| {
+        let Some(win_move) = win_move.upgrade() else {
+            return;
+        };
+        if state_move.settings.read().desktop_lyric_lock {
+            return;
+        }
         if n_press != 1 {
             return;
         }
@@ -61,9 +68,11 @@ pub fn open(state: &Arc<AppState>) -> Window {
         };
         let _ = toplevel.begin_move(&device, 1, x, y, g.current_event_time());
     });
-    let win_end = win.clone();
+    let win_end = win.downgrade();
     click.connect_released(move |_, _, _, _| {
-        snap_to_containing_monitor(&win_end);
+        if let Some(win) = win_end.upgrade() {
+            snap_to_containing_monitor(&win);
+        }
     });
     area.add_controller(click);
 
@@ -81,26 +90,28 @@ pub fn open(state: &Arc<AppState>) -> Window {
     }
 
     let state_tick = state.clone();
-    let area_tick = area.clone();
-    let win_tick = win.clone();
+    let area_tick = area.downgrade();
+    let win_tick = win.downgrade();
+    let closed = Rc::new(Cell::new(false));
+    let closed_signal = closed.clone();
+    win.connect_close_request(move |_| {
+        closed_signal.set(true);
+        glib::Propagation::Proceed
+    });
     let last_chrome = Rc::new(RefCell::new(String::new()));
     let last_draw = Rc::new(RefCell::new(0u64));
     let idle_ticks = Rc::new(Cell::new(0u32));
     glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
-        let enable = state_tick.settings.lock().desktop_lyric_enable;
-        if !enable {
+        let (Some(win_tick), Some(area_tick)) = (win_tick.upgrade(), area_tick.upgrade()) else {
+            return glib::ControlFlow::Break;
+        };
+        let enable = state_tick.settings.read().desktop_lyric_enable;
+        if !enable || closed.get() {
             return glib::ControlFlow::Break;
         }
         let playing = state_tick.player.is_playing();
-        let (
-            opacity,
-            always_on_top,
-            always_on_top_loop,
-            lock_screen,
-            pause_hide,
-            audio_viz,
-        ) = {
-            let s = state_tick.settings.lock();
+        let (opacity, always_on_top, always_on_top_loop, lock_screen, pause_hide, audio_viz) = {
+            let s = state_tick.settings.read();
             (
                 s.desktop_lyric_opacity,
                 s.desktop_lyric_always_on_top,
@@ -123,20 +134,15 @@ pub fn open(state: &Arc<AppState>) -> Window {
         if !playing && audio_viz {
             state_tick.player.tick_spectrum();
         }
-        let chrome_key = format!(
-            "{opacity}|{always_on_top}|{always_on_top_loop}|{lock_screen}|{pause_hide}"
-        );
+        let chrome_key =
+            format!("{opacity}|{always_on_top}|{always_on_top_loop}|{lock_screen}|{pause_hide}");
         if *last_chrome.borrow() != chrome_key {
             win_tick.set_opacity(opacity as f64 / 100.0);
-            if always_on_top || always_on_top_loop {
-                apply_keep_above(&win_tick, true);
-                if always_on_top_loop {
-                    win_tick.present();
-                }
-            }
-            if lock_screen {
-                apply_lock_screen(&win_tick, true);
-            }
+            apply_lock_screen(&win_tick, lock_screen);
+            apply_keep_above(
+                &win_tick,
+                always_on_top || always_on_top_loop || lock_screen,
+            );
             *last_chrome.borrow_mut() = chrome_key;
         }
         if pause_hide && !playing {
@@ -144,7 +150,7 @@ pub fn open(state: &Arc<AppState>) -> Window {
         } else {
             area_tick.set_visible(true);
             let next = {
-                let s = state_tick.settings.lock();
+                let s = state_tick.settings.read();
                 build_snapshot_locked(&state_tick, &s)
             };
             let key = next.draw_key();
@@ -193,17 +199,20 @@ impl Default for LyricSnapshot {
     }
 }
 
-fn build_snapshot_locked(state: &Arc<AppState>, settings: &crate::core::settings::Settings) -> LyricSnapshot {
+fn build_snapshot_locked(
+    state: &Arc<AppState>,
+    settings: &crate::core::settings::Settings,
+) -> LyricSnapshot {
     let lines = state.player.lyric_lines(settings.is_play_lxlrc);
     let pos = state.player.position_ms();
     let idx = current_line(&lines, pos);
-    let (mut line, progress) = if let Some(l) = lines.get(idx) {
+    let (mut line, progress) = if let Some(l) = lines.get(idx).filter(|line| line.time_ms <= pos) {
         let p = if l.words.is_empty() {
             let start = l.time_ms;
             let end = lines
                 .get(idx + 1)
                 .map(|n| n.time_ms)
-                .unwrap_or(start + 4000);
+                .unwrap_or(start.saturating_add(4000));
             if end > start {
                 ((pos.saturating_sub(start)) as f64 / (end - start) as f64).clamp(0.0, 1.0)
             } else {
@@ -213,6 +222,8 @@ fn build_snapshot_locked(state: &Arc<AppState>, settings: &crate::core::settings
             line_word_progress(l, pos)
         };
         (l.text.clone(), p)
+    } else if !lines.is_empty() {
+        (String::new(), 0.0)
     } else {
         let lyric = state.player.lyric();
         let fallback = display_text(
@@ -402,8 +413,11 @@ fn parse_color(hex: &str) -> (f64, f64, f64) {
 }
 
 fn apply_window_chrome(win: &Window, settings: &crate::core::settings::Settings) {
-    apply_keep_above(win, settings.desktop_lyric_always_on_top);
     apply_lock_screen(win, settings.desktop_lyric_lock_screen);
+    apply_keep_above(
+        win,
+        settings.desktop_lyric_always_on_top || settings.desktop_lyric_lock_screen,
+    );
 }
 
 fn apply_keep_above(win: &Window, on: bool) {
@@ -446,34 +460,37 @@ fn snap_to_containing_monitor(win: &Window) {
 
 #[cfg(target_os = "windows")]
 fn win_keep_above(on: bool) {
-    use windows::core::w;
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW,
+        SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     };
     unsafe {
-        let hwnd = FindWindowW(None, w!("桌面歌词")).unwrap_or_default();
-        if hwnd.0.is_null() {
+        let Some(hwnd) = crate::ui::native_window::find_owned("桌面歌词") else {
             return;
-        }
+        };
         let insert = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
-        let _ = SetWindowPos(hwnd, insert, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        let _ = SetWindowPos(
+            hwnd,
+            insert,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
     }
 }
 
 #[cfg(target_os = "windows")]
 fn win_tool_topmost(on: bool) {
-    use windows::core::w;
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
-        HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-        WINDOW_EX_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_NOTOPMOST,
+        HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WINDOW_EX_STYLE,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
     unsafe {
-        let hwnd = FindWindowW(None, w!("桌面歌词")).unwrap_or_default();
-        if hwnd.0.is_null() {
+        let Some(hwnd) = crate::ui::native_window::find_owned("桌面歌词") else {
             return;
-        }
+        };
         let mut ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
         if on {
             ex |= WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;

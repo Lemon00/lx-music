@@ -1,18 +1,20 @@
-//! Built-in lyric fetchers (desktop `musicSdk/*/lyric`), independent of JS user-api.
+use crate::core::http::HttpClient;
+// Built-in lyric fetchers (desktop `musicSdk/*/lyric`), independent of JS user-api.
 
+use crate::core::http::BoundedResponse;
 use crate::core::models::{LyricInfo, MusicInfo, Source};
-use crate::source::builtin_search::{http_client, http_get_json, http_get_json_with_headers, UA};
+use crate::source::platform_common::{http_client, http_get_json, http_get_json_with_headers, UA};
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use serde_json::Value;
 
-pub fn lyric(music: &MusicInfo) -> Result<LyricInfo> {
+pub fn lyric(http: &HttpClient, music: &MusicInfo) -> Result<LyricInfo> {
     match music.source {
-        Source::Kw => lyric_kw(music),
-        Source::Wy => lyric_wy(music),
-        Source::Kg => lyric_kg(music),
-        Source::Tx => lyric_tx(music),
-        Source::Mg => lyric_mg(music),
+        Source::Kw => lyric_kw(&http, music),
+        Source::Wy => lyric_wy(&http, music),
+        Source::Kg => lyric_kg(&http, music),
+        Source::Tx => lyric_tx(&http, music),
+        Source::Mg => lyric_mg(&http, music),
         Source::Local | Source::Custom => bail!("内置歌词不支持该来源"),
     }
 }
@@ -31,10 +33,10 @@ fn song_id(music: &MusicInfo) -> Result<String> {
     Ok(stripped.to_string())
 }
 
-fn lyric_kw(music: &MusicInfo) -> Result<LyricInfo> {
+fn lyric_kw(http: &HttpClient, music: &MusicInfo) -> Result<LyricInfo> {
     let id = song_id(music)?;
     let url = format!("http://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId={id}");
-    let json = http_get_json(&url).context("酷我歌词请求失败")?;
+    let json = http_get_json(&http, &url).context("酷我歌词请求失败")?;
     let list = json
         .pointer("/data/lrclist")
         .and_then(Value::as_array)
@@ -47,7 +49,11 @@ fn lyric_kw(music: &MusicInfo) -> Result<LyricInfo> {
     for item in list {
         let time = item
             .get("time")
-            .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_f64().map(|f| f.to_string())))
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_f64().map(|f| f.to_string()))
+            })
             .unwrap_or_default();
         let text = item
             .get("lineLyric")
@@ -80,17 +86,13 @@ fn kw_time_tag(time: &str) -> String {
     format!("{m:02}:{s:05.2}")
 }
 
-fn lyric_wy(music: &MusicInfo) -> Result<LyricInfo> {
+fn lyric_wy(http: &HttpClient, music: &MusicInfo) -> Result<LyricInfo> {
     let id = song_id(music)?;
-    let url = format!(
-        "https://music.163.com/api/song/lyric?id={id}&lv=-1&kv=-1&tv=-1&rv=-1"
-    );
+    let url = format!("https://music.163.com/api/song/lyric?id={id}&lv=-1&kv=-1&tv=-1&rv=-1");
     let json = http_get_json_with_headers(
+        &http,
         &url,
-        &[
-            ("Referer", "https://music.163.com"),
-            ("User-Agent", UA),
-        ],
+        &[("Referer", "https://music.163.com"), ("User-Agent", UA)],
     )
     .context("网易歌词请求失败")?;
     let code = json.get("code").and_then(Value::as_i64).unwrap_or(0);
@@ -127,7 +129,13 @@ fn fix_wy_time(lrc: &str) -> String {
                 if let Some((tag, text)) = rest.split_once(']') {
                     let parts: Vec<_> = tag.split(':').collect();
                     if parts.len() == 3 {
-                        return format!("[{}:{}{}]{}", parts[0], parts[1], format!(".{}", parts[2]), text);
+                        return format!(
+                            "[{}:{}{}]{}",
+                            parts[0],
+                            parts[1],
+                            format!(".{}", parts[2]),
+                            text
+                        );
                     }
                 }
             }
@@ -137,7 +145,7 @@ fn fix_wy_time(lrc: &str) -> String {
         .join("\n")
 }
 
-fn lyric_kg(music: &MusicInfo) -> Result<LyricInfo> {
+fn lyric_kg(http: &HttpClient, music: &MusicInfo) -> Result<LyricInfo> {
     let hash = music
         .meta
         .as_ref()
@@ -152,7 +160,7 @@ fn lyric_kg(music: &MusicInfo) -> Result<LyricInfo> {
     let time_ms = if music.duration_ms > 0 {
         music.duration_ms
     } else {
-        parse_interval_ms(music.interval.as_deref().unwrap_or("")) 
+        parse_interval_ms(music.interval.as_deref().unwrap_or(""))
     };
     let keyword = format!("{} - {}", music.singer, music.name);
     let search_url = format!(
@@ -162,6 +170,7 @@ fn lyric_kg(music: &MusicInfo) -> Result<LyricInfo> {
         time_ms
     );
     let json = http_get_json_with_headers(
+        &http,
         &search_url,
         &[
             ("KG-RC", "1"),
@@ -176,18 +185,20 @@ fn lyric_kg(music: &MusicInfo) -> Result<LyricInfo> {
         .ok_or_else(|| anyhow::anyhow!("酷狗无歌词候选"))?;
     let id = cand
         .get("id")
-        .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)))
+        .and_then(|v| {
+            v.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(str::to_string))
+        })
         .ok_or_else(|| anyhow::anyhow!("酷狗歌词缺 id"))?;
-    let access = cand
-        .get("accesskey")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let access = cand.get("accesskey").and_then(Value::as_str).unwrap_or("");
     // Prefer plain LRC to avoid KRC decrypt.
     let dl = format!(
         "http://lyrics.kugou.com/download?ver=1&client=pc&id={id}&accesskey={}&fmt=lrc&charset=utf8",
         urlencoding::encode(access)
     );
     let body = http_get_json_with_headers(
+        &http,
         &dl,
         &[
             ("KG-RC", "1"),
@@ -212,7 +223,7 @@ fn lyric_kg(music: &MusicInfo) -> Result<LyricInfo> {
     })
 }
 
-fn lyric_tx(music: &MusicInfo) -> Result<LyricInfo> {
+fn lyric_tx(http: &HttpClient, music: &MusicInfo) -> Result<LyricInfo> {
     let mid = music
         .meta
         .as_ref()
@@ -229,15 +240,13 @@ fn lyric_tx(music: &MusicInfo) -> Result<LyricInfo> {
         urlencoding::encode(&mid)
     );
     let json = http_get_json_with_headers(
+        &http,
         &url,
-        &[
-            ("Referer", "https://y.qq.com"),
-            ("User-Agent", UA),
-        ],
+        &[("Referer", "https://y.qq.com"), ("User-Agent", UA)],
     )
     .or_else(|_| {
         // Some gateways still wrap JSONP.
-        let raw = http_get_text_referer(&url, "https://y.qq.com")?;
+        let raw = http_get_text_referer(&http, &url, "https://y.qq.com")?;
         parse_maybe_jsonp(&raw)
     })
     .context("QQ 歌词请求失败")?;
@@ -268,9 +277,7 @@ fn decode_tx_field(raw: Option<&str>) -> Result<String> {
 
 /// Decode lyric payloads that may be UTF-8 or GBK (QQ / 酷狗 common).
 fn decode_lyric_bytes(bytes: &[u8]) -> String {
-    let bytes = bytes
-        .strip_prefix(&[0xEF, 0xBB, 0xBF])
-        .unwrap_or(bytes);
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     if let Ok(utf8) = std::str::from_utf8(bytes) {
         // Valid UTF-8 that still looks like mojibake from mislabeled GBK → re-decode.
         if !looks_like_mojibake(utf8) {
@@ -313,7 +320,7 @@ fn sanitize_lyric(s: &str) -> String {
         .replace("&apos;", "'")
 }
 
-fn lyric_mg(music: &MusicInfo) -> Result<LyricInfo> {
+fn lyric_mg(http: &HttpClient, music: &MusicInfo) -> Result<LyricInfo> {
     // Prefer sidecar LRC URL when present in meta; otherwise fail soft.
     let lrc_url = music.meta.as_ref().and_then(|m| {
         m.get("lrcUrl")
@@ -324,7 +331,7 @@ fn lyric_mg(music: &MusicInfo) -> Result<LyricInfo> {
     let Some(url) = lrc_url.filter(|u| !u.is_empty()) else {
         bail!("咪咕缺少 lrcUrl（需脚本或详情接口）");
     };
-    let text = http_get_text(&url).context("咪咕歌词下载失败")?;
+    let text = http_get_text(&http, &url).context("咪咕歌词下载失败")?;
     if text.trim().is_empty() {
         bail!("咪咕歌词为空");
     }
@@ -334,8 +341,8 @@ fn lyric_mg(music: &MusicInfo) -> Result<LyricInfo> {
     })
 }
 
-fn http_get_text(url: &str) -> Result<String> {
-    let resp = http_client()?
+fn http_get_text(http: &HttpClient, url: &str) -> Result<String> {
+    let resp = http_client(&http)?
         .get(url)
         .header("User-Agent", UA)
         .header("Referer", "https://app.c.nf.migu.cn/")
@@ -344,11 +351,11 @@ fn http_get_text(url: &str) -> Result<String> {
     if !resp.status().is_success() {
         bail!("HTTP {}", resp.status());
     }
-    Ok(resp.text()?)
+    Ok(resp.bounded_text()?)
 }
 
-fn http_get_text_referer(url: &str, referer: &str) -> Result<String> {
-    let resp = http_client()?
+fn http_get_text_referer(http: &HttpClient, url: &str, referer: &str) -> Result<String> {
+    let resp = http_client(&http)?
         .get(url)
         .header("User-Agent", UA)
         .header("Referer", referer)
@@ -357,7 +364,7 @@ fn http_get_text_referer(url: &str, referer: &str) -> Result<String> {
     if !resp.status().is_success() {
         bail!("HTTP {}", resp.status());
     }
-    Ok(resp.text()?)
+    Ok(resp.bounded_text()?)
 }
 
 fn parse_maybe_jsonp(raw: &str) -> Result<Value> {
@@ -368,8 +375,7 @@ fn parse_maybe_jsonp(raw: &str) -> Result<Value> {
     if let Some(start) = trimmed.find('(') {
         if let Some(end) = trimmed.rfind(')') {
             if end > start + 1 {
-                return serde_json::from_str(&trimmed[start + 1..end])
-                    .context("JSONP 解析失败");
+                return serde_json::from_str(&trimmed[start + 1..end]).context("JSONP 解析失败");
             }
         }
     }
@@ -377,27 +383,47 @@ fn parse_maybe_jsonp(raw: &str) -> Result<Value> {
 }
 
 fn parse_interval_ms(interval: &str) -> u64 {
-    if interval.is_empty() {
-        return 0;
-    }
-    let mut unit = 1u64;
-    let mut total = 0u64;
-    for part in interval.split(':').rev() {
-        if let Ok(n) = part.parse::<u64>() {
-            total += n * unit;
-            unit *= 60;
-        } else if let Ok(f) = part.parse::<f64>() {
-            total += (f * unit as f64) as u64;
-            unit *= 60;
-        } else {
-            return 0;
+    let parsed = (|| {
+        let mut unit = 1u64;
+        let mut total = 0u64;
+        for (index, part) in interval.split(':').rev().enumerate() {
+            if index >= 3 {
+                return None;
+            }
+            // Keep support for decimal durations from older source metadata.
+            let seconds = if let Ok(value) = part.parse::<u64>() {
+                value.checked_mul(unit)?
+            } else {
+                let value = part.parse::<f64>().ok()? * unit as f64;
+                if !value.is_finite() || value < 0.0 || value >= u64::MAX as f64 {
+                    return None;
+                }
+                value as u64
+            };
+            total = total.checked_add(seconds)?;
+            unit = unit.checked_mul(60)?;
+        }
+        total.checked_mul(1000)
+    })();
+    parsed.unwrap_or(0)
+}
+
+#[cfg(test)]
+mod duration_tests {
+    use super::parse_interval_ms;
+
+    #[test]
+    fn preserves_decimal_metadata_and_rejects_overflow() {
+        assert_eq!(parse_interval_ms("03:04.75"), 184_000);
+        assert_eq!(parse_interval_ms("184"), 184_000);
+        for invalid in ["NaN", "inf", "-1", "18446744073709551615", "1:2:3:4"] {
+            assert_eq!(parse_interval_ms(invalid), 0, "{invalid}");
         }
     }
-    total * 1000
 }
 
 /// Built-in cover URL when search did not embed one.
-pub fn pic_url(music: &MusicInfo) -> Option<String> {
+pub fn pic_url(http: &HttpClient, music: &MusicInfo) -> Option<String> {
     if let Some(pic) = music.pic_url.as_deref().filter(|u| !u.is_empty()) {
         return Some(pic.to_string());
     }
@@ -407,13 +433,13 @@ pub fn pic_url(music: &MusicInfo) -> Option<String> {
             let url = format!(
                 "http://artistpicserver.kuwo.cn/pic.web?corp=kuwo&type=rid_pic&pictype=500&size=500&rid={id}"
             );
-            let body = http_client()
+            let body = http_client(&http)
                 .ok()?
                 .get(&url)
                 .header("User-Agent", UA)
                 .send()
                 .ok()?
-                .text()
+                .bounded_text()
                 .ok()?;
             let body = body.trim();
             body.starts_with("http").then(|| body.to_string())

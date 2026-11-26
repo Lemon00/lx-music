@@ -1,6 +1,5 @@
 use crate::core::models::{PlayMode, Quality};
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,48 +337,369 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        let path = Self::path();
-        let mut s = if let Ok(raw) = fs::read_to_string(&path) {
-            match serde_json::from_str::<Settings>(&raw) {
-                Ok(parsed) => parsed,
-                Err(e) => {
-                    // Falling back silently wipes every preference (theme included),
-                    // so at least say which key broke.
-                    eprintln!("settings: {} 解析失败，改用默认值: {e}", path.display());
-                    Self::default()
-                }
-            }
-        } else {
-            let s = Self::default();
-            s.save();
-            return s;
+        Self::try_load().unwrap_or_else(|error| {
+            eprintln!("settings: {error}");
+            Self::default()
+        })
+    }
+
+    pub fn try_load() -> anyhow::Result<Self> {
+        Self::load_from(&Self::path(), &SETTINGS_BASELINE)
+    }
+
+    // Loading settings is read-only: HTTP/worker callers must not migrate or
+    // create files as a side effect of fetching their configuration.
+    fn load_from(
+        path: &std::path::Path,
+        baseline: &std::sync::Mutex<Option<Baseline>>,
+    ) -> anyhow::Result<Self> {
+        let mut baseline = baseline.lock().unwrap_or_else(|poison| poison.into_inner());
+        let snapshot = read_baseline(path);
+        // Retain the first snapshot used by this process; later worker reads
+        // must not authorize overwriting changes made by another instance.
+        baseline.get_or_insert_with(|| snapshot.clone());
+        let snapshot = snapshot.map_err(anyhow::Error::msg)?;
+        let mut s = match snapshot
+            .primary
+            .as_deref()
+            .map(serde_json::from_slice::<Self>)
+        {
+            Some(Ok(settings)) => settings,
+            initial => match snapshot.recovery.as_deref() {
+                Some(backup) => serde_json::from_slice(backup)?,
+                None => match initial {
+                    Some(Err(error)) => return Err(error.into()),
+                    None => Self::default(),
+                    Some(Ok(_)) => unreachable!(),
+                },
+            },
         };
         // Older defaults (16/17) were hard to read; migrate into the comfortable range.
-        let before = s.font_size;
         if s.font_size > 0 && s.font_size < 18 {
             s.font_size = 20;
         }
-        s.font_size = s.font_size.clamp(14, 32);
-        if s.font_size != before {
-            s.save();
-        }
-        s
+        s.normalize();
+        Ok(s)
     }
 
-    pub fn save(&self) {
-        if let Some(parent) = Self::path().parent() {
-            let _ = fs::create_dir_all(parent);
+    /// The same invariants apply to disk, imported JSON, and runtime snapshots.
+    pub fn normalize(&mut self) {
+        fn finite(value: f32, default: f32, min: f32, max: f32) -> f32 {
+            if value.is_finite() {
+                value.clamp(min, max)
+            } else {
+                default
+            }
         }
-        if let Ok(raw) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(Self::path(), raw);
+        self.volume = finite(self.volume, 1.0, 0.0, 1.0);
+        self.playback_rate = finite(self.playback_rate, 1.0, 0.5, 3.0);
+        for band in &mut self.sound_effect_eq_bands {
+            *band = finite(*band, 0.0, -12.0, 12.0);
         }
+        self.sound_effect_reverb_wet = finite(self.sound_effect_reverb_wet, 0.35, 0.0, 1.0);
+        self.sound_effect_pitch_semitones =
+            finite(self.sound_effect_pitch_semitones, 0.0, -12.0, 12.0);
+        self.window_width = self.window_width.clamp(640, 7680);
+        self.window_height = self.window_height.clamp(480, 4320);
+        self.window_size_id = self.window_size_id.clamp(1, 5);
+        self.font_size = self.font_size.clamp(14, 32);
+        self.play_detail_font_size = self.play_detail_font_size.clamp(10, 96);
+        self.desktop_lyric_width = self.desktop_lyric_width.clamp(100, 7680);
+        self.desktop_lyric_height = self.desktop_lyric_height.clamp(40, 4320);
+        self.desktop_lyric_font_size = self.desktop_lyric_font_size.clamp(10, 72);
+        self.desktop_lyric_opacity = self.desktop_lyric_opacity.clamp(10, 100);
+        self.desktop_lyric_line_gap = self.desktop_lyric_line_gap.clamp(0, 80);
+        self.download_max_num = self.download_max_num.clamp(1, 8);
+        self.play_timeout_minutes = self.play_timeout_minutes.min(1440);
+        self.proxy_host = self.proxy_host.trim().to_string();
+        self.proxy_port = self.proxy_port.trim().to_string();
+        if let Ok(endpoint) = crate::core::http::source_endpoint(&self.custom_source_endpoint) {
+            self.custom_source_endpoint = endpoint;
+        }
+        if !matches!(self.last_search_type.as_str(), "music" | "songlist") {
+            self.last_search_type = "music".into();
+        }
+        if !matches!(self.list_add_location.as_str(), "top" | "bottom") {
+            self.list_add_location = "top".into();
+        }
+    }
+
+    pub fn try_save(&self) -> anyhow::Result<()> {
+        self.save_to(&Self::path(), &SETTINGS_BASELINE)
+    }
+
+    fn save_to(
+        &self,
+        path: &std::path::Path,
+        baseline: &std::sync::Mutex<Option<Baseline>>,
+    ) -> anyhow::Result<()> {
+        let _file_lock = crate::core::storage::lock(path)?;
+        let mut baseline = baseline.lock().unwrap_or_else(|poison| poison.into_inner());
+        let baseline = baseline.get_or_insert_with(|| read_baseline(path));
+        anyhow::ensure!(
+            baseline
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("初始配置读取失败，拒绝覆盖: {error}"))?
+                == &read_baseline(path).map_err(anyhow::Error::msg)?,
+            "设置已被另一实例修改，请重新启动后再保存"
+        );
+        let bytes = self.export_json()?.into_bytes();
+        crate::core::storage::save_json_locked::<Self>(path, &bytes)?;
+        *baseline = Ok(FileSnapshot {
+            primary: Some(bytes),
+            recovery: None,
+        });
+        Ok(())
     }
 
     pub fn export_json(&self) -> anyhow::Result<String> {
-        Ok(serde_json::to_string_pretty(self)?)
+        let mut settings = self.clone();
+        settings.normalize();
+        settings.validate()?;
+        let json = serde_json::to_string_pretty(&settings)?;
+        anyhow::ensure!(
+            json.len() <= crate::core::storage::MAX_JSON_BYTES,
+            "设置文件超过 16 MiB 限制"
+        );
+        Ok(json)
     }
 
     pub fn import_json(raw: &str) -> anyhow::Result<Self> {
-        Ok(serde_json::from_str(raw)?)
+        anyhow::ensure!(
+            raw.len() <= crate::core::storage::MAX_JSON_BYTES,
+            "设置文件超过 16 MiB 限制"
+        );
+        let mut settings: Self = serde_json::from_str(raw)?;
+        settings.normalize();
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    /// Reject configurations that cannot pass the application's next startup.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        crate::core::http::source_endpoint(&self.custom_source_endpoint)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileSnapshot {
+    primary: Option<Vec<u8>>,
+    // A recovery file is part of the optimistic-write baseline only when the
+    // primary was absent or invalid. A healthy primary does not depend on it.
+    recovery: Option<Vec<u8>>,
+}
+
+type Baseline = Result<FileSnapshot, String>;
+
+fn read_baseline(path: &std::path::Path) -> Baseline {
+    let primary = crate::core::storage::read_optional(path).map_err(|error| error.to_string())?;
+    let primary_valid = primary
+        .as_deref()
+        .is_some_and(|bytes| serde_json::from_slice::<Settings>(bytes).is_ok());
+    let recovery = if primary_valid {
+        None
+    } else {
+        crate::core::storage::read_optional(&path.with_extension("json.bak"))
+            .map_err(|error| error.to_string())?
+    };
+    Ok(FileSnapshot { primary, recovery })
+}
+
+static SETTINGS_BASELINE: std::sync::Mutex<Option<Baseline>> = std::sync::Mutex::new(None);
+
+/// Each application/test instance owns its path and optimistic-write baseline.
+pub struct SettingsFile {
+    path: PathBuf,
+    baseline: std::sync::Mutex<Option<Baseline>>,
+}
+
+impl Default for SettingsFile {
+    fn default() -> Self {
+        Self::new(Settings::path())
+    }
+}
+
+impl SettingsFile {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            baseline: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn load(&self) -> anyhow::Result<Settings> {
+        Settings::load_from(&self.path, &self.baseline)
+    }
+
+    pub fn save(&self, settings: &Settings) -> anyhow::Result<()> {
+        settings.save_to(&self.path, &self.baseline)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("lx-settings-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> PathBuf {
+            self.0.join("config.json")
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn import_normalizes_extreme_values_and_preserves_unrelated_preferences() {
+        let s = Settings::import_json(
+            r#"{
+            "volume": 12, "playback_rate": -10, "download_max_num": 0,
+            "desktop_lyric_width": -1, "desktop_lyric_line_gap": 2147483647,
+            "desktop_lyric_opacity": 255, "play_timeout_minutes": 4294967295,
+            "sound_effect_pitch_semitones": 1000, "last_search_type": "typo",
+            "download_file_name": "歌手/歌名", "theme_id": "my-theme"
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(s.volume, 1.0);
+        assert_eq!(s.playback_rate, 0.5);
+        assert_eq!(s.download_max_num, 1);
+        assert_eq!(s.desktop_lyric_width, 100);
+        assert_eq!(s.desktop_lyric_line_gap, 80);
+        assert_eq!(s.desktop_lyric_opacity, 100);
+        assert_eq!(s.play_timeout_minutes, 1440);
+        assert_eq!(s.sound_effect_pitch_semitones, 12.0);
+        assert_eq!(s.last_search_type, "music");
+        assert_eq!(s.download_file_name, "歌手/歌名");
+        assert_eq!(s.theme_id, "my-theme");
+    }
+
+    #[test]
+    fn non_finite_runtime_values_export_as_readable_settings() {
+        let s = Settings {
+            volume: f32::NAN,
+            playback_rate: f32::INFINITY,
+            sound_effect_eq_bands: [f32::NAN; 10],
+            sound_effect_reverb_wet: f32::NEG_INFINITY,
+            ..Settings::default()
+        };
+        let roundtrip = Settings::import_json(&s.export_json().unwrap()).unwrap();
+        assert_eq!(roundtrip.volume, 1.0);
+        assert_eq!(roundtrip.playback_rate, 1.0);
+        assert_eq!(roundtrip.sound_effect_eq_bands, [0.0; 10]);
+        assert_eq!(roundtrip.sound_effect_reverb_wet, 0.35);
+    }
+
+    #[test]
+    fn loading_is_read_only_including_font_migration_and_backup_recovery() {
+        let fixture = Fixture::new();
+        let path = fixture.path();
+        Settings::load_from(&path, &std::sync::Mutex::new(None)).unwrap();
+        assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 0);
+        std::fs::write(&path, br#"{"font_size":16}"#).unwrap();
+        let s = Settings::load_from(&path, &std::sync::Mutex::new(None)).unwrap();
+        assert_eq!(s.font_size, 20);
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"font_size":16}"#);
+        std::fs::write(&path, b"broken").unwrap();
+        std::fs::write(path.with_extension("json.bak"), br#"{"volume":0.25}"#).unwrap();
+        let baseline = std::sync::Mutex::new(None);
+        let s = Settings::load_from(&path, &baseline).unwrap();
+        assert_eq!(s.volume, 0.25);
+        assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+        s.save_to(&path, &baseline).unwrap();
+        assert_eq!(
+            std::fs::read(path.with_extension("json.bak")).unwrap(),
+            br#"{"volume":0.25}"#
+        );
+    }
+
+    #[test]
+    fn later_reads_do_not_authorize_overwriting_external_changes() {
+        let fixture = Fixture::new();
+        let path = fixture.path();
+        let baseline = std::sync::Mutex::new(None);
+        let first = Settings::load_from(&path, &baseline).unwrap();
+        first.save_to(&path, &baseline).unwrap();
+        first.save_to(&path, &baseline).unwrap();
+        std::fs::write(&path, br#"{"volume":0.25}"#).unwrap();
+        assert_eq!(Settings::load_from(&path, &baseline).unwrap().volume, 0.25);
+        assert!(first.save_to(&path, &baseline).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"volume":0.25}"#);
+    }
+
+    #[test]
+    fn initial_read_error_cannot_be_mistaken_for_missing_config() {
+        let fixture = Fixture::new();
+        let path = fixture.path();
+        let baseline = std::sync::Mutex::new(None);
+        std::fs::create_dir(&path).unwrap();
+        assert!(Settings::load_from(&path, &baseline).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        assert!(Settings::default().save_to(&path, &baseline).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn recovered_settings_cannot_overwrite_a_changed_or_removed_backup() {
+        for primary in [None, Some(b"broken".as_slice())] {
+            for replacement in [None, Some(br#"{"volume":0.75}"#.as_slice())] {
+                let fixture = Fixture::new();
+                let path = fixture.path();
+                let backup = path.with_extension("json.bak");
+                if let Some(bytes) = primary {
+                    std::fs::write(&path, bytes).unwrap();
+                }
+                std::fs::write(&backup, br#"{"volume":0.25}"#).unwrap();
+                let file = SettingsFile::new(path.clone());
+                let settings = file.load().unwrap();
+                assert_eq!(settings.volume, 0.25);
+                match replacement {
+                    Some(bytes) => std::fs::write(&backup, bytes).unwrap(),
+                    None => std::fs::remove_file(&backup).unwrap(),
+                }
+                assert!(file.save(&settings).is_err());
+                assert_eq!(
+                    crate::core::storage::read_optional(&path)
+                        .unwrap()
+                        .as_deref(),
+                    primary
+                );
+                assert_eq!(
+                    crate::core::storage::read_optional(&backup)
+                        .unwrap()
+                        .as_deref(),
+                    replacement
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn backup_created_after_loading_defaults_is_an_external_change() {
+        let fixture = Fixture::new();
+        let path = fixture.path();
+        let file = SettingsFile::new(path.clone());
+        let settings = file.load().unwrap();
+        std::fs::write(path.with_extension("json.bak"), br#"{"volume":0.25}"#).unwrap();
+        assert!(file.save(&settings).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn export_rejects_settings_that_cannot_be_imported() {
+        let settings = Settings {
+            font: "x".repeat(crate::core::storage::MAX_JSON_BYTES),
+            ..Settings::default()
+        };
+        assert!(settings.export_json().is_err());
     }
 }

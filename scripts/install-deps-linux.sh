@@ -26,9 +26,9 @@ else
   exit 1
 fi
 
-if pkg-config --exists gtk4; then
+if pkg-config --atleast-version=4.12 gtk4; then
   echo "GTK4 $(pkg-config --modversion gtk4)"
 else
-  echo "软件包已装，但 pkg-config 仍缺少 gtk4。" >&2
+  echo "软件包已装，但 pkg-config 仍缺少 GTK4 4.12+。" >&2
   exit 1
 fi

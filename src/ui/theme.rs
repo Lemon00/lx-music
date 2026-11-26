@@ -1486,7 +1486,12 @@ fn css_font_family(user: &str) -> String {
     if user.is_empty() {
         system.into()
     } else {
-        let escaped = user.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped = user
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         format!("\"{escaped}\", {system}")
     }
 }
@@ -2617,12 +2622,20 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    #[test]
+    fn font_family_does_not_emit_css_line_breaks() {
+        let family = css_font_family("a\n\r\u{000c}b\"c\\d");
+        assert!(!family.chars().any(char::is_control));
+        assert!(family.starts_with("\"ab\\\"c\\\\d\""));
+    }
+
     /// Every theme must produce a stylesheet GTK can parse — a stray placeholder
     /// or missing brace would silently drop the whole provider at runtime.
     #[test]
     fn every_theme_css_parses() {
         // CssProvider requires an initialized GTK; headless CI just skips the parse.
         let parsed = gtk::init().is_ok() || gtk::is_initialized();
+        assert!(parsed || std::env::var_os("CI").is_none(), "CI 必须提供显示服务（例如 xvfb-run）来验证 GTK CSS");
         eprintln!("gtk initialized: {parsed}");
         let errors: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         for theme in Theme::all() {

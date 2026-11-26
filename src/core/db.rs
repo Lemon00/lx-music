@@ -5,9 +5,16 @@ use crate::core::models::{
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+struct DislikeRules {
+    original: Vec<String>,
+    normalized: Vec<String>,
+}
 
 pub struct Db {
+    path: PathBuf,
+    events: crate::core::events::EventBus<crate::core::events::DataEvent>,
     /// Writer connection (schema + mutations).
     conn: Mutex<Connection>,
     /// Separate reader so list refreshes are not blocked by a long write under WAL.
@@ -16,12 +23,12 @@ pub struct Db {
     revision: AtomicU64,
     /// Download-queue mutations only — kept apart so a favorite cannot reload downloads.
     download_revision: AtomicU64,
-    dislikes: Mutex<Option<Vec<String>>>,
+    dislikes: Mutex<Option<Arc<DislikeRules>>>,
 }
 
 impl Db {
     pub fn open(path: PathBuf) -> anyhow::Result<Self> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let open_pragmas = "
@@ -72,6 +79,10 @@ impl Db {
                 rlyric TEXT,
                 lxlyric TEXT
             );
+            CREATE TABLE IF NOT EXISTS lyric_offset (
+                id TEXT PRIMARY KEY,
+                offset_ms INTEGER NOT NULL CHECK(offset_ms BETWEEN -600000 AND 600000)
+            );
             CREATE TABLE IF NOT EXISTS music_url (
                 id TEXT PRIMARY KEY,
                 url TEXT NOT NULL
@@ -100,15 +111,39 @@ impl Db {
             );
             ",
         )?;
-        // Added after the first release; ignore the error when it already exists.
-        let _ = conn.execute("ALTER TABLE my_list_music_info ADD COLUMN meta TEXT", []);
-        let _ = conn.execute(
-            "ALTER TABLE download_list ADD COLUMN music_id TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        Self::backfill_download_music_ids(&conn);
-        Self::migrate_music_order(&mut conn);
+        // Only an already-present column is harmless; other migration errors
+        // must prevent opening a partially upgraded database.
+        for (table, column, sql) in [
+            (
+                "my_list_music_info",
+                "meta",
+                "ALTER TABLE my_list_music_info ADD COLUMN meta TEXT",
+            ),
+            (
+                "download_list",
+                "music_id",
+                "ALTER TABLE download_list ADD COLUMN music_id TEXT NOT NULL DEFAULT ''",
+            ),
+        ] {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                params![table, column],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                conn.execute(sql, [])?;
+            }
+        }
+        Self::backfill_download_music_ids(&mut conn)?;
+        Self::migrate_music_order(&mut conn)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_music_list ON my_list_music_info(list_id);
+             CREATE INDEX IF NOT EXISTS idx_download_music ON download_list(music_id, status);
+             CREATE INDEX IF NOT EXISTS idx_download_path ON download_list(save_path, status);",
+        )?;
         let db = Self {
+            path: path.canonicalize()?,
+            events: Default::default(),
             conn: Mutex::new(conn),
             reader: Mutex::new(reader),
             revision: AtomicU64::new(1),
@@ -121,24 +156,24 @@ impl Db {
 
     /// Older rows only carry the song inside `music_json`; backfill the indexed
     /// id so song rows can look up completion without deserializing every task.
-    fn backfill_download_music_ids(conn: &Connection) {
-        let rows: Vec<(String, String)> = conn
+    fn backfill_download_music_ids(conn: &mut Connection) -> anyhow::Result<()> {
+        let tx = conn.transaction()?;
+        let rows: Vec<(String, String)> = tx
             .prepare("SELECT id, music_json FROM download_list WHERE music_id = ''")
             .and_then(|mut stmt| {
-                stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .map(|rows| rows.filter_map(|r| r.ok()).collect())
-            })
-            .unwrap_or_default();
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+            })?;
         for (id, raw) in rows {
             if let Ok(music) = serde_json::from_str::<MusicInfo>(&raw) {
-                let _ = conn.execute(
+                tx.execute(
                     "UPDATE download_list SET music_id = ?1 WHERE id = ?2",
                     params![music.id, id],
-                );
+                )?;
             }
         }
+        tx.commit()?;
+        Ok(())
     }
 
     /// One-time repair for legacy order rows.
@@ -149,24 +184,23 @@ impl Db {
     /// `list_musics` returned that song twice. This keeps the earliest row,
     /// renumbers each list into a stable 1..N sequence, then adds the unique
     /// index that makes the existing `INSERT OR REPLACE` a real upsert.
-    fn migrate_music_order(conn: &mut Connection) {
+    fn migrate_music_order(conn: &mut Connection) -> anyhow::Result<()> {
         const INDEX_SQL: &str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_list_music_order \
                                  ON my_list_music_info_order (list_id, music_info_id);";
         let migrated = conn
-            .query_row("SELECT 1 FROM kv WHERE k = 'order_migration_v2'", [], |_| Ok(()))
-            .is_ok();
+            .query_row(
+                "SELECT 1 FROM kv WHERE k = 'order_migration_v2'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
         if migrated {
-            let _ = conn.execute_batch(INDEX_SQL);
-            return;
+            conn.execute_batch(INDEX_SQL)?;
+            return Ok(());
         }
-        let tx = match conn.transaction() {
-            Ok(tx) => tx,
-            Err(e) => {
-                eprintln!("db: music order migration could not start: {e}");
-                return;
-            }
-        };
-        let result = tx.execute_batch(
+        let tx = conn.transaction()?;
+        tx.execute_batch(
             "
             DELETE FROM my_list_music_info_order
              WHERE rowid NOT IN (
@@ -175,10 +209,7 @@ impl Db {
             CREATE TEMP TABLE _lx_order_fix (rid INTEGER PRIMARY KEY, ord INTEGER NOT NULL);
             INSERT INTO _lx_order_fix (rid, ord)
                  SELECT a.rowid,
-                        1 + (SELECT COUNT(*) FROM my_list_music_info_order b
-                              WHERE b.list_id = a.list_id
-                                AND (b.ord < a.ord
-                                     OR (b.ord = a.ord AND b.music_info_id < a.music_info_id)))
+                        ROW_NUMBER() OVER (PARTITION BY a.list_id ORDER BY a.ord, a.music_info_id)
                    FROM my_list_music_info_order a;
             UPDATE my_list_music_info_order
                SET ord = (SELECT f.ord FROM _lx_order_fix f
@@ -190,15 +221,16 @@ impl Db {
                 ON my_list_music_info_order (list_id, music_info_id);
             INSERT OR REPLACE INTO kv (k, v) VALUES ('order_migration_v2', '1');
             ",
-        );
-        match result {
-            Ok(()) => {
-                if let Err(e) = tx.commit() {
-                    eprintln!("db: music order migration commit failed: {e}");
-                }
-            }
-            Err(e) => eprintln!("db: music order migration failed: {e}"),
-        }
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn subscribe(
+        &self,
+        listener: impl Fn(crate::core::events::DataEvent) + Send + Sync + 'static,
+    ) -> crate::core::events::Subscription<crate::core::events::DataEvent> {
+        self.events.subscribe(listener)
     }
 
     pub fn revision(&self) -> u64 {
@@ -212,13 +244,15 @@ impl Db {
     /// Library / playlist mutations that the visible page must reload.
     fn bump(&self) {
         self.revision.fetch_add(1, Ordering::Relaxed);
-        crate::ui::bus::emit(crate::ui::bus::UiWake::Data);
+        self.events
+            .emit(crate::core::events::DataEvent::LibraryChanged);
     }
 
     /// Download-list mutations — only the Download page / worker care.
     fn bump_download(&self) {
         self.download_revision.fetch_add(1, Ordering::Relaxed);
-        crate::ui::bus::emit(crate::ui::bus::UiWake::Download);
+        self.events
+            .emit(crate::core::events::DataEvent::DownloadsChanged);
     }
 
     fn ensure_builtin_lists(&self) -> anyhow::Result<()> {
@@ -240,23 +274,57 @@ impl Db {
 
     pub fn lists(&self) -> anyhow::Result<Vec<Playlist>> {
         let conn = self.reader.lock().unwrap();
+        Self::lists_on(&conn)
+    }
+
+    /// Sidebar counts do not need to deserialize every song's SDK metadata.
+    pub fn lists_with_counts(&self) -> anyhow::Result<Vec<(Playlist, usize)>> {
+        let mut conn = self.reader.lock().unwrap();
+        let tx = conn.transaction()?;
+        let lists = Self::lists_on(&tx)?;
+        let counts = {
+            let mut stmt =
+                tx.prepare("SELECT list_id, COUNT(*) FROM my_list_music_info GROUP BY list_id")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?
+        };
+        tx.commit()?;
+        Ok(lists
+            .into_iter()
+            .map(|list| {
+                let count = counts.get(&list.id).copied().unwrap_or(0);
+                (list, count)
+            })
+            .collect())
+    }
+
+    fn lists_on(conn: &Connection) -> anyhow::Result<Vec<Playlist>> {
         let mut stmt = conn.prepare(
             "SELECT id, name, source, source_list_id, position FROM my_list ORDER BY position, name",
         )?;
         let rows = stmt.query_map([], |row| {
             let source: Option<String> = row.get(2)?;
+            let id: String = row.get(0)?;
+            if id.trim().is_empty() {
+                return Err(invalid_column(0, "列表 ID 为空"));
+            }
             Ok(Playlist {
-                id: row.get(0)?,
+                id,
                 name: row.get(1)?,
-                source: source.map(|s| Source::from_id(&s)),
+                source: source
+                    .map(|s| Source::try_from_id(&s).ok_or_else(|| invalid_column(2, "未知音源")))
+                    .transpose()?,
                 source_list_id: row.get(3)?,
                 position: row.get(4)?,
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn add_list(&self, list: &Playlist) -> anyhow::Result<()> {
+        anyhow::ensure!(!list.id.trim().is_empty(), "列表 ID 为空");
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO my_list (id, name, source, source_list_id, position) VALUES (?1,?2,?3,?4,?5)",
@@ -268,15 +336,23 @@ impl Db {
                 list.position
             ],
         )?;
+        drop(conn);
         self.bump();
         Ok(())
     }
 
     pub fn rename_list(&self, id: &str, name: &str) -> anyhow::Result<()> {
-        self.conn.lock().unwrap().execute(
+        let name = name.trim();
+        anyhow::ensure!(!name.is_empty(), "歌单名称不能为空");
+        anyhow::ensure!(
+            !matches!(id, LIST_DEFAULT | LIST_LOVE | LIST_TEMP | LIST_DOWNLOAD),
+            "内置列表不能重命名"
+        );
+        let changed = self.conn.lock().unwrap().execute(
             "UPDATE my_list SET name = ?1 WHERE id = ?2",
             params![name, id],
         )?;
+        anyhow::ensure!(changed > 0, "歌单已不存在");
         self.bump();
         Ok(())
     }
@@ -285,38 +361,98 @@ impl Db {
         if matches!(id, LIST_DEFAULT | LIST_LOVE | LIST_TEMP | LIST_DOWNLOAD) {
             return Ok(());
         }
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM my_list_music_info WHERE list_id = ?1", params![id])?;
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM my_list_music_info WHERE list_id = ?1",
+            params![id],
+        )?;
+        tx.execute(
             "DELETE FROM my_list_music_info_order WHERE list_id = ?1",
             params![id],
         )?;
-        conn.execute("DELETE FROM my_list WHERE id = ?1", params![id])?;
+        tx.execute("DELETE FROM my_list WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        drop(conn);
         self.bump();
         Ok(())
     }
 
     pub fn list_musics(&self, list_id: &str) -> anyhow::Result<Vec<MusicInfo>> {
-        // UI / queue paths do not need SDK meta JSON; playback hydrates via enrich_meta.
+        self.list_musics_full(list_id)
+    }
+
+    /// Literal substring search in one playlist. Query work is explicit; only one
+    /// page of complete playback records leaves SQLite (including SDK metadata).
+    pub fn search_list_musics(
+        &self,
+        list_id: &str,
+        query: &str,
+        page: u32,
+    ) -> anyhow::Result<crate::core::models::MusicPage> {
+        anyhow::ensure!(query.chars().count() <= 256, "搜索关键词过长");
         let conn = self.reader.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT m.id, m.name, m.singer, m.album, m.source, m.interval, m.duration_ms,
-                    m.pic_url, m.file_path, m.song_id, m.qualitys
+                    m.pic_url, m.file_path, m.song_id, m.qualitys, m.meta
              FROM my_list_music_info m
              LEFT JOIN my_list_music_info_order o
                ON o.list_id = m.list_id AND o.music_info_id = m.id
-             WHERE m.list_id = ?1
-             ORDER BY COALESCE(o.ord, 0), m.name",
+             WHERE m.list_id = ?1 AND
+               (instr(lower(m.name), lower(?2)) > 0 OR
+                instr(lower(m.singer), lower(?2)) > 0 OR
+                instr(lower(m.album), lower(?2)) > 0)
+             ORDER BY COALESCE(o.ord, 0), m.name, m.id
+             LIMIT 101 OFFSET ?3",
         )?;
-        let rows = stmt.query_map(params![list_id], map_music_slim)?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let rows = stmt.query_map(
+            params![list_id, query.trim(), i64::from(page.max(1) - 1) * 100],
+            map_music,
+        )?;
+        let mut songs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_more = songs.len() > 100;
+        songs.truncate(100);
+        Ok(crate::core::models::MusicPage { songs, has_more })
     }
 
-    /// Full-fidelity variant for backups: unlike `list_musics` it keeps the
-    /// SDK `meta` payload that custom JS sources need to resolve a URL after
-    /// an export -> clear -> import round trip.
+    pub fn lyric_offset(&self, id: &str) -> anyhow::Result<i64> {
+        Ok(self
+            .reader
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT offset_ms FROM lyric_offset WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    pub fn set_lyric_offset(&self, id: &str, offset_ms: i64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (-600_000..=600_000).contains(&offset_ms),
+            "歌词微调范围为前后 10 分钟"
+        );
+        let conn = self.conn.lock().unwrap();
+        if offset_ms == 0 {
+            conn.execute("DELETE FROM lyric_offset WHERE id = ?1", params![id])?;
+        } else {
+            conn.execute(
+                "INSERT OR REPLACE INTO lyric_offset (id, offset_ms) VALUES (?1, ?2)",
+                params![id, offset_ms],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Preserve SDK metadata for both playback and backup round trips.
     fn list_musics_full(&self, list_id: &str) -> anyhow::Result<Vec<MusicInfo>> {
         let conn = self.reader.lock().unwrap();
+        Self::list_musics_on(&conn, list_id)
+    }
+
+    fn list_musics_on(conn: &Connection, list_id: &str) -> anyhow::Result<Vec<MusicInfo>> {
         let mut stmt = conn.prepare(
             "SELECT m.id, m.name, m.singer, m.album, m.source, m.interval, m.duration_ms,
                     m.pic_url, m.file_path, m.song_id, m.qualitys, m.meta
@@ -327,27 +463,69 @@ impl Db {
              ORDER BY COALESCE(o.ord, 0), m.name",
         )?;
         let rows = stmt.query_map(params![list_id], map_music)?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    pub fn add_musics(&self, list_id: &str, musics: &[MusicInfo], to_top: bool) -> anyhow::Result<()> {
+    pub fn add_musics(
+        &self,
+        list_id: &str,
+        musics: &[MusicInfo],
+        to_top: bool,
+    ) -> anyhow::Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        Self::add_musics_transaction(&tx, list_id, musics, to_top)?;
+        tx.commit()?;
+        drop(conn);
+        self.bump();
+        Ok(())
+    }
+
+    fn add_musics_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        list_id: &str,
+        musics: &[MusicInfo],
+        to_top: bool,
+    ) -> anyhow::Result<()> {
         // Append continues from the tail; only prepend needs the head. With a
         // unique (list_id, music_info_id) index the REPLACE below is an upsert,
         // so re-importing a song moves it instead of duplicating it.
+        if musics.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM my_list WHERE id = ?1)",
+                params![list_id],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "目标列表不存在: {list_id}"
+        );
         let base_sql = if to_top {
             "SELECT COALESCE(MIN(ord), 0) FROM my_list_music_info_order WHERE list_id = ?1"
         } else {
             "SELECT COALESCE(MAX(ord), 0) FROM my_list_music_info_order WHERE list_id = ?1"
         };
         let start: i64 = tx.query_row(base_sql, params![list_id], |r| r.get(0))?;
-        let batch_len = musics.len() as i64;
+        let batch_len = i64::try_from(musics.len())?;
+        let first_ord = if to_top {
+            start.checked_sub(batch_len)
+        } else {
+            start.checked_add(1)
+        }
+        .ok_or_else(|| anyhow::anyhow!("歌单排序值超出范围"))?;
         for (i, music) in musics.iter().enumerate() {
+            anyhow::ensure!(!music.id.trim().is_empty(), "歌曲 ID 为空");
+            let duration_ms = i64::try_from(music.duration_ms)
+                .map_err(|_| anyhow::anyhow!("歌曲时长超出数据库范围: {}", music.id))?;
+            let ord = first_ord
+                .checked_add(i64::try_from(i)?)
+                .ok_or_else(|| anyhow::anyhow!("歌单排序值超出范围"))?;
             tx.execute(
                 "INSERT OR REPLACE INTO my_list_music_info
                  (id, list_id, name, singer, album, source, interval, duration_ms, pic_url, file_path, song_id, qualitys, meta)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,
+                    COALESCE(?13, (SELECT meta FROM my_list_music_info WHERE id=?1 AND list_id=?2)))",
                 params![
                     music.id,
                     list_id,
@@ -356,33 +534,35 @@ impl Db {
                     music.album,
                     music.source.id(),
                     music.interval,
-                    music.duration_ms as i64,
+                    duration_ms,
                     music.pic_url,
                     music.file_path,
                     music.song_id,
-                    serde_json::to_string(&music.qualitys).unwrap_or_else(|_| "[]".into()),
+                    serde_json::to_string(&music.qualitys)?,
                     music.meta.as_ref().map(|m| m.to_string()),
                 ],
             )?;
             // A prepended batch must keep its input order: the first item gets
             // the smallest ordinal, not the largest.
-            let ord = if to_top {
-                start - batch_len + i as i64
-            } else {
-                start + 1 + i as i64
-            };
             tx.execute(
                 "INSERT OR REPLACE INTO my_list_music_info_order (list_id, music_info_id, ord) VALUES (?1,?2,?3)",
                 params![list_id, music.id, ord],
             )?;
         }
-        tx.commit()?;
-        self.bump();
         Ok(())
     }
 
     pub fn remove_musics(&self, list_id: &str, ids: &[String]) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::remove_musics_on(&tx, list_id, ids)?;
+        tx.commit()?;
+        drop(conn);
+        self.bump();
+        Ok(())
+    }
+
+    fn remove_musics_on(conn: &Connection, list_id: &str, ids: &[String]) -> anyhow::Result<()> {
         for id in ids {
             conn.execute(
                 "DELETE FROM my_list_music_info WHERE list_id = ?1 AND id = ?2",
@@ -393,8 +573,29 @@ impl Db {
                 params![list_id, id],
             )?;
         }
-        self.bump();
         Ok(())
+    }
+
+    /// Read/modify/write shares one SQLite transaction across every application
+    /// entry point and connection. The reader connection is only for display.
+    pub fn toggle_favorite(&self, music: &MusicInfo, to_top: bool) -> anyhow::Result<bool> {
+        anyhow::ensure!(!music.id.trim().is_empty(), "歌曲 ID 为空");
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let loved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM my_list_music_info WHERE list_id = ?1 AND id = ?2)",
+            params![LIST_LOVE, music.id],
+            |row| row.get(0),
+        )?;
+        if loved {
+            Self::remove_musics_on(&tx, LIST_LOVE, std::slice::from_ref(&music.id))?;
+        } else {
+            Self::add_musics_transaction(&tx, LIST_LOVE, std::slice::from_ref(music), to_top)?;
+        }
+        tx.commit()?;
+        drop(conn);
+        self.bump();
+        Ok(!loved)
     }
 
     /// Non-blocking `has_in_list` for per-frame / per-row UI checks.
@@ -403,9 +604,7 @@ impl Db {
         let mut stmt = conn
             .prepare("SELECT 1 FROM my_list_music_info WHERE list_id = ?1 AND id = ?2 LIMIT 1")
             .ok()?;
-        let hit = stmt
-            .exists(params![list_id, music_id])
-            .unwrap_or(false);
+        let hit = stmt.exists(params![list_id, music_id]).ok()?;
         Some(hit)
     }
 
@@ -498,10 +697,17 @@ impl Db {
     }
 
     pub fn set_kv(&self, k: &str, v: &str) {
-        let _ = self.conn.lock().unwrap().execute(
+        if let Err(error) = self.try_set_kv(k, v) {
+            eprintln!("保存数据库设置 {k} 失败: {error}");
+        }
+    }
+
+    pub fn try_set_kv(&self, k: &str, v: &str) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
             "INSERT OR REPLACE INTO kv (k, v) VALUES (?1, ?2)",
             params![k, v],
-        );
+        )?;
+        Ok(())
     }
 
     pub fn get_kv(&self, k: &str) -> Option<String> {
@@ -530,55 +736,101 @@ impl Db {
         let mut stmt = conn
             .prepare("SELECT keyword FROM search_history ORDER BY ts DESC LIMIT ?1")
             .ok()?;
-        let rows = stmt.query_map(params![limit as i64], |r| r.get(0)).ok()?;
-        Some(rows.filter_map(|r| r.ok()).collect())
+        let rows = stmt
+            .query_map(params![i64::try_from(limit).ok()?], |r| r.get(0))
+            .ok()?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().ok()
     }
 
     pub fn clear_history(&self) {
-        let _ = self.conn.lock().unwrap().execute("DELETE FROM search_history", []);
-    }
-
-    pub fn add_dislike(&self, rule: &str) {
-        let _ = self.conn.lock().unwrap().execute(
-            "INSERT OR IGNORE INTO dislike (rule) VALUES (?1)",
-            params![rule],
-        );
-        *self.dislikes.lock().unwrap() = None;
-        self.bump();
-    }
-
-    pub fn dislikes(&self) -> Vec<String> {
-        if let Some(cached) = self.dislikes.lock().unwrap().as_ref() {
-            return cached.clone();
-        }
-        let conn = self.reader.lock().unwrap();
-        let mut stmt = match conn.prepare("SELECT rule FROM dislike ORDER BY rule") {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let rules = stmt
-            .query_map([], |r| r.get(0))
-            .map(|rows| rows.filter_map(|r| r.ok()).collect::<Vec<String>>())
-            .unwrap_or_default();
-        drop(stmt);
-        drop(conn);
-        *self.dislikes.lock().unwrap() = Some(rules.clone());
-        rules
-    }
-
-    pub fn remove_dislike(&self, rule: &str) {
         let _ = self
             .conn
             .lock()
             .unwrap()
-            .execute("DELETE FROM dislike WHERE rule = ?1", params![rule]);
-        *self.dislikes.lock().unwrap() = None;
-        self.bump();
+            .execute("DELETE FROM search_history", []);
+    }
+
+    pub fn add_dislike(&self, rule: &str) {
+        if let Err(error) = self.try_add_dislike(rule) {
+            eprintln!("添加不喜欢规则失败: {error}");
+        }
+    }
+
+    pub fn try_add_dislike(&self, rule: &str) -> anyhow::Result<()> {
+        self.mutate_dislikes(
+            "INSERT OR IGNORE INTO dislike (rule) VALUES (?1)",
+            params![rule.trim()],
+        )
+    }
+
+    fn mutate_dislikes(&self, sql: &str, params: impl rusqlite::Params) -> anyhow::Result<()> {
+        let changed = self.conn.lock().unwrap().execute(sql, params)?;
+        if changed > 0 {
+            *self.dislikes.lock().unwrap() = None;
+            self.bump();
+        }
+        Ok(())
+    }
+
+    pub fn dislikes(&self) -> Vec<String> {
+        self.dislike_rules()
+            .map(|rules| rules.original.clone())
+            .unwrap_or_default()
+    }
+
+    fn dislike_rules(&self) -> Option<Arc<DislikeRules>> {
+        // Keep invalidation ordered after publishing this snapshot. Otherwise a
+        // concurrent writer can invalidate, then be overwritten by an old read.
+        let mut cache = self.dislikes.lock().unwrap();
+        if let Some(cached) = cache.as_ref() {
+            return Some(cached.clone());
+        }
+        let conn = self.reader.lock().unwrap();
+        let mut stmt = match conn.prepare("SELECT rule FROM dislike ORDER BY rule") {
+            Ok(s) => s,
+            Err(error) => {
+                eprintln!("读取不喜欢规则失败: {error}");
+                return None;
+            }
+        };
+        let rules = match stmt
+            .query_map([], |r| r.get(0))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
+        {
+            Ok(rules) => rules,
+            Err(error) => {
+                eprintln!("读取不喜欢规则失败: {error}");
+                return None;
+            }
+        };
+        drop(stmt);
+        drop(conn);
+        let normalized = rules
+            .iter()
+            .map(|rule| rule.trim().to_lowercase())
+            .filter(|rule| !rule.is_empty())
+            .collect();
+        let rules = Arc::new(DislikeRules {
+            original: rules,
+            normalized,
+        });
+        *cache = Some(rules.clone());
+        Some(rules)
+    }
+
+    pub fn remove_dislike(&self, rule: &str) {
+        if let Err(error) =
+            self.mutate_dislikes("DELETE FROM dislike WHERE rule = ?1", params![rule])
+        {
+            eprintln!("删除不喜欢规则失败: {error}");
+        }
     }
 
     pub fn is_disliked(&self, music: &MusicInfo) -> bool {
-        let rules = self.dislikes();
-        if rules.is_empty() {
+        let Some(rules) = self.dislike_rules() else {
+            return false;
+        };
+        if rules.normalized.is_empty() {
             return false;
         }
         let text = format!(
@@ -587,78 +839,129 @@ impl Db {
             music.singer.to_lowercase(),
             music.album.to_lowercase()
         );
-        rules
-            .iter()
-            .map(|rule| rule.trim().to_lowercase())
-            .any(|rule| !rule.is_empty() && text.contains(&rule))
+        rules.normalized.iter().any(|rule| text.contains(rule))
     }
 
     pub fn clear_dislike(&self) {
-        let _ = self.conn.lock().unwrap().execute("DELETE FROM dislike", []);
-        *self.dislikes.lock().unwrap() = None;
-        self.bump();
+        if let Err(error) = self.mutate_dislikes("DELETE FROM dislike", []) {
+            eprintln!("清空不喜欢规则失败: {error}");
+        }
     }
 
     pub fn export_dislikes_json(&self) -> anyhow::Result<String> {
-        Ok(serde_json::to_string_pretty(&self.dislikes())?)
+        // Backups must fail on a read error instead of exporting a cached or
+        // partially decoded empty list as a successful snapshot.
+        let conn = self.reader.lock().unwrap();
+        Ok(serde_json::to_string_pretty(&Self::dislikes_on(&conn)?)?)
+    }
+
+    fn dislikes_on(conn: &Connection) -> anyhow::Result<Vec<String>> {
+        let mut stmt = conn.prepare("SELECT rule FROM dislike ORDER BY rule")?;
+        let rules = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rules)
     }
 
     pub fn import_dislikes_json(&self, raw: &str) -> anyhow::Result<usize> {
-        let rules: Vec<String> = serde_json::from_str(raw)?;
-        let count = rules.len();
-        for rule in rules {
-            self.add_dislike(&rule);
-        }
-        Ok(count)
+        self.import_snapshot_json("[]", raw).map(|counts| counts.1)
     }
 
     pub fn save_download(&self, task: &DownloadTask) -> anyhow::Result<()> {
-        self.conn.lock().unwrap().execute(
+        Self::write_download(&self.conn.lock().unwrap(), task)?;
+        self.bump_download();
+        Ok(())
+    }
+
+    /// Check and insert under the same write transaction, including across processes.
+    pub fn enqueue_download(&self, task: &DownloadTask) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            task.status == DownloadStatus::Waiting,
+            "新任务必须处于等待状态"
+        );
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM download_list WHERE save_path = ?1 AND status IN ('Waiting','Run','Pause'))",
+            params![task.save_path], |row| row.get(0),
+        )?;
+        if exists {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM download_list WHERE id = ?1)",
+                params![task.id],
+                |row| row.get::<_, bool>(0),
+            )?,
+            "下载任务 ID 已存在: {}",
+            task.id
+        );
+        Self::write_download(&tx, task)?;
+        tx.commit()?;
+        drop(conn);
+        self.bump_download();
+        Ok(true)
+    }
+
+    fn write_download(conn: &Connection, task: &DownloadTask) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !task.id.trim().is_empty() && !task.music.id.trim().is_empty(),
+            "下载任务或歌曲 ID 为空"
+        );
+        anyhow::ensure!(!task.save_path.trim().is_empty(), "下载路径为空");
+        let downloaded = i64::try_from(task.downloaded)?;
+        let total = i64::try_from(task.total)?;
+        conn.execute(
             "INSERT OR REPLACE INTO download_list
              (id, status, status_text, downloaded, total, quality, save_path, music_json, music_id)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 task.id,
-                format!("{:?}", task.status),
+                task.status.as_str(),
                 task.status_text,
-                task.downloaded as i64,
-                task.total as i64,
+                downloaded,
+                total,
                 task.quality.as_str(),
                 task.save_path,
                 serde_json::to_string(&task.music)?,
                 task.music.id
             ],
         )?;
-        self.bump_download();
         Ok(())
     }
 
+    pub fn claim_download(&self, id: &str) -> anyhow::Result<bool> {
+        let changed = self.conn.lock().unwrap().execute(
+            "UPDATE download_list SET status='Run', status_text='下载中' WHERE id=?1 AND status='Waiting'",
+            params![id],
+        )?;
+        if changed > 0 {
+            self.bump_download();
+        }
+        Ok(changed == 1)
+    }
+
     /// Cheap busy check for startup: no `music_json` deserialize.
-    pub fn has_pending_downloads(&self) -> bool {
-        self.pending_download_count() > 0
+    pub fn has_pending_downloads(&self) -> anyhow::Result<bool> {
+        Ok(self.try_pending_download_count()? > 0)
     }
 
     /// Sidebar badge / wake path — COUNT only, never touches `music_json`.
     pub fn pending_download_count(&self) -> usize {
-        let conn = self.reader.lock().unwrap();
-        conn.query_row(
-            "SELECT COUNT(*) FROM download_list WHERE status IN ('Waiting', 'Run')",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map(|n| n as usize)
-        .unwrap_or(0)
+        self.try_pending_download_count().unwrap_or_else(|error| {
+            eprintln!("读取下载任务数量失败: {error}");
+            0
+        })
     }
 
-    /// Cheap enqueue dedupe: path match only, no `music_json` deserialize.
-    pub fn has_download_path(&self, save_path: &str) -> bool {
+    pub fn try_pending_download_count(&self) -> anyhow::Result<usize> {
         let conn = self.reader.lock().unwrap();
-        conn.query_row(
-            "SELECT 1 FROM download_list WHERE save_path = ?1 LIMIT 1",
-            params![save_path],
-            |_| Ok(()),
-        )
-        .is_ok()
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM download_list WHERE status IN ('Waiting', 'Run')",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     /// Song rows know `music.id`, not the UUID of the download task.
@@ -679,82 +982,141 @@ impl Db {
             params![id],
             |row| {
                 let status: String = row.get(0)?;
-                Ok(match status.as_str() {
-                    "Run" => DownloadStatus::Run,
-                    "Pause" => DownloadStatus::Pause,
-                    "Error" => DownloadStatus::Error,
-                    "Completed" => DownloadStatus::Completed,
-                    _ => DownloadStatus::Waiting,
-                })
+                DownloadStatus::from_str(&status).ok_or_else(|| invalid_column(0, "未知下载状态"))
             },
         )
         .ok()
     }
 
     pub fn downloads(&self) -> Vec<DownloadTask> {
+        self.try_downloads().unwrap_or_else(|error| {
+            eprintln!("读取下载列表失败: {error}");
+            Vec::new()
+        })
+    }
+
+    pub fn try_downloads(&self) -> anyhow::Result<Vec<DownloadTask>> {
         let conn = self.reader.lock().unwrap();
-        let mut stmt = match conn.prepare(
-            "SELECT id, status, status_text, downloaded, total, quality, save_path, music_json FROM download_list",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        stmt.query_map([], |row| {
+        let mut stmt = conn.prepare(
+            "SELECT id, status, status_text, downloaded, total, quality, save_path, music_json, music_id FROM download_list",
+        )?;
+        let rows = stmt.query_map([], |row| {
             let status: String = row.get(1)?;
             let music_json: String = row.get(7)?;
-            let music: MusicInfo = serde_json::from_str(&music_json).unwrap_or_default();
+            let music: MusicInfo = serde_json::from_str(&music_json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    7,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            if music.id.trim().is_empty() {
+                return Err(invalid_column(7, "歌曲 ID 为空"));
+            }
+            let id: String = row.get(0)?;
+            if id.trim().is_empty() {
+                return Err(invalid_column(0, "下载任务 ID 为空"));
+            }
+            let save_path: String = row.get(6)?;
+            if save_path.trim().is_empty() {
+                return Err(invalid_column(6, "下载路径为空"));
+            }
+            if row.get::<_, String>(8)? != music.id {
+                return Err(invalid_column(8, "下载歌曲索引与任务内容不一致"));
+            }
             Ok(DownloadTask {
-                id: row.get(0)?,
+                id,
                 music,
-                status: match status.as_str() {
-                    "Run" => DownloadStatus::Run,
-                    "Pause" => DownloadStatus::Pause,
-                    "Error" => DownloadStatus::Error,
-                    "Completed" => DownloadStatus::Completed,
-                    _ => DownloadStatus::Waiting,
-                },
+                status: DownloadStatus::from_str(&status)
+                    .ok_or_else(|| invalid_column(1, "未知下载状态"))?,
                 status_text: row.get(2)?,
-                downloaded: row.get::<_, i64>(3)? as u64,
-                total: row.get::<_, i64>(4)? as u64,
-                quality: Quality::from_str(&row.get::<_, String>(5)?),
-                save_path: row.get(6)?,
+                downloaded: row.get(3)?,
+                total: row.get(4)?,
+                quality: Quality::try_from_str(&row.get::<_, String>(5)?)
+                    .ok_or_else(|| invalid_column(5, "未知下载音质"))?,
+                save_path,
             })
-        })
-        .map(|rows| rows.filter_map(|r| r.ok()).collect())
-        .unwrap_or_default()
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    pub fn remove_download(&self, id: &str) {
-        let _ = self
-            .conn
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM download_list WHERE id = ?1", params![id]);
-        self.bump_download();
-    }
-
-    pub fn set_download_status(&self, id: &str, status: DownloadStatus, text: &str) {
-        let _ = self.conn.lock().unwrap().execute(
-            "UPDATE download_list SET status = ?1, status_text = ?2 WHERE id = ?3",
-            params![format!("{:?}", status), text, id],
-        );
-        self.bump_download();
-    }
-
-    /// A process killed mid-transfer leaves `Run` rows behind forever; they
-    /// also occupy the concurrency slots. Requeue them on worker startup.
-    pub fn recover_downloads(&self) {
+    pub fn remove_download(&self, id: &str) -> anyhow::Result<bool> {
         let changed = self
             .conn
             .lock()
             .unwrap()
-            .execute(
-                "UPDATE download_list SET status = 'Waiting', status_text = '等待下载' WHERE status = 'Run'",
-                [],
-            )
-            .unwrap_or(0);
+            .execute("DELETE FROM download_list WHERE id = ?1", params![id])?;
         if changed > 0 {
             self.bump_download();
+        }
+        Ok(changed > 0)
+    }
+
+    /// Apply only valid user transitions. Late worker completions remain guarded
+    /// by `finish_download` and cannot overwrite a pause or resurrect removal.
+    pub fn set_download_status(
+        &self,
+        id: &str,
+        status: DownloadStatus,
+        text: &str,
+    ) -> anyhow::Result<bool> {
+        let allowed = match status {
+            DownloadStatus::Pause => "status IN ('Waiting', 'Run')",
+            DownloadStatus::Waiting => "status IN ('Pause', 'Error')",
+            _ => anyhow::bail!("不允许的下载状态转换"),
+        };
+        let sql = format!(
+            "UPDATE download_list SET status = ?1, status_text = ?2 WHERE id = ?3 AND {allowed}"
+        );
+        let changed = self
+            .conn
+            .lock()
+            .unwrap()
+            .execute(&sql, params![status.as_str(), text, id])?;
+        if changed > 0 {
+            self.bump_download();
+        }
+        Ok(changed > 0)
+    }
+
+    fn mutate_downloads(&self, sql: &str, params: impl rusqlite::Params) -> anyhow::Result<()> {
+        let changed = self.conn.lock().unwrap().execute(sql, params)?;
+        if changed > 0 {
+            self.bump_download();
+        }
+        Ok(())
+    }
+
+    /// One scheduler owns recovery and file writers for this database. Hold
+    /// this lock until every owned transfer has finished, including on unwind.
+    pub(crate) fn lock_download_worker(&self) -> anyhow::Result<std::fs::File> {
+        let mut lock_path = self.path.as_os_str().to_os_string();
+        lock_path.push(".downloads.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(PathBuf::from(lock_path))?;
+        file.try_lock()
+            .map_err(|error| anyhow::anyhow!("已有下载调度器使用此数据库: {error}"))?;
+        Ok(file)
+    }
+
+    /// Caller must own the download-worker lock before recovering abandoned jobs.
+    pub(crate) fn try_recover_downloads(&self) -> anyhow::Result<()> {
+        self.mutate_downloads(
+            "UPDATE download_list SET status = 'Waiting', status_text = '等待下载' WHERE status = 'Run'",
+            [],
+        )
+    }
+
+    pub fn recover_downloads(&self) {
+        if let Err(error) = self
+            .lock_download_worker()
+            .and_then(|_lock| self.try_recover_downloads())
+        {
+            eprintln!("恢复下载任务失败: {error}");
         }
     }
 
@@ -764,24 +1126,43 @@ impl Db {
     /// No UI wake: the download page shows status text, not byte progress, and
     /// emitting here rebuilt the whole list ~2.5×/s while a transfer ran.
     pub fn set_download_progress(&self, id: &str, downloaded: u64, total: u64) {
-        let _ = self.conn.lock().unwrap().execute(
+        if let Err(error) = self.try_set_download_progress(id, downloaded, total) {
+            eprintln!("保存下载进度失败: {error}");
+        }
+    }
+
+    pub fn try_set_download_progress(
+        &self,
+        id: &str,
+        downloaded: u64,
+        total: u64,
+    ) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
             "UPDATE download_list SET downloaded = ?1, total = ?2 WHERE id = ?3 AND status = 'Run'",
-            params![downloaded as i64, total as i64, id],
-        );
+            params![i64::try_from(downloaded)?, i64::try_from(total)?, id],
+        )?;
+        Ok(())
     }
 
     /// Late result write-back. Uses `UPDATE` rather than `INSERT OR REPLACE`
     /// so a task removed while its transfer was running can never come back.
     pub fn finish_download(&self, task: &DownloadTask) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            matches!(
+                task.status,
+                DownloadStatus::Completed | DownloadStatus::Error
+            ),
+            "下载结果必须为已完成或出错状态"
+        );
         let changed = self.conn.lock().unwrap().execute(
             "UPDATE download_list
              SET status = ?1, status_text = ?2, downloaded = ?3, total = ?4
              WHERE id = ?5 AND status = 'Run'",
             params![
-                format!("{:?}", task.status),
+                task.status.as_str(),
                 task.status_text,
-                task.downloaded as i64,
-                task.total as i64,
+                i64::try_from(task.downloaded)?,
+                i64::try_from(task.total)?,
                 task.id,
             ],
         )?;
@@ -792,25 +1173,42 @@ impl Db {
     }
 
     pub fn pause_download_if_running(&self, id: &str, text: &str) {
-        let changed = self
-            .conn
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE download_list SET status = 'Pause', status_text = ?1 WHERE id = ?2 AND status = 'Run'",
-                params![text, id],
-            )
-            .unwrap_or(0);
-        if changed > 0 {
-            self.bump_download();
+        if let Err(error) = self.try_pause_download_if_running(id, text) {
+            eprintln!("暂停下载任务失败: {error}");
         }
     }
 
+    pub(crate) fn try_pause_download_if_running(&self, id: &str, text: &str) -> anyhow::Result<()> {
+        self.mutate_downloads(
+            "UPDATE download_list SET status = 'Pause', status_text = ?1 WHERE id = ?2 AND status = 'Run'",
+            params![text, id],
+        )
+    }
+
     pub fn export_lists_json(&self) -> anyhow::Result<String> {
-        let lists = self.lists()?;
+        let mut conn = self.reader.lock().unwrap();
+        let tx = conn.transaction()?;
+        let dump = Self::export_lists_on(&tx)?;
+        tx.commit()?;
+        Ok(serde_json::to_string_pretty(&dump)?)
+    }
+
+    /// Both domains belong to the same SQLite read snapshot, even when another
+    /// connection commits an import while this export is in progress.
+    pub fn export_library_snapshot(&self) -> anyhow::Result<(serde_json::Value, Vec<String>)> {
+        let mut conn = self.reader.lock().unwrap();
+        let tx = conn.transaction()?;
+        let lists = Self::export_lists_on(&tx)?;
+        let dislikes = Self::dislikes_on(&tx)?;
+        tx.commit()?;
+        Ok((lists, dislikes))
+    }
+
+    fn export_lists_on(conn: &Connection) -> anyhow::Result<serde_json::Value> {
+        let lists = Self::lists_on(conn)?;
         let mut dump = Vec::new();
         for list in lists {
-            let musics = self.list_musics_full(&list.id)?;
+            let musics = Self::list_musics_on(conn, &list.id)?;
             dump.push(serde_json::json!({
                 "id": list.id,
                 "name": list.name,
@@ -819,84 +1217,671 @@ impl Db {
                 "list": musics,
             }));
         }
-        Ok(serde_json::to_string_pretty(&dump)?)
+        Ok(serde_json::Value::Array(dump))
     }
 
     pub fn import_lists_json(&self, raw: &str) -> anyhow::Result<usize> {
-        let lists: Vec<serde_json::Value> = serde_json::from_str(raw)?;
-        let mut n = 0;
-        for item in lists {
-            let id = item
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if id.is_empty() {
-                continue;
-            }
-            let name = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("导入列表")
-                .to_string();
-            if !matches!(id.as_str(), LIST_DEFAULT | LIST_LOVE | LIST_TEMP | LIST_DOWNLOAD) {
-                self.add_list(&Playlist {
-                    id: id.clone(),
-                    name,
-                    source: None,
-                    source_list_id: None,
-                    position: 100 + n as i64,
-                })?;
-            }
-            if let Some(arr) = item.get("list").and_then(|v| v.as_array()) {
-                let musics: Vec<MusicInfo> = arr
-                    .iter()
-                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                    .collect();
-                n += musics.len();
-                self.add_musics(&id, &musics, false)?;
-            }
+        self.import_snapshot_json(raw, "[]").map(|counts| counts.0)
+    }
+
+    pub fn import_snapshot_json(
+        &self,
+        raw: &str,
+        dislikes: &str,
+    ) -> anyhow::Result<(usize, usize)> {
+        #[derive(serde::Deserialize)]
+        struct ImportedList {
+            id: String,
+            name: String,
+            #[serde(default)]
+            source: Option<String>,
+            #[serde(default, rename = "sourceListId")]
+            source_list_id: Option<String>,
+            list: Vec<MusicInfo>,
         }
-        Ok(n)
+        let lists: Vec<ImportedList> = serde_json::from_str(raw)?;
+        let rules: Vec<String> = serde_json::from_str(dislikes)?;
+        for list in &lists {
+            anyhow::ensure!(!list.id.trim().is_empty(), "列表 ID 为空");
+            anyhow::ensure!(
+                list.source
+                    .as_deref()
+                    .is_none_or(|s| Source::try_from_id(s).is_some()),
+                "未知列表音源"
+            );
+            anyhow::ensure!(
+                list.list.iter().all(|music| !music.id.trim().is_empty()),
+                "歌曲 ID 为空"
+            );
+        }
+        let mut connection = self.conn.lock().unwrap();
+        let transaction = connection.transaction()?;
+        let mut count = 0;
+        for (position, list) in lists.iter().enumerate() {
+            if !matches!(
+                list.id.as_str(),
+                LIST_DEFAULT | LIST_LOVE | LIST_TEMP | LIST_DOWNLOAD
+            ) {
+                transaction.execute(
+                    "INSERT INTO my_list(id,name,source,source_list_id,position) VALUES(?1,?2,?3,?4,?5)
+                     ON CONFLICT(id) DO UPDATE SET name=excluded.name,source=excluded.source,source_list_id=excluded.source_list_id",
+                    params![list.id, list.name, list.source, list.source_list_id, 100 + position as i64],
+                )?;
+            }
+            Self::add_musics_transaction(&transaction, &list.id, &list.list, false)?;
+            count += list.list.len();
+        }
+        for rule in &rules {
+            transaction.execute(
+                "INSERT OR IGNORE INTO dislike(rule) VALUES(?1)",
+                params![rule.trim()],
+            )?;
+        }
+        transaction.commit()?;
+        drop(connection);
+        *self.dislikes.lock().unwrap() = None;
+        self.bump();
+        Ok((count, rules.len()))
     }
 }
 
-#[allow(dead_code)]
+fn invalid_column(index: usize, message: &'static str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        index,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            message,
+        )),
+    )
+}
+
 fn map_music(row: &rusqlite::Row) -> rusqlite::Result<MusicInfo> {
+    let id: String = row.get(0)?;
+    if id.trim().is_empty() {
+        return Err(invalid_column(0, "歌曲 ID 为空"));
+    }
     let qualitys: String = row.get(10)?;
-    let meta: Option<String> = row.get(11).unwrap_or(None);
+    let meta: Option<String> = row.get(11)?;
     Ok(MusicInfo {
-        id: row.get(0)?,
+        id,
         name: row.get(1)?,
         singer: row.get(2)?,
         album: row.get(3)?,
-        source: Source::from_id(&row.get::<_, String>(4)?),
+        source: Source::try_from_id(&row.get::<_, String>(4)?)
+            .ok_or_else(|| invalid_column(4, "未知音源"))?,
         interval: row.get(5)?,
-        duration_ms: row.get::<_, i64>(6)? as u64,
+        duration_ms: row.get(6)?,
         pic_url: row.get(7)?,
         file_path: row.get(8)?,
         song_id: row.get(9)?,
-        qualitys: serde_json::from_str(&qualitys).unwrap_or_default(),
-        meta: meta.and_then(|raw| serde_json::from_str(&raw).ok()),
+        qualitys: serde_json::from_str(&qualitys).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                10,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
+        meta: meta
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    11,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?,
     })
 }
 
-fn map_music_slim(row: &rusqlite::Row) -> rusqlite::Result<MusicInfo> {
-    let qualitys: String = row.get(10)?;
-    Ok(MusicInfo {
-        id: row.get(0)?,
-        name: row.get(1)?,
-        singer: row.get(2)?,
-        album: row.get(3)?,
-        source: Source::from_id(&row.get::<_, String>(4)?),
-        interval: row.get(5)?,
-        duration_ms: row.get::<_, i64>(6)? as u64,
-        pic_url: row.get(7)?,
-        file_path: row.get(8)?,
-        song_id: row.get(9)?,
-        qualitys: serde_json::from_str(&qualitys).unwrap_or_default(),
-        meta: None,
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feature_search_scopes_playlist_escapes_literal_wildcards_and_pages_stably() {
+        let fixture = crate::test_support::TestDb::new();
+        let db = fixture.db();
+        let songs: Vec<_> = (0..205)
+            .map(|i| MusicInfo {
+                id: format!("song-{i}"),
+                name: format!("音乐 %_ {i}"),
+                singer: "ARTIST".into(),
+                meta: Some(serde_json::json!({"id": i})),
+                ..Default::default()
+            })
+            .collect();
+        db.add_musics(LIST_DEFAULT, &songs, false).unwrap();
+        db.add_musics(
+            LIST_LOVE,
+            &[MusicInfo {
+                id: "other".into(),
+                name: "音乐".into(),
+                ..Default::default()
+            }],
+            false,
+        )
+        .unwrap();
+        let page1 = db.search_list_musics(LIST_DEFAULT, "音乐 %_", 1).unwrap();
+        let page2 = db.search_list_musics(LIST_DEFAULT, "音乐 %_", 2).unwrap();
+        let page3 = db.search_list_musics(LIST_DEFAULT, "音乐 %_", 3).unwrap();
+        assert_eq!(page1.songs.len(), 100);
+        assert_eq!(page2.songs[0].id, "song-100");
+        assert_eq!(page3.songs.len(), 5);
+        assert!(page1.has_more && page2.has_more && !page3.has_more);
+        assert!(page2.songs[0].meta.is_some());
+        assert!(db
+            .search_list_musics(LIST_DEFAULT, "' OR 1=1 --", 1)
+            .unwrap()
+            .songs
+            .is_empty());
+        assert_eq!(
+            db.search_list_musics(LIST_LOVE, "音乐", 1)
+                .unwrap()
+                .songs
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.search_list_musics(LIST_DEFAULT, "artist", 1)
+                .unwrap()
+                .songs
+                .len(),
+            100
+        );
+        assert!(db
+            .search_list_musics(LIST_DEFAULT, &"x".repeat(257), 1)
+            .is_err());
+    }
+
+    struct Fixture {
+        db: Option<Db>,
+        path: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("lx-audit-{}.sqlite", uuid::Uuid::new_v4()));
+            Self {
+                db: Some(Db::open(path.clone()).unwrap()),
+                path,
+            }
+        }
+
+        fn db(&self) -> &Db {
+            self.db.as_ref().unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.db.take();
+            let _ = std::fs::remove_file(&self.path);
+            for suffix in ["-wal", "-shm"] {
+                let mut path = self.path.as_os_str().to_os_string();
+                path.push(suffix);
+                let _ = std::fs::remove_file(PathBuf::from(path));
+            }
+        }
+    }
+
+    fn song(id: &str) -> MusicInfo {
+        MusicInfo {
+            id: id.into(),
+            name: id.into(),
+            duration_ms: 1000,
+            ..MusicInfo::default()
+        }
+    }
+
+    #[test]
+    fn rename_rejects_empty_missing_and_builtin_lists_without_revision() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        db.add_list(&Playlist {
+            id: "custom".into(),
+            name: "original".into(),
+            source: None,
+            source_list_id: None,
+            position: 50,
+        })
+        .unwrap();
+        let revision = db.revision();
+        for (id, name) in [("custom", " \n "), ("missing", "new"), (LIST_LOVE, "new")] {
+            assert!(db.rename_list(id, name).is_err());
+            assert_eq!(db.revision(), revision);
+        }
+        db.rename_list("custom", "  新歌单  ").unwrap();
+        assert_eq!(
+            db.lists()
+                .unwrap()
+                .iter()
+                .find(|list| list.id == "custom")
+                .unwrap()
+                .name,
+            "新歌单"
+        );
+    }
+
+    #[test]
+    fn sidebar_counts_include_empty_lists_and_do_not_decode_song_metadata() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        db.add_musics(LIST_DEFAULT, &[song("one"), song("two")], false)
+            .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE my_list_music_info SET meta='broken'", [])
+            .unwrap();
+        let counts = db.lists_with_counts().unwrap();
+        assert_eq!(
+            counts
+                .iter()
+                .find(|(list, _)| list.id == LIST_DEFAULT)
+                .unwrap()
+                .1,
+            2
+        );
+        assert_eq!(
+            counts
+                .iter()
+                .find(|(list, _)| list.id == LIST_LOVE)
+                .unwrap()
+                .1,
+            0
+        );
+        assert!(db.export_library_snapshot().is_err());
+    }
+
+    #[test]
+    fn library_snapshot_does_not_mix_concurrent_commits() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        db.add_musics(LIST_DEFAULT, &[song("one")], false).unwrap();
+        let writer = Connection::open(&fixture.path).unwrap();
+        writer
+            .execute_batch(
+                "UPDATE my_list_music_info SET name='0'; INSERT INTO dislike(rule) VALUES('0');",
+            )
+            .unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut writer = writer;
+                start.wait();
+                for version in 1..150 {
+                    let tx = writer.transaction().unwrap();
+                    let version = version.to_string();
+                    tx.execute("UPDATE my_list_music_info SET name=?1", [&version])
+                        .unwrap();
+                    tx.execute("DELETE FROM dislike", []).unwrap();
+                    tx.execute("INSERT INTO dislike(rule) VALUES(?1)", [&version])
+                        .unwrap();
+                    tx.commit().unwrap();
+                    std::thread::yield_now();
+                }
+            });
+            start.wait();
+            for _ in 0..150 {
+                let (lists, rules) = db.export_library_snapshot().unwrap();
+                let list = lists
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|list| list["id"] == LIST_DEFAULT)
+                    .unwrap();
+                assert_eq!(list["list"][0]["name"].as_str(), Some(rules[0].as_str()));
+            }
+        });
+    }
+
+    #[test]
+    fn failed_delete_rolls_back_song_and_order_without_revision() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        db.add_musics(LIST_DEFAULT, &[song("one")], false).unwrap();
+        let revision = db.revision();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_order_delete BEFORE DELETE ON my_list_music_info_order
+             BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;",
+            )
+            .unwrap();
+        assert!(db.remove_musics(LIST_DEFAULT, &["one".into()]).is_err());
+        assert_eq!(db.list_musics(LIST_DEFAULT).unwrap().len(), 1);
+        assert_eq!(db.revision(), revision);
+    }
+
+    #[test]
+    fn corrupt_metadata_makes_export_fail_instead_of_dropping_tracks() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        db.add_musics(LIST_DEFAULT, &[song("one")], false).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE my_list_music_info SET meta = 'invalid json' WHERE id = 'one'",
+                [],
+            )
+            .unwrap();
+        assert!(db.export_lists_json().is_err());
+    }
+
+    #[test]
+    fn overflowing_duration_rolls_back_the_whole_batch() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let revision = db.revision();
+        let mut invalid = song("invalid");
+        invalid.duration_ms = u64::MAX;
+        assert!(db
+            .add_musics(LIST_DEFAULT, &[song("valid"), invalid], false)
+            .is_err());
+        assert!(db.list_musics(LIST_DEFAULT).unwrap().is_empty());
+        assert_eq!(db.revision(), revision);
+    }
+
+    fn task(id: &str) -> DownloadTask {
+        DownloadTask {
+            id: id.into(),
+            music: song("track"),
+            status: DownloadStatus::Waiting,
+            status_text: String::new(),
+            downloaded: 0,
+            total: 0,
+            quality: Quality::Q128k,
+            save_path: "downloads/track.mp3".into(),
+        }
+    }
+
+    #[test]
+    fn invalid_target_or_song_id_does_not_create_orphans() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let revision = db.revision();
+        assert!(db.add_musics("missing", &[song("track")], false).is_err());
+        assert!(db
+            .add_musics(LIST_DEFAULT, &[song("valid"), song("")], false)
+            .is_err());
+        assert!(db.list_musics("missing").unwrap().is_empty());
+        assert!(db.list_musics(LIST_DEFAULT).unwrap().is_empty());
+        assert_eq!(db.revision(), revision);
+    }
+
+    #[test]
+    fn unknown_source_cannot_be_exported_as_local() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        db.add_musics(LIST_DEFAULT, &[song("track")], false)
+            .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE my_list_music_info SET source='future-source'", [])
+            .unwrap();
+        assert!(db.export_lists_json().is_err());
+        assert!(db
+            .import_lists_json(r#"[{"id":"test","name":"Test","source":"typo","list":[]}]"#)
+            .is_err());
+    }
+
+    #[test]
+    fn download_counters_reject_overflow_without_changing_existing_rows() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let mut task = task("one");
+        db.save_download(&task).unwrap();
+        assert!(db.claim_download(&task.id).unwrap());
+        let revision = db.download_revision();
+        task.total = u64::MAX;
+        assert!(db.save_download(&task).is_err());
+        task.status = DownloadStatus::Completed;
+        assert!(db.finish_download(&task).is_err());
+        assert!(db.try_set_download_progress(&task.id, u64::MAX, 0).is_err());
+        let tasks = db.try_downloads().unwrap();
+        assert_eq!(tasks[0].status, DownloadStatus::Run);
+        assert_eq!(tasks[0].total, 0);
+        assert_eq!(db.download_revision(), revision);
+    }
+
+    #[test]
+    fn malformed_downloads_are_errors_not_runnable_defaults() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        for sql in [
+            "UPDATE download_list SET music_json='invalid'",
+            "UPDATE download_list SET status='Unknown'",
+            "UPDATE download_list SET quality='Unknown'",
+            "UPDATE download_list SET downloaded=-1",
+            "UPDATE download_list SET total=-1",
+        ] {
+            db.save_download(&task("one")).unwrap();
+            db.conn.lock().unwrap().execute(sql, []).unwrap();
+            assert!(db.try_downloads().is_err(), "{sql}");
+        }
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE download_list SET status='Unknown'", [])
+            .unwrap();
+        assert!(db.download_status("one").is_none());
+    }
+
+    #[test]
+    fn simultaneous_enqueues_on_two_connections_create_one_task() {
+        let fixture = Fixture::new();
+        let other = Db::open(fixture.path.clone()).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let inserted = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                barrier.wait();
+                fixture.db().enqueue_download(&task("first")).unwrap()
+            });
+            let second = scope.spawn(|| {
+                barrier.wait();
+                other.enqueue_download(&task("second")).unwrap()
+            });
+            usize::from(first.join().unwrap()) + usize::from(second.join().unwrap())
+        });
+        assert_eq!(inserted, 1);
+        assert_eq!(fixture.db().try_downloads().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn append_prepend_and_duplicate_keep_unique_stable_order() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        db.add_musics(LIST_DEFAULT, &[song("c"), song("d")], false)
+            .unwrap();
+        db.add_musics(LIST_DEFAULT, &[song("a"), song("b")], true)
+            .unwrap();
+        db.add_musics(LIST_DEFAULT, &[song("c"), song("e")], false)
+            .unwrap();
+        let ids: Vec<_> = db
+            .list_musics(LIST_DEFAULT)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, ["a", "b", "d", "c", "e"]);
+    }
+
+    #[test]
+    fn failed_mutations_do_not_advance_revisions_or_invalidate_valid_data() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        db.try_add_dislike("keep").unwrap();
+        assert_eq!(db.dislikes(), ["keep"]);
+        db.save_download(&task("one")).unwrap();
+        let revision = db.revision();
+        let download_revision = db.download_revision();
+        db.conn.lock().unwrap().execute_batch(
+            "CREATE TRIGGER fail_dislike_insert BEFORE INSERT ON dislike BEGIN SELECT RAISE(ABORT, 'fixture'); END;
+             CREATE TRIGGER fail_dislike_delete BEFORE DELETE ON dislike BEGIN SELECT RAISE(ABORT, 'fixture'); END;
+             CREATE TRIGGER fail_download_update BEFORE UPDATE ON download_list BEGIN SELECT RAISE(ABORT, 'fixture'); END;
+             CREATE TRIGGER fail_download_delete BEFORE DELETE ON download_list BEGIN SELECT RAISE(ABORT, 'fixture'); END;"
+        ).unwrap();
+        assert!(db.try_add_dislike("new").is_err());
+        db.remove_dislike("keep");
+        db.clear_dislike();
+        assert!(db.remove_download("one").is_err());
+        assert!(db
+            .set_download_status("one", DownloadStatus::Pause, "test")
+            .is_err());
+        assert_eq!(db.revision(), revision);
+        assert_eq!(db.download_revision(), download_revision);
+        assert_eq!(db.dislikes(), ["keep"]);
+        assert_eq!(db.download_status("one"), Some(DownloadStatus::Waiting));
+    }
+
+    #[test]
+    fn user_pause_and_removal_win_over_late_worker_completion() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let mut job = task("late");
+        db.save_download(&job).unwrap();
+        assert!(db.claim_download(&job.id).unwrap());
+        assert!(db
+            .set_download_status(&job.id, DownloadStatus::Pause, "pause")
+            .unwrap());
+        let revision = db.download_revision();
+        job.status = DownloadStatus::Completed;
+        db.finish_download(&job).unwrap();
+        assert_eq!(db.download_status(&job.id), Some(DownloadStatus::Pause));
+        assert_eq!(db.download_revision(), revision);
+        assert!(db
+            .set_download_status(&job.id, DownloadStatus::Waiting, "resume")
+            .unwrap());
+        assert!(db.claim_download(&job.id).unwrap());
+        assert!(db.remove_download(&job.id).unwrap());
+        let revision = db.download_revision();
+        db.finish_download(&job).unwrap();
+        assert_eq!(db.download_status(&job.id), None);
+        assert_eq!(db.download_revision(), revision);
+        assert!(db
+            .set_download_status(&job.id, DownloadStatus::Completed, "illegal")
+            .is_err());
+    }
+
+    #[test]
+    fn data_subscribers_can_read_and_write_after_commit() {
+        let fixture = Fixture::new();
+        let db = std::sync::Arc::new(Db::open(fixture.path.clone()).unwrap());
+        let weak = std::sync::Arc::downgrade(&db);
+        let _subscription = db.subscribe(move |_| {
+            let db = weak.upgrade().unwrap();
+            assert_eq!(db.list_musics(LIST_DEFAULT).unwrap().len(), 1);
+            db.set_kv("callback", "committed");
+        });
+        db.add_musics(LIST_DEFAULT, &[song("one")], false).unwrap();
+        assert_eq!(db.get_kv("callback").as_deref(), Some("committed"));
+        db.add_list(&Playlist {
+            id: "custom".into(),
+            name: "custom".into(),
+            source: None,
+            source_list_id: None,
+            position: 4,
+        })
+        .unwrap();
+        db.rename_list("custom", "renamed").unwrap();
+        db.remove_list("custom").unwrap();
+        db.save_download(&task("events")).unwrap();
+        db.claim_download("events").unwrap();
+        db.set_download_status("events", DownloadStatus::Pause, "pause")
+            .unwrap();
+        db.remove_download("events").unwrap();
+    }
+
+    #[test]
+    fn enqueue_does_not_replace_an_existing_task_id_at_a_different_path() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let original = task("same-id");
+        db.enqueue_download(&original).unwrap();
+        let revision = db.download_revision();
+        let mut replacement = original.clone();
+        replacement.save_path = "downloads/other.mp3".into();
+        assert!(db.enqueue_download(&replacement).is_err());
+        let tasks = db.try_downloads().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].save_path, original.save_path);
+        assert_eq!(db.download_revision(), revision);
+    }
+
+    #[test]
+    fn dislike_matching_preserves_unicode_and_refreshes_after_mutations() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let mut music = song("one");
+        music.singer = "Björk".into();
+        assert!(!db.is_disliked(&music));
+        db.try_add_dislike("  BJÖRK  ").unwrap();
+        assert!(db.is_disliked(&music));
+        assert_eq!(db.dislikes(), ["BJÖRK"]);
+        db.remove_dislike("BJÖRK");
+        assert!(!db.is_disliked(&music));
+        music.album = "专辑".into();
+        db.import_dislikes_json(r#"["  专辑  ", " "]"#).unwrap();
+        assert!(db.is_disliked(&music));
+        db.clear_dislike();
+        assert!(!db.is_disliked(&music));
+    }
+
+    #[test]
+    fn finish_only_accepts_worker_terminal_states() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let mut job = task("one");
+        db.enqueue_download(&job).unwrap();
+        db.claim_download(&job.id).unwrap();
+        let revision = db.download_revision();
+        for status in [
+            DownloadStatus::Waiting,
+            DownloadStatus::Run,
+            DownloadStatus::Pause,
+        ] {
+            job.status = status;
+            assert!(db.finish_download(&job).is_err());
+            assert_eq!(db.download_status(&job.id), Some(DownloadStatus::Run));
+            assert_eq!(db.download_revision(), revision);
+        }
+        job.status = DownloadStatus::Error;
+        db.finish_download(&job).unwrap();
+        assert_eq!(db.download_status(&job.id), Some(DownloadStatus::Error));
+    }
+
+    #[test]
+    fn persisted_download_identity_and_path_must_be_valid() {
+        for sql in [
+            "UPDATE download_list SET id=' '",
+            "UPDATE download_list SET save_path=' '",
+            "UPDATE download_list SET music_id='different-track'",
+        ] {
+            let fixture = Fixture::new();
+            let db = fixture.db();
+            db.save_download(&task("one")).unwrap();
+            db.conn.lock().unwrap().execute(sql, []).unwrap();
+            assert!(db.try_downloads().is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn exported_list_and_song_ids_must_be_importable() {
+        for sql in [
+            "UPDATE my_list_music_info SET id=' '",
+            "UPDATE my_list SET id=' ' WHERE id='default'",
+        ] {
+            let fixture = Fixture::new();
+            let db = fixture.db();
+            db.add_musics(LIST_DEFAULT, &[song("one")], false).unwrap();
+            db.conn.lock().unwrap().execute(sql, []).unwrap();
+            assert!(db.export_lists_json().is_err(), "{sql}");
+        }
+    }
 }
-
-

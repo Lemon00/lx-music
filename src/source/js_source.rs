@@ -1,11 +1,13 @@
 //! Bridges the app's data model onto a running desktop-style `.js` custom source.
 
-use crate::source::js_engine::{HttpConfig, InitInfo, JsEngine, ScriptMeta};
+use crate::core::http::HttpClient;
 use crate::core::models::{LyricInfo, MusicInfo, Quality, Source, UserApiInfo};
-use crate::core::settings::Settings;
+use crate::source::js_engine::{HttpConfig, InitInfo, JsEngine, ScriptMeta};
 use anyhow::{anyhow, bail, Result};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
+use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,20 +29,39 @@ pub struct JsStatus {
 
 struct Loaded {
     api_id: String,
+    proxy: Option<String>,
     engine: Arc<JsEngine>,
 }
 
+pub(super) struct PreparedJs {
+    loaded: Loaded,
+    status: JsStatus,
+}
+
 pub struct JsSource {
+    http: HttpClient,
     loaded: Mutex<Option<Loaded>>,
     status: Mutex<JsStatus>,
+    generation: AtomicU64,
 }
 
 impl JsSource {
-    pub fn new() -> Self {
+    pub fn new(http: HttpClient) -> Self {
         Self {
+            http,
             loaded: Mutex::new(None),
             status: Mutex::new(JsStatus::default()),
+            generation: AtomicU64::new(0),
         }
+    }
+
+    pub fn http_config_current(&self) -> bool {
+        self.http.proxy_url().ok().is_some_and(|proxy| {
+            self.loaded
+                .lock()
+                .as_ref()
+                .is_some_and(|loaded| loaded.proxy == proxy)
+        })
     }
 
     pub fn status(&self) -> JsStatus {
@@ -49,10 +70,7 @@ impl JsSource {
 
     pub fn logs(&self) -> Vec<String> {
         match self.loaded.try_lock() {
-            Some(guard) => guard
-                .as_ref()
-                .map(|l| l.engine.logs())
-                .unwrap_or_default(),
+            Some(guard) => guard.as_ref().map(|l| l.engine.logs()).unwrap_or_default(),
             None => Vec::new(),
         }
     }
@@ -66,8 +84,61 @@ impl JsSource {
     }
 
     pub fn unload(&self) {
-        *self.loaded.lock() = None;
+        let mut loaded = self.loaded.lock();
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        *loaded = None;
         *self.status.lock() = JsStatus::default();
+    }
+
+    /// A failed candidate must not replace either the running source or its file.
+    pub(super) fn prepare(&self, api: &UserApiInfo, script: &str) -> Result<PreparedJs> {
+        let proxy = self.http.proxy_url()?;
+        let meta = ScriptMeta::parse(script);
+        let engine = JsEngine::start_with_meta(
+            script,
+            &meta,
+            HttpConfig {
+                proxy: proxy.clone(),
+                user_agent: None,
+            },
+        )?;
+        let sources = summarize(engine.init());
+        let message = engine
+            .init()
+            .update_alert
+            .as_ref()
+            .map(|(msg, url)| match url {
+                Some(url) if !url.is_empty() => format!("{msg} ({url})"),
+                _ => msg.clone(),
+            })
+            .unwrap_or_else(|| "脚本已就绪".into());
+        Ok(PreparedJs {
+            status: JsStatus {
+                api_id: api.id.clone(),
+                name: if api.name.is_empty() {
+                    meta.name
+                } else {
+                    api.name.clone()
+                },
+                version: api.version.clone(),
+                loading: false,
+                ready: true,
+                message,
+                sources,
+            },
+            loaded: Loaded {
+                api_id: api.id.clone(),
+                proxy,
+                engine: Arc::new(engine),
+            },
+        })
+    }
+
+    pub(super) fn install(&self, prepared: PreparedJs) {
+        let mut loaded = self.loaded.lock();
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        *self.status.lock() = prepared.status;
+        *loaded = Some(prepared.loaded);
     }
 
     /// Starts the script of `api`, replacing any previously loaded one.
@@ -75,53 +146,41 @@ impl JsSource {
         let Some(path) = api.script_path.as_deref() else {
             bail!("该自定义源不是 JS 脚本");
         };
-        let script = std::fs::read_to_string(path)
-            .map_err(|e| anyhow!("读取脚本失败 {path}: {e}"))?;
-
-        *self.status.lock() = JsStatus {
-            api_id: api.id.clone(),
-            name: api.name.clone(),
-            version: api.version.clone(),
-            loading: true,
-            ..JsStatus::default()
+        let script = read_script(path)?;
+        // Reject invalid transport settings before replacing a working engine.
+        self.http.proxy_url()?;
+        let (generation, previous_status) = {
+            let _loaded = self.loaded.lock();
+            let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut status = self.status.lock();
+            let previous_status = status.clone();
+            *status = JsStatus {
+                api_id: api.id.clone(),
+                name: api.name.clone(),
+                version: api.version.clone(),
+                loading: true,
+                ..JsStatus::default()
+            };
+            (generation, previous_status)
         };
-
+        let result = self.prepare(api, &script);
         let mut guard = self.loaded.lock();
-        *guard = None;
-        let meta = ScriptMeta::parse(&script);
-        let result = JsEngine::start_with_meta(&script, &meta, http_config());
+        if self.generation.load(Ordering::Relaxed) != generation {
+            bail!("音源加载已被取消或替换");
+        }
         match result {
-            Ok(engine) => {
-                let summary = summarize(engine.init());
-                let alert_msg = engine
-                    .init()
-                    .update_alert
-                    .as_ref()
-                    .map(|(msg, url)| match url {
-                        Some(u) if !u.is_empty() => format!("{msg} ({u})"),
-                        _ => msg.clone(),
-                    })
-                    .unwrap_or_else(|| "脚本已就绪".into());
-                *self.status.lock() = JsStatus {
-                    api_id: api.id.clone(),
-                    name: if api.name.is_empty() {
-                        meta.name.clone()
-                    } else {
-                        api.name.clone()
-                    },
-                    version: api.version.clone(),
-                    loading: false,
-                    ready: true,
-                    message: alert_msg,
-                    sources: summary,
-                };
-                *guard = Some(Loaded {
-                    api_id: api.id.clone(),
-                    engine: Arc::new(engine),
-                });
+            Ok(prepared) => {
+                *self.status.lock() = prepared.status;
+                *guard = Some(prepared.loaded);
                 Ok(())
             }
             Err(e) => {
+                if guard.is_some() {
+                    let mut previous_status = previous_status;
+                    previous_status.loading = false;
+                    *self.status.lock() = previous_status;
+                    return Err(e);
+                }
                 *self.status.lock() = JsStatus {
                     api_id: api.id.clone(),
                     name: api.name.clone(),
@@ -137,26 +196,33 @@ impl JsSource {
     }
 
     /// Loads `wanted` if it is a script that is not already running.
-    pub fn ensure_active(&self, apis: &[UserApiInfo], wanted: &str) {
+    pub fn ensure_active(&self, apis: &[UserApiInfo], wanted: &str) -> Result<()> {
         if wanted.is_empty() {
             if self.active_api_id().is_some() {
                 self.unload();
             }
-            return;
+            return Ok(());
         }
-        if self.active_api_id().as_deref() == Some(wanted) {
-            return;
-        }
-        let Some(api) = apis.iter().find(|a| a.id == wanted && a.is_js()) else {
-            return;
+        let Some(api) = apis
+            .iter()
+            .find(|a| a.id == wanted && a.is_js() && a.enabled)
+        else {
+            self.unload();
+            return Ok(());
         };
-        if let Err(e) = self.load(api) {
-            eprintln!("load user api script failed: {e}");
+        if self.active_api_id().as_deref() == Some(wanted) && self.http_config_current() {
+            return Ok(());
         }
+        self.load(api)
     }
 
     fn engine(&self) -> Option<Arc<JsEngine>> {
-        self.loaded.lock().as_ref().map(|l| l.engine.clone())
+        let proxy = self.http.proxy_url().ok()?;
+        self.loaded
+            .lock()
+            .as_ref()
+            .filter(|loaded| loaded.proxy == proxy)
+            .map(|loaded| loaded.engine.clone())
     }
 
     pub fn supports(&self, source: &str, action: &str) -> bool {
@@ -183,8 +249,17 @@ impl JsSource {
 
     pub fn music_url(&self, music: &MusicInfo, quality: Quality) -> Result<String> {
         let engine = self.engine().ok_or_else(|| anyhow!("自定义源脚本未加载"))?;
+        self.music_url_with_engine(&engine, music, quality)
+    }
+
+    fn music_url_with_engine(
+        &self,
+        engine: &JsEngine,
+        music: &MusicInfo,
+        quality: Quality,
+    ) -> Result<String> {
         let source = self
-            .resolve_source(&engine, music, "musicUrl")
+            .resolve_source(engine, music, "musicUrl")
             .ok_or_else(|| anyhow!("脚本不支持获取播放链接"))?;
         let quality = pick_quality(engine.init(), &source, quality);
         let info = json!({ "type": quality, "musicInfo": music_info_json(music) });
@@ -195,6 +270,21 @@ impl JsSource {
             .to_string();
         check_url(&url)?;
         Ok(url)
+    }
+
+    pub fn music_url_from_api(
+        &self,
+        api: &UserApiInfo,
+        music: &MusicInfo,
+        quality: Quality,
+    ) -> Result<String> {
+        let path = api
+            .script_path
+            .as_deref()
+            .ok_or_else(|| anyhow!("回退音源不是 JS 脚本"))?;
+        let script = read_script(path)?;
+        let prepared = self.prepare(api, &script)?;
+        self.music_url_with_engine(&prepared.loaded.engine, music, quality)
     }
 
     pub fn lyric(&self, music: &MusicInfo) -> Result<LyricInfo> {
@@ -209,13 +299,24 @@ impl JsSource {
             .get("lyric")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("脚本返回的歌词无效"))?;
-        if lyric.len() > MAX_LYRIC_LEN {
+        if ["lyric", "tlyric", "rlyric", "lxlyric"].iter().any(|key| {
+            value
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.len() > MAX_LYRIC_LEN)
+        }) {
             bail!("脚本返回的歌词过长");
         }
         Ok(LyricInfo {
             lyric: lyric.to_string(),
-            tlyric: value.get("tlyric").and_then(Value::as_str).map(str::to_string),
-            rlyric: value.get("rlyric").and_then(Value::as_str).map(str::to_string),
+            tlyric: value
+                .get("tlyric")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            rlyric: value
+                .get("rlyric")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             lxlyric: value
                 .get("lxlyric")
                 .and_then(Value::as_str)
@@ -240,37 +341,29 @@ impl JsSource {
     }
 }
 
-impl Default for JsSource {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn http_config() -> HttpConfig {
-    let settings = Settings::load();
-    let proxy = if settings.proxy_enable && !settings.proxy_host.is_empty() {
-        let port = if settings.proxy_port.is_empty() {
-            "80".to_string()
-        } else {
-            settings.proxy_port.clone()
-        };
-        Some(format!("http://{}:{}", settings.proxy_host, port))
-    } else {
-        None
-    };
-    HttpConfig {
-        proxy,
-        user_agent: None,
-    }
+pub(super) fn read_script(path: &str) -> Result<String> {
+    const LIMIT: u64 = super::js_engine::MAX_SCRIPT_BYTES as u64;
+    let mut script = String::new();
+    std::fs::File::open(path)?
+        .take(LIMIT + 1)
+        .read_to_string(&mut script)?;
+    anyhow::ensure!(script.len() as u64 <= LIMIT, "脚本超过 2 MiB 限制");
+    Ok(script)
 }
 
 fn check_url(url: &str) -> Result<()> {
     if url.len() > MAX_URL_LEN {
         bail!("脚本返回的地址过长");
     }
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        bail!("脚本返回的地址不是 http 链接");
-    }
+    anyhow::ensure!(
+        !url.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "脚本返回的地址包含空白或控制字符"
+    );
+    let parsed = reqwest::Url::parse(url)?;
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some(),
+        "脚本返回的地址不是有效的 HTTP(S) 链接"
+    );
     Ok(())
 }
 
@@ -392,4 +485,22 @@ fn music_info_json(music: &MusicInfo) -> Value {
             "_qualitys": Value::Object(quality_map),
         }
     })
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn returned_url_requires_a_complete_http_address() {
+        for invalid in [
+            "http://",
+            "https://?q=1",
+            "https://example.test/\nfoo",
+            "file:///a",
+        ] {
+            assert!(check_url(invalid).is_err(), "{invalid:?}");
+        }
+        assert!(check_url("https://example.test/a?q=b").is_ok());
+    }
 }

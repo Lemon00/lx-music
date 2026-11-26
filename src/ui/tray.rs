@@ -4,12 +4,23 @@
 //! GTK3 and GTK4 both export `gtk_init`; the linker then calls GTK3's
 //! `gtk_init_check`, which segfaults in `g_option_context_parse`.
 
-use crate::core::state::AppState;
+use crate::application::state::AppState;
 use gtk::ApplicationWindow;
 use std::sync::Arc;
 
 pub struct TrayController {
-    _private: (),
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    _tray: tray_icon::TrayIcon,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    stop: crossbeam_channel::Sender<()>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    alive: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    window: gtk::glib::WeakRef<ApplicationWindow>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    close_handler: Option<gtk::glib::SignalHandlerId>,
 }
 
 impl TrayController {
@@ -21,7 +32,7 @@ impl TrayController {
         #[cfg(target_os = "linux")]
         {
             let _ = window;
-            if state.settings.lock().tray_enable {
+            if state.settings.read().tray_enable {
                 eprintln!("Linux GTK4 暂不支持托盘（GTK3 AppIndicator 会与 GTK4 冲突导致崩溃）");
             }
             None
@@ -37,16 +48,13 @@ impl TrayController {
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod native {
     use super::*;
-    use gtk::prelude::*;
     use gtk::glib;
+    use gtk::prelude::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
-
-    struct NativeTray {
-        _tray: TrayIcon,
-    }
+    use tray_icon::{Icon, TrayIconBuilder};
 
     #[derive(Clone, Copy)]
     enum TrayAction {
@@ -62,11 +70,30 @@ mod native {
         static TRAY_HOOK: RefCell<Option<Rc<dyn Fn(TrayAction)>>> = const { RefCell::new(None) };
     }
 
-    pub fn try_create(state: Arc<AppState>, window: ApplicationWindow) -> Option<super::TrayController> {
-        if !state.settings.lock().tray_enable {
+    impl Drop for super::TrayController {
+        fn drop(&mut self) {
+            self.alive.store(false, Ordering::Release);
+            let _ = self.stop.try_send(());
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+            if let (Some(window), Some(handler)) =
+                (self.window.upgrade(), self.close_handler.take())
+            {
+                window.disconnect(handler);
+            }
+            TRAY_HOOK.with(|slot| slot.borrow_mut().take());
+        }
+    }
+
+    pub fn try_create(
+        state: Arc<AppState>,
+        window: ApplicationWindow,
+    ) -> Option<super::TrayController> {
+        if !state.settings.read().tray_enable {
             return None;
         }
-        let icon = match make_icon(&state.settings.lock().tray_theme) {
+        let icon = match make_icon(&state.settings.read().tray_theme) {
             Ok(i) => i,
             Err(e) => {
                 eprintln!("tray icon unavailable: {e}");
@@ -108,46 +135,46 @@ mod native {
             }
         };
 
-        let win_hide = window.clone();
-        window.connect_close_request(move |_| {
-            win_hide.set_visible(false);
-            glib::Propagation::Stop
-        });
-
         // Keep !Send GTK widgets on the UI thread; worker only ships TrayAction.
         let state_ui = state.clone();
         let window_ui = window.clone();
-        let hook = Rc::new(move |action: TrayAction| {
-            match action {
-                TrayAction::Show => {
-                    let visible = window_ui.is_visible();
-                    window_ui.set_visible(!visible);
-                    if !visible {
-                        window_ui.present();
-                    }
+        let hook = Rc::new(move |action: TrayAction| match action {
+            TrayAction::Show => {
+                let visible = window_ui.is_visible();
+                window_ui.set_visible(!visible);
+                if !visible {
+                    window_ui.present();
                 }
-                TrayAction::Play => state_ui.player.toggle(),
-                TrayAction::Next => state_ui.player.next(),
-                TrayAction::Prev => state_ui.player.prev(),
-                TrayAction::Love => {
-                    if let Some(music) = state_ui.player.current() {
-                        state_ui.add_to_list(crate::core::models::LIST_LOVE, &music);
-                    }
+            }
+            TrayAction::Play => state_ui.player.toggle(),
+            TrayAction::Next => state_ui.player.next(),
+            TrayAction::Prev => state_ui.player.prev(),
+            TrayAction::Love => {
+                if let Some(music) = state_ui.player.current() {
+                    state_ui.add_to_list(crate::core::models::LIST_LOVE, &music);
                 }
-                TrayAction::Quit => {
-                    state_ui.persist_now();
-                    std::process::exit(0);
+            }
+            TrayAction::Quit => {
+                if let Some(app) = window_ui.application() {
+                    app.quit();
                 }
             }
         }) as Rc<dyn Fn(TrayAction)>;
         TRAY_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
 
-        let _ = std::thread::Builder::new()
+        let (stop, stopped) = crossbeam_channel::bounded(1);
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_worker = alive.clone();
+        let worker = std::thread::Builder::new()
             .name("lx-tray".into())
             .stack_size(crate::core::mem::WORKER_STACK)
             .spawn(move || {
                 let rx = MenuEvent::receiver();
-                while let Ok(event) = rx.recv() {
+                loop {
+                    let event = crossbeam_channel::select_biased! {
+                        recv(stopped) -> _ => break,
+                        recv(rx) -> event => match event { Ok(event) => event, Err(_) => break },
+                    };
                     let id = event.id;
                     let action = if id == show_id {
                         TrayAction::Show
@@ -164,7 +191,11 @@ mod native {
                     } else {
                         continue;
                     };
+                    let alive = alive_worker.clone();
                     let _ = glib::idle_add_once(move || {
+                        if !alive.load(Ordering::Acquire) {
+                            return;
+                        }
                         TRAY_HOOK.with(|slot| {
                             if let Some(hook) = slot.borrow().clone() {
                                 hook(action);
@@ -173,9 +204,26 @@ mod native {
                     });
                 }
             });
-
-        std::mem::forget(NativeTray { _tray: tray });
-        Some(super::TrayController { _private: () })
+        let worker = match worker {
+            Ok(worker) => worker,
+            Err(error) => {
+                TRAY_HOOK.with(|slot| slot.borrow_mut().take());
+                state.toast(format!("无法启动托盘事件处理: {error}"));
+                return None;
+            }
+        };
+        let close_handler = window.connect_close_request(move |window| {
+            window.set_visible(false);
+            glib::Propagation::Stop
+        });
+        Some(super::TrayController {
+            _tray: tray,
+            stop,
+            worker: Some(worker),
+            alive,
+            window: window.downgrade(),
+            close_handler: Some(close_handler),
+        })
     }
 
     fn make_icon(theme: &str) -> Result<Icon, String> {

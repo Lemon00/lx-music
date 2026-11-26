@@ -1,60 +1,119 @@
 mod builtin_board;
 mod builtin_lyric;
-pub(crate) mod builtin_search;
+mod builtin_search;
 mod builtin_songlist;
 mod custom;
 mod js_crypto;
 mod js_engine;
 mod js_source;
 pub mod lyric;
+mod platform_common;
+pub mod registry;
+use registry::UserApiRegistry;
 
-use crate::source::custom::CustomSource;
 use crate::core::db::Db;
-use crate::source::js_engine::ScriptMeta;
-use crate::source::js_source::{JsSource, JsStatus};
+use crate::core::http::HttpClient;
 use crate::core::models::{
     Board, LyricInfo, MusicInfo, OnlineSongList, SearchResult, SongListTags, Source, UserApiInfo,
 };
 use crate::core::paths::{user_api_dir, user_api_path};
-use crate::core::settings::Settings;
-use parking_lot::Mutex;
+use crate::core::runtime_settings::RuntimeSettings;
+use crate::source::custom::CustomSource;
+use crate::source::js_source::{JsSource, JsStatus};
 use std::fs;
 use std::sync::Arc;
 
 pub struct SourceHub {
     db: Arc<Db>,
+    settings: Arc<RuntimeSettings>,
+    http: HttpClient,
     custom: CustomSource,
     js: JsSource,
-    last_search_error: Mutex<Option<String>>,
+    registry: UserApiRegistry,
+    boards: builtin_board::BoardCatalog,
+    selection: parking_lot::Mutex<()>,
 }
 
 impl SourceHub {
-    pub fn new(db: Arc<Db>) -> Self {
-        Self {
-            custom: CustomSource::new(db.clone()),
-            js: JsSource::new(),
+    pub fn new(db: Arc<Db>, settings: Arc<RuntimeSettings>) -> Self {
+        Self::with_registry(
             db,
-            last_search_error: Mutex::new(None),
+            settings,
+            UserApiRegistry::new(user_api_path(), user_api_dir()),
+        )
+    }
+
+    pub fn with_registry(
+        db: Arc<Db>,
+        settings: Arc<RuntimeSettings>,
+        registry: UserApiRegistry,
+    ) -> Self {
+        let http = HttpClient::new(settings.clone());
+        Self {
+            custom: CustomSource::new(settings.clone(), http.clone()),
+            js: JsSource::new(http.clone()),
+            settings,
+            http,
+            db,
+            registry,
+            boards: builtin_board::BoardCatalog::default(),
+            selection: parking_lot::Mutex::new(()),
         }
+    }
+
+    pub fn http(&self) -> &HttpClient {
+        &self.http
     }
 
     /// Boots the selected `.js` user api. Blocking, call off the UI thread.
-    pub fn init_user_api(&self) {
-        let apis = Self::load_user_apis();
-        self.js.ensure_active(&apis, &self.active_api_id());
+    pub fn init_user_api(&self) -> anyhow::Result<()> {
+        let _selection = self.selection.lock();
+        let apis = self.user_apis()?;
+        self.js.ensure_active(&apis, &self.active_api_id())
     }
 
     /// Load the JS source on first online resolve if it was deferred from startup.
-    pub fn ensure_js_loaded(&self) {
-        if self.active_api_id().is_empty() || self.js.ready() {
-            return;
-        }
-        self.init_user_api();
+    pub fn ensure_js_loaded(&self) -> anyhow::Result<()> {
+        self.init_user_api()
     }
 
     /// Id of the user api selected by the user, empty when none.
     pub fn active_api_id(&self) -> String {
         self.db.get_kv("api_source").unwrap_or_default()
+    }
+
+    pub fn playback_cache_namespace(&self) -> anyhow::Result<String> {
+        use sha2::{Digest, Sha256};
+        let active = self.active_api_id();
+        let script = if active.is_empty() {
+            Vec::new()
+        } else {
+            let api = self
+                .user_apis()?
+                .into_iter()
+                .find(|api| api.id == active)
+                .ok_or_else(|| anyhow::anyhow!("找不到当前音源"))?;
+            api.script_path
+                .as_deref()
+                .map(js_source::read_script)
+                .transpose()?
+                .unwrap_or_default()
+                .into_bytes()
+        };
+        Ok(format!(
+            "{}:{}",
+            active,
+            hex::encode(Sha256::digest(script))
+        ))
+    }
+
+    pub fn download_url_from_api(
+        &self,
+        api: &UserApiInfo,
+        music: &MusicInfo,
+        quality: crate::core::models::Quality,
+    ) -> anyhow::Result<String> {
+        self.js.music_url_from_api(api, music, quality)
     }
 
     pub fn js_status(&self) -> JsStatus {
@@ -67,24 +126,29 @@ impl SourceHub {
 
     /// Selects (and starts) a user api; an empty id disables script sources.
     pub fn activate_user_api(&self, id: &str) -> anyhow::Result<()> {
-        self.db.set_kv("api_source", id);
+        let _selection = self.selection.lock();
         if id.is_empty() {
+            self.db.try_set_kv("api_source", id)?;
             self.js.unload();
             return Ok(());
         }
-        let apis = Self::load_user_apis();
+        let apis = self.user_apis()?;
         let api = apis
             .iter()
             .find(|a| a.id == id)
             .ok_or_else(|| anyhow::anyhow!("找不到该自定义源"))?;
+        anyhow::ensure!(api.enabled, "该自定义源已禁用");
         if !api.is_js() {
-            self.js.unload();
-            if !api.endpoint.is_empty() {
-                self.set_endpoint(&api.endpoint)?;
-            }
-            return Ok(());
+            // HTTP discovery and JS playback are independent selections.
+            return self.set_endpoint(&api.endpoint);
         }
-        self.js.load(api)
+        let prepared = self.js.prepare(
+            api,
+            &js_source::read_script(api.script_path.as_deref().unwrap())?,
+        )?;
+        self.db.try_set_kv("api_source", id)?;
+        self.js.install(prepared);
+        Ok(())
     }
 
     pub fn set_endpoint(&self, endpoint: &str) -> anyhow::Result<()> {
@@ -105,130 +169,131 @@ impl SourceHub {
         self.custom.configured()
     }
 
-    pub fn take_last_search_error(&self) -> Option<String> {
-        self.last_search_error.lock().take()
-    }
-
-    pub fn search(&self, keyword: &str, source: &str, page: u32) -> SearchResult {
+    pub fn search(
+        &self,
+        keyword: &str,
+        source: &str,
+        page: u32,
+    ) -> anyhow::Result<(SearchResult, u32)> {
         let keyword = keyword.trim();
+        let page = page.max(1);
         if keyword.is_empty() {
-            return SearchResult {
-                list: Vec::new(),
-                total: 0,
-                page,
-                limit: 30,
-                source: Source::from_id(source),
-            };
+            return Ok((
+                SearchResult {
+                    list: Vec::new(),
+                    total: 0,
+                    page,
+                    limit: 30,
+                    source: Source::from_id(source),
+                },
+                0,
+            ));
         }
         self.db.add_history(keyword);
-        *self.last_search_error.lock() = None;
 
         // Discovery uses built-in platform SDK (desktop `musicSdk`), not the JS user-api script.
         if source == "custom" {
             if self.custom.configured() {
-                match self.custom.search(keyword, source, page) {
-                    Ok(list) => {
-                        let list: Vec<_> = list
-                            .into_iter()
-                            .filter(|music| !self.db.is_disliked(music))
-                            .collect();
-                        let total = list.len() as u32;
-                        return SearchResult {
-                            list,
-                            total,
-                            page,
-                            limit: 30,
-                            source: Source::from_id(source),
-                        };
-                    }
-                    Err(e) => {
-                        *self.last_search_error.lock() = Some(e.to_string());
-                        return SearchResult {
-                            list: Vec::new(),
-                            total: 0,
-                            page,
-                            limit: 30,
-                            source: Source::from_id(source),
-                        };
-                    }
-                }
-            }
-        } else if source != "local" {
-            match crate::source::builtin_search::search(keyword, source, page) {
-                Ok(result) => {
-                    let list = result
-                        .list
-                        .into_iter()
-                        .filter(|music| !self.db.is_disliked(music))
-                        .collect();
-                    return SearchResult { list, ..result };
-                }
-                Err(e) => {
-                    *self.last_search_error.lock() = Some(e.to_string());
-                    return SearchResult {
-                        list: Vec::new(),
-                        total: 0,
+                let list = self.custom.search(keyword, source, page)?;
+                let list: Vec<_> = list
+                    .into_iter()
+                    .filter(|music| !self.db.is_disliked(music))
+                    .collect();
+                let total = list.len() as u32;
+                return Ok((
+                    SearchResult {
+                        list,
+                        total,
                         page,
                         limit: 30,
                         source: Source::from_id(source),
-                    };
-                }
+                    },
+                    1,
+                ));
             }
+            anyhow::bail!("尚未配置 HTTP 音源");
+        } else if source != "local" {
+            let (result, pages) =
+                crate::source::builtin_search::search(&self.http, keyword, source, page)?;
+            let list = result
+                .list
+                .into_iter()
+                .filter(|music| !self.db.is_disliked(music))
+                .collect();
+            return Ok((SearchResult { list, ..result }, pages));
         }
 
         let q = keyword.to_lowercase();
+        let mut seen = std::collections::HashSet::new();
         let local = self
             .db
-            .list_musics(crate::core::models::LIST_DEFAULT)
-            .unwrap_or_default()
+            .list_musics(crate::core::models::LIST_DEFAULT)?
             .into_iter()
-            .chain(self.db.list_musics(crate::core::models::LIST_LOVE).unwrap_or_default())
+            .chain(self.db.list_musics(crate::core::models::LIST_LOVE)?)
             .filter(|m| {
                 m.name.to_lowercase().contains(&q)
                     || m.singer.to_lowercase().contains(&q)
                     || m.album.to_lowercase().contains(&q)
             })
             .filter(|music| !self.db.is_disliked(music))
+            .filter(|music| seen.insert(music.id.clone()))
             .collect::<Vec<_>>();
         let total = local.len() as u32;
-        SearchResult {
-            list: local,
-            total,
-            page,
-            limit: 30,
-            source: Source::Local,
-        }
+        let page = page.max(1);
+        let offset = u64::from(page - 1) * 30;
+        Ok((
+            SearchResult {
+                list: local
+                    .into_iter()
+                    .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+                    .take(30)
+                    .collect(),
+                total,
+                page,
+                limit: 30,
+                source: Source::Local,
+            },
+            total.div_ceil(30),
+        ))
     }
 
-    pub fn search_songlists(&self, keyword: &str, source: &str, page: u32) -> Vec<OnlineSongList> {
+    pub fn search_songlists(
+        &self,
+        keyword: &str,
+        source: &str,
+        page: u32,
+    ) -> anyhow::Result<Vec<OnlineSongList>> {
         let keyword = keyword.trim();
         if keyword.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let mut lists = if source == "all" || source == "custom" || source == "local" {
-            crate::source::builtin_songlist::search_all(keyword, page).unwrap_or_default()
+        let primary = if matches!(source, "all" | "custom" | "local") {
+            builtin_songlist::search_all(&self.http, keyword, page)
         } else {
-            crate::source::builtin_songlist::search(keyword, source, page).unwrap_or_default()
+            builtin_songlist::search(&self.http, keyword, source, page)
         };
-        if lists.is_empty() && self.custom.configured() {
-            lists = self
+        match primary {
+            Ok(lists) if !lists.is_empty() || !self.custom.configured() => Ok(lists),
+            result if self.custom.configured() => self
                 .custom
                 .search_songlists(keyword, source, page)
-                .unwrap_or_default();
+                .map_err(|error| {
+                    anyhow::anyhow!("歌单扩展请求失败: {error}; 内置结果: {:?}", result.err())
+                }),
+            result => result,
         }
-        lists
     }
 
     /// Alternate platform copies of a track for the playbar “换源” picker.
     pub fn find_other_sources(&self, music: &MusicInfo) -> Vec<MusicInfo> {
-        crate::source::builtin_search::find_music(music)
+        crate::source::builtin_search::find_music(&self.http, music)
             .into_iter()
             .filter(|m| !self.db.is_disliked(m))
             .collect()
     }
 
     pub fn music_url(&self, music: &MusicInfo) -> anyhow::Result<String> {
-        let quality = Settings::load().play_quality;
+        let quality = self.settings.read().play_quality;
         self.music_url_quality(music, quality)
     }
 
@@ -239,7 +304,7 @@ impl SourceHub {
         music: &MusicInfo,
         quality: crate::core::models::Quality,
     ) -> anyhow::Result<String> {
-        self.ensure_js_loaded();
+        self.ensure_js_loaded()?;
         self.js.music_url(music, quality)
     }
 
@@ -253,7 +318,7 @@ impl SourceHub {
         }
         if let Some(path) = &music.file_path {
             let lrc = std::path::Path::new(path).with_extension("lrc");
-            if let Ok(raw) = fs::read_to_string(lrc) {
+            if let Ok(raw) = read_local_lyric(&lrc) {
                 let info = LyricInfo {
                     lyric: raw,
                     ..LyricInfo::default()
@@ -269,13 +334,13 @@ impl SourceHub {
             }
         }
         // Built-in platform lyric (same role as desktop musicSdk.getLyric).
-        if let Ok(info) = crate::source::builtin_lyric::lyric(music) {
+        if let Ok(info) = crate::source::builtin_lyric::lyric(&self.http, music) {
             if !info.lyric.is_empty() {
                 self.db.save_lyric(&music.id, &info).ok();
                 return Ok(info);
             }
         }
-        self.ensure_js_loaded();
+        let _ = self.ensure_js_loaded();
         if self.js.supports(music.source.id(), "lyric") {
             if let Ok(info) = self.js.lyric(music) {
                 if !info.lyric.is_empty() {
@@ -293,7 +358,7 @@ impl SourceHub {
                 return Some(pic.clone());
             }
         }
-        if let Some(url) = crate::source::builtin_lyric::pic_url(music) {
+        if let Some(url) = crate::source::builtin_lyric::pic_url(&self.http, music) {
             return Some(url);
         }
         if let Ok(url) = self.custom.get_pic(music) {
@@ -301,331 +366,276 @@ impl SourceHub {
                 return Some(url);
             }
         }
-        self.ensure_js_loaded();
+        let _ = self.ensure_js_loaded();
         self.js.pic(music).ok()
     }
 
-    pub fn song_lists(&self, source: Source, sort: &str, tag_id: &str) -> Vec<OnlineSongList> {
-        if !crate::source::builtin_songlist::supports(source) {
-            return Vec::new();
-        }
-        match crate::source::builtin_songlist::song_lists(source, sort, tag_id, 1) {
-            Ok(list) => list,
-            Err(e) => {
-                eprintln!("song_lists[{}]: {e:#}", source.id());
-                Vec::new()
+    pub fn song_lists(
+        &self,
+        source: Source,
+        sort: &str,
+        tag_id: &str,
+    ) -> anyhow::Result<Vec<OnlineSongList>> {
+        require_capability(source, "歌单", builtin_songlist::supports(source))?;
+        builtin_songlist::song_lists(&self.http, source, sort, tag_id, 1)
+    }
+    pub fn song_list_tags(&self, source: Source) -> anyhow::Result<SongListTags> {
+        require_capability(source, "歌单标签", builtin_songlist::supports(source))?;
+        builtin_songlist::song_list_tags(&self.http, source)
+    }
+    pub fn song_list_detail(&self, list: &OnlineSongList) -> anyhow::Result<Vec<MusicInfo>> {
+        Ok(self.song_list_detail_page(list, 1)?.songs)
+    }
+
+    pub fn song_list_detail_page(
+        &self,
+        list: &OnlineSongList,
+        page: u32,
+    ) -> anyhow::Result<crate::core::models::MusicPage> {
+        require_capability(
+            list.source,
+            "歌单详情",
+            builtin_songlist::supports(list.source),
+        )?;
+        builtin_songlist::song_list_detail(&self.http, list, page)
+    }
+    pub fn boards(&self, source: Source) -> anyhow::Result<Vec<Board>> {
+        require_capability(source, "榜单", builtin_board::supports(source))?;
+        self.boards.boards(&self.http, source)
+    }
+    pub fn board_songs(&self, board: &Board) -> anyhow::Result<Vec<MusicInfo>> {
+        require_capability(
+            board.source,
+            "榜单歌曲",
+            builtin_board::supports(board.source),
+        )?;
+        builtin_board::board_songs(&self.http, board, 1)
+    }
+
+    pub fn user_apis(&self) -> anyhow::Result<Vec<UserApiInfo>> {
+        self.registry.load()
+    }
+
+    pub fn import_user_api(
+        &self,
+        raw: &str,
+        filename: Option<&str>,
+    ) -> anyhow::Result<UserApiInfo> {
+        let _selection = self.selection.lock();
+        let (info, prepared) = self.registry.import_with(raw, filename, |info| {
+            if info.is_js() {
+                self.js.prepare(info, raw).map(Some)
+            } else {
+                Ok(None)
             }
-        }
-    }
-
-    pub fn song_list_tags(&self, source: Source) -> SongListTags {
-        if !crate::source::builtin_songlist::supports(source) {
-            return SongListTags::default();
-        }
-        match crate::source::builtin_songlist::song_list_tags(source) {
-            Ok(tags) => tags,
-            Err(e) => {
-                eprintln!("song_list_tags[{}]: {e:#}", source.id());
-                SongListTags::default()
-            }
-        }
-    }
-
-    pub fn song_list_detail(&self, list: &OnlineSongList) -> Vec<MusicInfo> {
-        if !crate::source::builtin_songlist::supports(list.source) {
-            return Vec::new();
-        }
-        match crate::source::builtin_songlist::song_list_detail(list, 1) {
-            Ok(songs) => songs,
-            Err(e) => {
-                eprintln!("song_list_detail[{}]: {e:#}", list.source.id());
-                Vec::new()
-            }
-        }
-    }
-
-    pub fn boards(&self, source: Source) -> Vec<Board> {
-        if crate::source::builtin_board::supports(source) {
-            return crate::source::builtin_board::boards(source);
-        }
-        Vec::new()
-    }
-
-    pub fn board_songs(&self, board: &Board) -> Vec<MusicInfo> {
-        crate::source::builtin_board::supports(board.source)
-            .then(|| crate::source::builtin_board::board_songs(board, 1).ok())
-            .flatten()
-            .unwrap_or_default()
-    }
-
-    pub fn load_user_apis() -> Vec<UserApiInfo> {
-        fs::read_to_string(user_api_path())
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn save_user_apis(list: &[UserApiInfo]) {
-        if let Ok(raw) = serde_json::to_string_pretty(list) {
-            let _ = fs::write(user_api_path(), raw);
-        }
-    }
-
-    /// Imports a source: a desktop `.js` script, an http endpoint, or a json blob.
-    /// `filename` is the name it was read from, when it came from a file.
-    pub fn import_user_api(&self, raw: &str, filename: Option<&str>) -> anyhow::Result<UserApiInfo> {
-        let mut apis = Self::load_user_apis();
-        if apis.len() >= 20 {
-            anyhow::bail!("最多导入 20 个自定义源");
-        }
-        let mut info = if has_script_extension(filename) || looks_like_js_user_api(raw) {
-            install_js_user_api(raw, &apis)?
-        } else {
-            parse_user_api(raw)?
-        };
-        if let Some(existing) = apis
-            .iter_mut()
-            .find(|a| a.id == info.id || (!info.endpoint.is_empty() && a.endpoint == info.endpoint))
-        {
-            // Re-saving the same endpoint must keep its id: the enable button
-            // and the `api_source` kv hold that id, so a fresh UUID used to
-            // make activation fail silently. JS scripts keep their own id
-            // because the installed script path is derived from it.
-            if !info.is_js() {
-                info.id = existing.id.clone();
-            }
-            *existing = info.clone();
-        } else {
-            apis.push(info.clone());
-        }
-        Self::save_user_apis(&apis);
-
-        if info.is_js() {
-            self.js.load(&info)?;
-            self.db.set_kv("api_source", &info.id);
+        })?;
+        if let Some(prepared) = prepared {
+            self.db.try_set_kv("api_source", &info.id)?;
+            self.js.install(prepared);
         }
         Ok(info)
     }
 
-    pub fn remove_user_api(&self, id: &str) -> Option<UserApiInfo> {
-        let (removed, keep): (Vec<UserApiInfo>, Vec<UserApiInfo>) =
-            Self::load_user_apis().into_iter().partition(|a| a.id == id);
-        Self::save_user_apis(&keep);
-        let api = removed.into_iter().next();
-        if let Some(ref api) = api {
-            if let Some(path) = api.script_path.as_deref() {
-                let _ = fs::remove_file(path);
-            }
+    pub fn remove_user_api(&self, id: &str) -> anyhow::Result<Option<UserApiInfo>> {
+        let _selection = self.selection.lock();
+        let api = self.registry.remove(id)?;
+        if api.is_some() && self.active_api_id() == id {
+            self.db.try_set_kv("api_source", "")?;
+            self.js.unload();
         }
-        if let Some(ref api) = api {
-            if self.active_api_id() == api.id {
-                self.db.set_kv("api_source", "");
-                self.js.unload();
-            }
-        }
-        api
+        Ok(api)
     }
 }
 
-/// Writes the script to disk and derives its display info from the header comment.
-fn install_js_user_api(raw: &str, existing: &[UserApiInfo]) -> anyhow::Result<UserApiInfo> {
-    let meta = ScriptMeta::parse(raw);
-    let name = if meta.name.is_empty() {
-        "JS 自定义源".to_string()
+fn read_local_lyric(path: &std::path::Path) -> anyhow::Result<String> {
+    use std::io::Read;
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let file = fs::File::open(path)?;
+    anyhow::ensure!(file.metadata()?.is_file(), "歌词路径不是普通文件");
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= LIMIT, "歌词超过 2 MiB 限制");
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        return Ok(text.trim_start_matches('\u{feff}').to_string());
+    }
+    // Downloads can explicitly write GBK sidecars; local playback must read them.
+    let (text, _, malformed) = encoding_rs::GBK.decode(&bytes);
+    anyhow::ensure!(!malformed, "歌词不是有效的 UTF-8 或 GBK 文本");
+    Ok(text.into_owned())
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("平台 {platform:?} 不支持 {capability}")]
+pub struct UnsupportedCapability {
+    pub platform: Source,
+    pub capability: &'static str,
+}
+
+fn require_capability(
+    platform: Source,
+    capability: &'static str,
+    supported: bool,
+) -> anyhow::Result<()> {
+    if supported {
+        Ok(())
     } else {
-        meta.name.clone()
-    };
-    // Re-importing a newer version of the same script keeps its id (and slot).
-    let id = existing
-        .iter()
-        .find(|a| a.is_js() && a.name == name)
-        .map(|a| a.id.clone())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let path = user_api_dir().join(format!("{id}.js"));
-    fs::write(&path, raw).map_err(|e| anyhow::anyhow!("保存脚本失败: {e}"))?;
-    Ok(UserApiInfo {
-        id,
-        name,
-        description: meta.description,
-        author: meta.author,
-        homepage: meta.homepage,
-        version: meta.version,
-        endpoint: String::new(),
-        enabled: true,
-        allow_show_update_alert: false,
-        sources: Vec::new(),
-        script_path: Some(path.to_string_lossy().into_owned()),
-    })
-}
-
-fn parse_user_api(raw: &str) -> anyhow::Result<UserApiInfo> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("内容为空");
-    }
-    if let Ok(v) = serde_json::from_str::<UserApiInfo>(trimmed) {
-        if !v.endpoint.is_empty() {
-            return Ok(v);
+        Err(UnsupportedCapability {
+            platform,
+            capability,
         }
+        .into())
     }
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        let endpoint = v
-            .get("endpoint")
-            .or_else(|| v.get("url"))
-            .or_else(|| v.get("host"))
-            .or_else(|| v.get("baseUrl"))
-            .or_else(|| v.get("base_url"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-        if !endpoint.is_empty() {
-            return Ok(UserApiInfo {
-                id: v
-                    .get("id")
-                    .and_then(|x| x.as_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                name: v
-                    .get("name")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("自定义源")
-                    .into(),
-                description: v
-                    .get("description")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .into(),
-                author: v.get("author").and_then(|x| x.as_str()).unwrap_or("").into(),
-                homepage: v
-                    .get("homepage")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .into(),
-                version: v
-                    .get("version")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .into(),
-                endpoint,
-                enabled: true,
-                allow_show_update_alert: false,
-                sources: v
-                    .get("sources")
-                    .and_then(|x| x.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|s| s.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                script_path: None,
-            });
-        }
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let endpoint = trimmed.lines().next().unwrap_or(trimmed).trim().to_string();
-        return Ok(UserApiInfo {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: endpoint.clone(),
-            description: "从地址导入".into(),
-            author: String::new(),
-            homepage: String::new(),
-            version: String::new(),
-            endpoint,
-            enabled: true,
-            allow_show_update_alert: false,
-            sources: Vec::new(),
-            script_path: None,
-        });
-    }
-    anyhow::bail!("无法识别自定义源格式，请提供 .js 源脚本、HTTP 地址，或含 endpoint/url 的 JSON")
-}
-
-fn has_script_extension(filename: Option<&str>) -> bool {
-    filename.is_some_and(|name| {
-        let name = name.to_ascii_lowercase();
-        name.ends_with(".js") || name.ends_with(".mjs") || name.ends_with(".cjs")
-    })
-}
-
-/// Heuristic for desktop custom source scripts. Obfuscated ones reach the host
-/// object in every way imaginable (`window.lx`, `globalThis['lx']`, …), so this
-/// matches on the api surface they must use rather than on one spelling of it.
-fn looks_like_js_user_api(raw: &str) -> bool {
-    let trimmed = raw.trim_start();
-    if trimmed.starts_with('{') || trimmed.starts_with("http://") || trimmed.starts_with("https://")
-    {
-        return false;
-    }
-    let lower = raw.to_ascii_lowercase();
-    let talks_to_lx = ["window.lx", "globalthis.lx", "event_names", "currentscriptinfo"]
-        .iter()
-        .any(|needle| lower.contains(needle))
-        || ["window", "globalthis", "self"]
-            .iter()
-            .any(|obj| lower.contains(&format!("{obj}['lx']")) || lower.contains(&format!("{obj}[\"lx\"]")));
-    let looks_like_code = lower.contains("function")
-        || lower.contains("=>")
-        || lower.contains("const ")
-        || lower.contains("var ");
-    talks_to_lx && looks_like_code
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SCRIPT: &str = r#"/**
- * @name 测试源
- * @description demo
- * @version 1.2.3
- * @author tester
- */
-const { EVENT_NAMES, on, send } = window.lx
-on(EVENT_NAMES.request, ({ source, action, info }) => Promise.resolve('https://example.com/a.mp3'))
-send(EVENT_NAMES.inited, { status: true, sources: { kw: { name: 'kw', type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } })
+    const WORKING_SCRIPT: &str = r#"/** @name cross-module-fixture */
+const { EVENT_NAMES, on, send } = lx;
+on(EVENT_NAMES.request, () => Promise.resolve('https://example.invalid/track.mp3'));
+send(EVENT_NAMES.inited, { status: true, sources: { kw: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });
 "#;
 
-    #[test]
-    fn detects_desktop_script() {
-        assert!(looks_like_js_user_api(SCRIPT));
-        assert!(!looks_like_js_user_api("https://example.com/api"));
-        assert!(!looks_like_js_user_api(r#"{"endpoint":"https://a.b"}"#));
+    fn fixture_hub(fixture: &crate::test_support::TestDb) -> SourceHub {
+        SourceHub::with_registry(
+            fixture.db(),
+            Arc::new(RuntimeSettings::new(Default::default())),
+            UserApiRegistry::new(fixture.dir.join("apis.json"), fixture.dir.join("scripts")),
+        )
     }
 
     #[test]
-    fn detects_obfuscated_script() {
-        // Minified sources reach the host object without naming `window.lx`.
-        let raw = "const {EVENT_NAMES,request,on,send}=globalThis['lx'];function a(){}";
-        assert!(looks_like_js_user_api(raw));
-        assert!(has_script_extension(Some("lx-source-V1.2.2.js")));
-        assert!(!has_script_extension(Some("user_api.json")));
-        assert!(!has_script_extension(None));
+    fn cross_module_http_selection_preserves_js_playback_source() {
+        let fixture = crate::test_support::TestDb::new();
+        let hub = fixture_hub(&fixture);
+        let js = hub
+            .import_user_api(WORKING_SCRIPT, Some("fixture.js"))
+            .unwrap();
+        let http = hub
+            .import_user_api("https://example.invalid/api", None)
+            .unwrap();
+        hub.activate_user_api(&http.id).unwrap();
+        assert_eq!(hub.active_api_id(), js.id);
+        assert!(hub.playback_ready());
+        assert_eq!(hub.endpoint(), http.endpoint);
+        hub.init_user_api().unwrap();
+        assert!(hub.playback_ready());
     }
 
     #[test]
-    fn parses_http_forms() {
-        let api = parse_user_api("example.com/api\n").is_err();
-        assert!(api, "bare host without scheme is not a valid endpoint");
-        let api = parse_user_api("https://example.com/api").unwrap();
-        assert_eq!(api.endpoint, "https://example.com/api");
-        assert!(!api.is_js());
-        let api = parse_user_api(r#"{"name":"x","url":"https://a.b/api"}"#).unwrap();
-        assert_eq!(api.endpoint, "https://a.b/api");
+    fn cross_module_failed_script_reimport_preserves_restartable_files() {
+        let fixture = crate::test_support::TestDb::new();
+        let hub = fixture_hub(&fixture);
+        let api = hub
+            .import_user_api(WORKING_SCRIPT, Some("fixture.js"))
+            .unwrap();
+        let before = fs::read(fixture.dir.join("apis.json")).unwrap();
+        let broken = WORKING_SCRIPT.replace("const {", "throw new Error('broken'); const {");
+        assert!(hub.import_user_api(&broken, Some("fixture.js")).is_err());
+        assert_eq!(
+            fs::read_to_string(api.script_path.as_ref().unwrap()).unwrap(),
+            WORKING_SCRIPT
+        );
+        assert_eq!(fs::read(fixture.dir.join("apis.json")).unwrap(), before);
+        assert_eq!(hub.active_api_id(), api.id);
+        let restarted = fixture_hub(&fixture);
+        restarted.init_user_api().unwrap();
+        assert!(restarted.playback_ready());
     }
 
     #[test]
-    fn runs_desktop_script_end_to_end() {
-        use crate::source::js_engine::{HttpConfig, JsEngine};
-        use std::time::Duration;
+    fn cross_module_failed_new_script_import_does_not_leave_an_index_entry() {
+        let fixture = crate::test_support::TestDb::new();
+        let hub = fixture_hub(&fixture);
+        assert!(hub
+            .import_user_api("throw new Error('broken');", Some("broken.js"))
+            .is_err());
+        assert!(hub.user_apis().unwrap().is_empty());
+        assert!(!fixture.dir.join("apis.json").exists());
+    }
 
-        let engine = JsEngine::start(SCRIPT, HttpConfig::default()).expect("script should init");
-        assert!(engine.init().supports("kw", "musicUrl"));
-        assert!(!engine.init().supports("wy", "musicUrl"));
-        let info = serde_json::json!({ "type": "128k", "musicInfo": { "songmid": "1" } });
-        let url = engine
-            .request("kw", "musicUrl", &info, Duration::from_secs(10))
-            .expect("request should resolve");
-        assert_eq!(url.as_str(), Some("https://example.com/a.mp3"));
+    #[test]
+    fn cross_module_fallback_source_uses_the_same_quality_negotiation_as_playback() {
+        let fixture = crate::test_support::TestDb::new();
+        let hub = fixture_hub(&fixture);
+        let script = WORKING_SCRIPT.replace(
+            "() => Promise.resolve('https://example.invalid/track.mp3')",
+            "({ info }) => info.type === '128k' ? Promise.resolve('https://example.invalid/track.mp3') : Promise.reject('unsupported quality')",
+        );
+        let api = hub.import_user_api(&script, Some("fixture.js")).unwrap();
+        let music = MusicInfo {
+            id: "kw_1".into(),
+            source: Source::Kw,
+            ..Default::default()
+        };
+        let quality = crate::core::models::Quality::Flac;
+        assert_eq!(
+            hub.download_url_from_api(&api, &music, quality).unwrap(),
+            hub.music_url_quality(&music, quality).unwrap()
+        );
+        assert_eq!(hub.active_api_id(), api.id);
+    }
+
+    #[test]
+    fn cross_module_gbk_downloaded_lyrics_are_readable_locally() {
+        let fixture = crate::test_support::TestDb::new();
+        let path = fixture.dir.join("download.lrc");
+        let lyric = "[00:01.00]中文歌词";
+        let (bytes, _, _) = encoding_rs::GBK.encode(lyric);
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(read_local_lyric(&path).unwrap(), lyric);
+        fs::write(&path, format!("\u{feff}{lyric}")).unwrap();
+        assert_eq!(read_local_lyric(&path).unwrap(), lyric);
+    }
+
+    #[test]
+    fn empty_unsupported_and_failed_requests_remain_distinct() {
+        let fixture = crate::test_support::TestDb::new();
+        let settings = Arc::new(RuntimeSettings::new(crate::core::settings::Settings {
+            proxy_enable: true,
+            proxy_host: String::new(),
+            ..Default::default()
+        }));
+        let hub = SourceHub::with_registry(
+            fixture.db(),
+            settings,
+            UserApiRegistry::new(fixture.dir.join("apis.json"), fixture.dir.join("scripts")),
+        );
+        assert!(hub.search_songlists("", "wy", 1).unwrap().is_empty());
+        let unsupported = hub.boards(Source::Local).unwrap_err();
+        assert!(unsupported
+            .downcast_ref::<UnsupportedCapability>()
+            .is_some());
+        let failed = hub.boards(Source::Wy).unwrap_err();
+        assert!(failed.downcast_ref::<UnsupportedCapability>().is_none());
+        assert!(failed.to_string().contains("代理"));
+    }
+
+    #[test]
+    fn failed_activation_does_not_commit_selected_source() {
+        let fixture = crate::test_support::TestDb::new();
+        let registry =
+            UserApiRegistry::new(fixture.dir.join("apis.json"), fixture.dir.join("scripts"));
+        let api = registry
+            .import("throw new Error('broken');", Some("broken.js"))
+            .unwrap();
+        let hub = SourceHub::with_registry(
+            fixture.db(),
+            Arc::new(RuntimeSettings::new(Default::default())),
+            registry,
+        );
+        assert!(hub.activate_user_api(&api.id).is_err());
+        assert_eq!(hub.active_api_id(), "");
+    }
+
+    #[test]
+    fn local_lyric_read_is_bounded() {
+        let fixture = crate::test_support::TestDb::new();
+        let path = fixture.dir.join("large.lrc");
+        fs::write(&path, vec![b'a'; 2 * 1024 * 1024 + 1]).unwrap();
+        assert!(read_local_lyric(&path).is_err());
+        fs::write(&path, "[00:01]hello").unwrap();
+        assert_eq!(read_local_lyric(&path).unwrap(), "[00:01]hello");
     }
 }
