@@ -27,6 +27,19 @@ cargo run --release
 
 Windows: install GTK4 via MSYS2 / gvsbuild, then run from a shell that can see `gtk4`.
 
+Windows 本地日常运行可使用优化构建（需要已安装的 MSYS2 GTK4）：
+
+```
+scripts\build-debug.cmd --locked --profile release-fast --bin lx-music-gtk
+scripts\run-release.cmd
+```
+
+数据位于 `target/release-fast/portable`，与调试版的数据目录独立。调试版未启用编译优化，不适合衡量日常播放 CPU 占用。真实播放测量与优化说明见 `docs/playback-performance-2026-11-27.md`。
+
+Windows 默认使用 Cairo；GTK 4.20 及以上同时使用软件呈现，避免额外初始化 Direct3D/DirectComposition。本机缓存歌曲实测播放私有内存约 44 MiB（窗口尺寸和内容会影响占用）。显式设置 `GSK_RENDERER=gl` 可使用硬件渲染，此时程序不会添加这些禁用标志。
+
+Linux 内存及本地混音 CPU 对照见 [测量记录](docs/linux-performance-2026-11-27.md)：测试环境播放约 58 MiB PSS / 78 MiB RSS，本轮内存降幅不足 1%；混音基准收益与整个播放器 CPU 占用分别记录。
+
 ## Pack
 
 Windows (needs MSYS2 UCRT64 + gtk4):

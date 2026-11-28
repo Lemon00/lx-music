@@ -25,6 +25,31 @@ pub const WORKER_POOL_SIZE: usize = 4;
 /// Caps short-lived OS threads that used to spawn unbounded.
 pub const FETCH_POOL_SIZE: usize = 8;
 
+/// This UI uses bounded IO pools, not CPU-parallel heap workloads. Avoid glibc
+/// retaining a separate allocation arena for every short-lived/network thread.
+/// Run before starting workers, while preserving explicit allocator tuning.
+pub fn configure_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let arena_configured = std::env::var_os("MALLOC_ARENA_MAX").is_some()
+            || std::env::var("GLIBC_TUNABLES").is_ok_and(|value| {
+                value
+                    .split(':')
+                    .any(|entry| entry.starts_with("glibc.malloc.arena_max="))
+            });
+        if !arena_configured {
+            extern "C" {
+                fn mallopt(parameter: i32, value: i32) -> i32;
+            }
+            // M_ARENA_MAX from glibc malloc.h. This limits allocator arenas,
+            // never the application's memory or number of worker threads.
+            unsafe {
+                mallopt(-8, 2);
+            }
+        }
+    }
+}
+
 /// Ask glibc to return unused heap pages after dropping large buffers.
 /// Other allocators ignore this. Debounced so list refreshes don't spike CPU.
 pub fn trim_rss() {

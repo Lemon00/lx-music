@@ -29,10 +29,8 @@ const MAX_LOGS: usize = 80;
 /// a high ceiling just lets QuickJS defer collection and hold a large heap.
 const JS_MEMORY_LIMIT: usize = 12 * 1024 * 1024;
 const JS_GC_THRESHOLD: usize = 2 * 1024 * 1024;
-/// Poll interval while requests are in flight.
+/// Yield only when a script exhausts the promise-job budget.
 const BUSY_TICK: Duration = Duration::from_millis(4);
-/// Wakeup interval with nothing to do, so script timers still fire.
-const IDLE_TICK: Duration = Duration::from_millis(120);
 /// Collect the script heap after this long without work.
 const IDLE_GC_AFTER: Duration = Duration::from_secs(2);
 /// User API responses are copied between the HTTP worker, QuickJS and JSON
@@ -368,9 +366,9 @@ fn run(
             origin.elapsed().as_millis() as u64 + 1000,
             Ordering::Relaxed,
         );
-        // Block when the script has no timers and no in-flight requests so an
-        // idle custom source costs no wakeups.
-        let mut queued = if pending.is_empty() && !runtime.is_job_pending() {
+        // A pending promise is usually waiting for HTTP or a script timer.
+        // Wake on those events (or its deadline), not every four milliseconds.
+        let mut queued = if !runtime.is_job_pending() {
             let timer_delay = ctx.with(|ctx| -> Result<i64> {
                 lx_fn(&ctx, "nextDelay")?
                     .call(())
@@ -381,11 +379,17 @@ fn run(
             } else {
                 Duration::from_millis(timer_delay as u64)
             };
-            let gc_wait = if gc_due {
+            let gc_wait = if gc_due && pending.is_empty() {
                 IDLE_GC_AFTER.saturating_sub(last_active.elapsed())
             } else {
                 Duration::MAX
             };
+            let now = Instant::now();
+            let request_wait = pending
+                .iter()
+                .map(|request| request.deadline.saturating_duration_since(now))
+                .min()
+                .unwrap_or(Duration::MAX);
             crossbeam_channel::select! {
                 recv(cmd_rx) -> command => match command {
                     Ok(command) => Some(command),
@@ -395,12 +399,16 @@ fn run(
                     execution_deadline.store(origin.elapsed().as_millis() as u64 + 1000, Ordering::Relaxed);
                     if let Ok(done) = done {
                         if !host.aborted.lock().remove(&done.id) {
+                            if done.body.len() >= 256 * 1024 {
+                                gc_due = true;
+                                last_active = Instant::now().checked_sub(IDLE_GC_AFTER).unwrap_or_else(Instant::now);
+                            }
                             ctx.with(|ctx| deliver_http(&ctx, done))?;
                         }
                     }
                     None
                 },
-                default(timer_wait.min(gc_wait)) => None,
+                default(timer_wait.min(gc_wait).min(request_wait)) => None,
             }
         } else {
             None
@@ -519,10 +527,8 @@ fn run(
                 crate::core::mem::trim_rss_now();
                 gc_due = false;
             }
-            if runtime.is_job_pending() {
-                thread::sleep(IDLE_TICK);
-            }
-        } else {
+        }
+        if runtime.is_job_pending() {
             thread::sleep(BUSY_TICK);
         }
     }
@@ -983,6 +989,60 @@ fn base64_decode(text: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod request_tests {
     use super::*;
+
+    #[test]
+    fn sleeping_event_loop_wakes_for_http_timers_and_commands() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr());
+        let worker = thread::spawn(move || {
+            let request = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            thread::sleep(Duration::from_millis(60));
+            request
+                .respond(tiny_http::Response::from_string("ready"))
+                .unwrap();
+        });
+        let engine = JsEngine::start(&format!(r#"
+            lx.on(lx.EVENT_NAMES.request, ({{action}}) => {{
+                if (action === 'timer') return new Promise(resolve => setTimeout(() => resolve('timer'), 30));
+                if (action === 'http') return new Promise((resolve, reject) => lx.request({}, {{}}, (error, response) => error ? reject(error) : resolve(response.body)));
+                return 'command';
+            }});
+            lx.send(lx.EVENT_NAMES.inited, {{status:true, sources:{{}}}});
+        "#, serde_json::to_string(&url).unwrap()), HttpConfig::default()).unwrap();
+        for action in ["http", "timer", "command"] {
+            let expected = if action == "http" { "ready" } else { action };
+            assert_eq!(
+                engine
+                    .request("kw", action, &json!({}), Duration::from_secs(3))
+                    .unwrap(),
+                json!(expected)
+            );
+        }
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn pending_promise_deadline_does_not_need_polling_or_block_later_commands() {
+        let engine = JsEngine::start(r#"
+            lx.on(lx.EVENT_NAMES.request, ({action}) => action === 'never' ? new Promise(() => {}) : 42);
+            lx.send(lx.EVENT_NAMES.inited, {status:true, sources:{}});
+        "#, HttpConfig::default()).unwrap();
+        let start = Instant::now();
+        let error = engine
+            .request("kw", "never", &json!({}), Duration::from_millis(50))
+            .unwrap_err();
+        assert!(error.to_string().contains("超时"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            engine
+                .request("kw", "next", &json!({}), Duration::from_secs(2))
+                .unwrap(),
+            json!(42)
+        );
+    }
 
     #[test]
     fn full_request_queue_returns_an_error_without_blocking() {

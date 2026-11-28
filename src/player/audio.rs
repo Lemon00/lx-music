@@ -1,12 +1,12 @@
 //! Rodio/CPAL adapter and audio command loop.
 use super::{
+    audio_mixer::{mixer, MixerInput},
     sound_effect::{apply_fx, SharedFx},
     Player,
 };
 use parking_lot::Mutex;
 use rodio::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rodio::cpal::{BufferSize, SampleFormat, SampleRate, StreamConfig};
-use rodio::dynamic_mixer::DynamicMixerController;
 use rodio::{Decoder, OutputStream, Sink, Source};
 use std::{
     fs::File,
@@ -43,8 +43,9 @@ pub(super) enum AudioCmd {
 
 enum AudioOutput {
     Tuned {
-        _stream: rodio::cpal::Stream,
-        mixer: Arc<DynamicMixerController<f32>>,
+        stream: rodio::cpal::Stream,
+        suspended: bool,
+        mixer: MixerInput,
     },
     Default {
         _stream: OutputStream,
@@ -53,12 +54,37 @@ enum AudioOutput {
 }
 
 impl AudioOutput {
+    fn resume(&mut self) -> Result<(), String> {
+        if let Self::Tuned {
+            stream, suspended, ..
+        } = self
+        {
+            if *suspended {
+                stream.play().map_err(|error| error.to_string())?;
+                *suspended = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn suspend(&mut self) {
+        // Rodio's fallback hides the stream; leave it running on backends that
+        // cannot expose/pause it. Retain the decoder so resume needs no reload.
+        if let Self::Tuned {
+            stream, suspended, ..
+        } = self
+        {
+            if !*suspended && stream.pause().is_ok() {
+                *suspended = true;
+            }
+        }
+    }
+
     fn attach_sink(&self) -> Option<Sink> {
         match self {
             Self::Tuned { mixer, .. } => {
                 let (sink, queue_rx) = Sink::new_idle();
-                mixer.add(queue_rx);
-                Some(sink)
+                mixer.add(queue_rx).then_some(sink)
             }
             Self::Default { handle, .. } => Sink::try_new(handle).ok(),
         }
@@ -124,7 +150,7 @@ fn try_build_tuned_output(
     buffer_size: BufferSize,
     sample_format: SampleFormat,
 ) -> Result<AudioOutput, String> {
-    let (mixer_tx, mut mixer_rx) = rodio::dynamic_mixer::mixer::<f32>(channels, sample_rate);
+    let (mixer_tx, mut mixer_rx) = mixer(channels, sample_rate);
     let config = StreamConfig {
         channels,
         sample_rate: SampleRate(sample_rate),
@@ -136,9 +162,7 @@ fn try_build_tuned_output(
         SampleFormat::F32 => device.build_output_stream(
             &config,
             move |data: &mut [f32], _| {
-                for sample in data.iter_mut() {
-                    *sample = mixer_rx.next().unwrap_or(0.0);
-                }
+                mixer_rx.fill(data, |sample| sample);
             },
             err_cb,
             None,
@@ -146,10 +170,9 @@ fn try_build_tuned_output(
         SampleFormat::I16 => device.build_output_stream(
             &config,
             move |data: &mut [i16], _| {
-                for sample in data.iter_mut() {
-                    let f = mixer_rx.next().unwrap_or(0.0);
-                    *sample = (f.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                }
+                mixer_rx.fill(data, |sample| {
+                    (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+                });
             },
             err_cb,
             None,
@@ -157,10 +180,9 @@ fn try_build_tuned_output(
         SampleFormat::I32 => device.build_output_stream(
             &config,
             move |data: &mut [i32], _| {
-                for sample in data.iter_mut() {
-                    let f = mixer_rx.next().unwrap_or(0.0);
-                    *sample = (f.clamp(-1.0, 1.0) * i32::MAX as f32) as i32;
-                }
+                mixer_rx.fill(data, |sample| {
+                    (sample.clamp(-1.0, 1.0) * i32::MAX as f32) as i32
+                });
             },
             err_cb,
             None,
@@ -171,7 +193,8 @@ fn try_build_tuned_output(
 
     stream.play().map_err(|e| e.to_string())?;
     Ok(AudioOutput::Tuned {
-        _stream: stream,
+        stream,
+        suspended: false,
         mixer: mixer_tx,
     })
 }
@@ -202,6 +225,16 @@ pub(super) fn spawn_audio_thread(
                 } else {
                     None
                 };
+                if sink.is_none() {
+                    // Stop/end/failure must drop the output, not leave its
+                    // callback rendering silence and retaining device buffers.
+                    output = None;
+                    loaded_path = None;
+                } else if sink.as_ref().is_some_and(Sink::is_paused) {
+                    if let Some(output) = output.as_mut() {
+                        output.suspend();
+                    }
+                }
                 if let Some(player) = player.upgrade() {
                     player.advance_playback(ended_generation);
                 } else {
@@ -225,6 +258,37 @@ pub(super) fn spawn_audio_thread(
                     }
                 };
                 if let Some(cmd) = cmd {
+                    // Sink::try_seek is acknowledged by the device callback,
+                    // including when the sink itself is paused. Wake the stream
+                    // before seeks/rebuilds; the next loop suspends it again.
+                    if matches!(
+                        cmd,
+                        AudioCmd::Play { .. }
+                            | AudioCmd::Resume
+                            | AudioCmd::Seek(..)
+                            | AudioCmd::RefreshFx
+                    ) {
+                        if let Some(output) = output.as_mut() {
+                            if let Err(error) = output.resume() {
+                                match cmd {
+                                    AudioCmd::Play { reply, .. } => {
+                                        let _ =
+                                            reply.send(Err(format!("恢复音频设备失败: {error}")));
+                                    }
+                                    AudioCmd::Seek(_, _, reply) => {
+                                        let _ = reply.send(false);
+                                    }
+                                    _ => {
+                                        if let Some(player) = player.upgrade() {
+                                            player.pause();
+                                            player.set_status(format!("恢复音频设备失败: {error}"));
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     match cmd {
                         AudioCmd::ControlWake => {}
                         AudioCmd::Play {
@@ -363,11 +427,12 @@ pub(super) fn spawn_audio_thread(
                             next.pause();
                             next.set_volume(previous.volume());
                             next.set_speed(previous.speed());
-                            next.append(apply_fx(
-                                decoder.convert_samples::<f32>(),
-                                fx.clone(),
-                                spectrum.clone(),
-                            ));
+                            let samples = decoder.convert_samples::<f32>();
+                            if fx.needs_chain() {
+                                next.append(apply_fx(samples, fx.clone(), spectrum.clone()));
+                            } else {
+                                next.append(samples);
+                            }
                             if next.try_seek(previous.get_pos()).is_err() {
                                 next.stop();
                                 continue;

@@ -1,4 +1,5 @@
 mod audio;
+mod audio_mixer;
 pub mod download;
 mod later;
 mod local;
@@ -356,7 +357,7 @@ impl Player {
     pub fn apply_fx_settings(&self, settings: &crate::core::settings::Settings) {
         let had_chain = self.fx.needs_chain();
         self.fx.apply_settings(settings);
-        if !had_chain && self.fx.needs_chain() {
+        if had_chain != self.fx.needs_chain() {
             self.send_audio(AudioCmd::RefreshFx);
         }
         crate::player::sound_effect::apply_pitch_to_player(self, settings);
@@ -1148,20 +1149,27 @@ impl Player {
             return;
         }
         let generation = self.load_gen.load(Ordering::Relaxed);
-        let settings = self.settings.snapshot();
+        let (timeout_minutes, wait_play_end, auto_skip) = {
+            let settings = self.settings.read();
+            (
+                settings.play_timeout_minutes,
+                settings.wait_play_end_stop,
+                settings.auto_skip_on_error,
+            )
+        };
         let ended = ended_generation == Some(generation);
         let timed_out = {
             let mut timer = self.sleep_timer.lock();
             let now = Instant::now();
             timer.update(
-                settings.play_timeout_minutes,
+                timeout_minutes,
                 self.desired_playing.load(Ordering::Relaxed) || self.is_loaded(),
                 now,
             );
             timer.expired(now)
         };
         if timed_out
-            && (!settings.wait_play_end_stop
+            && (!wait_play_end
                 || ended
                 || (!self.is_playing() && !self.loading.load(Ordering::Relaxed)))
         {
@@ -1175,7 +1183,7 @@ impl Player {
                 return;
             }
             let retry = self.desired_playing.load(Ordering::Relaxed)
-                && settings.auto_skip_on_error
+                && auto_skip
                 && self.consecutive_errors.load(Ordering::Relaxed) <= MAX_CONSECUTIVE_ERRORS
                 && (self.queue_len() > 1
                     || !self.later.lock().is_empty()

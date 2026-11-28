@@ -12,9 +12,10 @@ pub fn exe_dir() -> Option<PathBuf> {
 /// Must run before any GTK/GIO initialization.
 #[cfg(feature = "desktop")]
 pub fn prepare_runtime_env() {
+    crate::core::mem::configure_allocator();
     strip_gtk3_modules();
     prefer_gtk4_base_theme();
-    prefer_low_memory_linux_renderer();
+    prefer_low_memory_renderer();
 
     let Some(dir) = exe_dir() else {
         return;
@@ -52,11 +53,6 @@ pub fn prepare_runtime_env() {
         set_env_path("GDK_PIXBUF_MODULE_FILE", &cache);
     }
 
-    // Prefer software rendering on Windows portable builds unless user overrides.
-    #[cfg(windows)]
-    if std::env::var_os("GSK_RENDERER").is_none() {
-        std::env::set_var("GSK_RENDERER", "cairo");
-    }
     // Playback uses rodio, not GtkMediaFile. Disabling the GTK media backend
     // keeps GStreamer plugins from being mapped into the process.
     if std::env::var_os("GTK_MEDIA").is_none() {
@@ -77,8 +73,8 @@ fn prefer_gtk4_base_theme() {
     }
 }
 
-/// Pick a light GTK renderer without forcing software cairo on machines that
-/// already have a usable GPU (Debian 13 / GTK 4.18 with Intel/AMD/NVIDIA).
+/// Keep Windows on Cairo by default; on Linux prefer an available hardware GPU.
+/// When Cairo is selected, use GDK's software presentation path as well.
 ///
 /// - User `GSK_RENDERER=…` always wins.
 /// - No DRM render node, remote desktop session, or `LIBGL_ALWAYS_SOFTWARE`:
@@ -90,7 +86,11 @@ fn prefer_gtk4_base_theme() {
 /// legacy `GDK_DEBUG=gl-disable` flags on GTK 4.14.x — newer GDK removed those
 /// keys and prints `Unrecognized value "gl-disable"`.
 #[cfg(feature = "desktop")]
-fn prefer_low_memory_linux_renderer() {
+fn prefer_low_memory_renderer() {
+    #[cfg(windows)]
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        std::env::set_var("GSK_RENDERER", "cairo");
+    }
     #[cfg(target_os = "linux")]
     {
         if std::env::var_os("GSK_RENDERER").is_none() {
@@ -98,9 +98,12 @@ fn prefer_low_memory_linux_renderer() {
                 std::env::set_var("GSK_RENDERER", "cairo");
             }
         }
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    {
         let renderer = std::env::var("GSK_RENDERER").unwrap_or_default();
         if renderer.eq_ignore_ascii_case("cairo") {
-            disable_gdk_gl_for_cairo();
+            disable_gdk_gpu_for_cairo();
         }
     }
 }
@@ -164,10 +167,18 @@ fn hardware_gl_likely() -> bool {
     false
 }
 
-#[cfg(all(feature = "desktop", target_os = "linux"))]
-fn disable_gdk_gl_for_cairo() {
+#[cfg(all(feature = "desktop", any(target_os = "linux", windows)))]
+fn disable_gdk_gpu_for_cairo() {
     // Current GDK (4.16+/4.18): feature disables live here.
     append_env_flags("GDK_DISABLE", &["gl", "vulkan", "dmabuf"]);
+    // Since GTK 4.20, Win32 also initializes D3D independently of GL/Vulkan,
+    // even with the Cairo renderer. Software presentation avoids retaining
+    // these driver devices, heaps and worker threads in this music UI.
+    #[cfg(windows)]
+    if gtk::major_version() > 4 || gtk::minor_version() >= 20 {
+        // DirectComposition requires a D3D11 device, so disable it together.
+        append_env_flags("GDK_DISABLE", &["d3d11", "d3d12", "dcomp"]);
+    }
     // GTK 4.14.x ignored GDK_DISABLE and needed these DEBUG keys instead.
     if gtk4_needs_legacy_gl_debug_disable() {
         append_env_flags("GDK_DEBUG", &["gl-disable", "vulkan-disable"]);
@@ -176,14 +187,14 @@ fn disable_gdk_gl_for_cairo() {
 
 /// GTK 4.14.x: `GDK_DEBUG=gl-disable`. GTK 4.16+ moved that to `GDK_DISABLE`
 /// and treats the old DEBUG values as unrecognized.
-#[cfg(all(feature = "desktop", target_os = "linux"))]
+#[cfg(all(feature = "desktop", any(target_os = "linux", windows)))]
 fn gtk4_needs_legacy_gl_debug_disable() -> bool {
     // Query the loaded runtime; pkg-config may describe a different SDK or
     // be absent on a machine running the portable bundle. Safe before init.
     gtk::major_version() == 4 && gtk::minor_version() <= 14
 }
 
-#[cfg(all(feature = "desktop", target_os = "linux"))]
+#[cfg(all(feature = "desktop", any(target_os = "linux", windows)))]
 fn append_env_flags(key: &str, flags: &[&str]) {
     let mut parts: Vec<String> = std::env::var(key)
         .ok()
