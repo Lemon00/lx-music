@@ -54,6 +54,11 @@ const MUSIC_SOURCE = Object.keys(MUSIC_QUALITY)
 const httpFetch = (url, options = { method: 'GET' }) => new Promise((resolve, reject) => {
   request(url, options, (err, resp) => {
     if (err) return reject(err)
+    if (!resp || typeof resp !== 'object') return reject(new Error('无响应'))
+    const statusCode = Number(resp.statusCode)
+    if (!Number.isInteger(statusCode) || statusCode < 200 || statusCode >= 300) {
+      return reject(new Error('HTTP ' + (resp.statusCode ?? '无状态码')))
+    }
     let body = resp.body
     if (typeof body === 'string') {
       const trimmed = body.trim()
@@ -61,7 +66,7 @@ const httpFetch = (url, options = { method: 'GET' }) => new Promise((resolve, re
         try { body = JSON.parse(trimmed) } catch (e) {}
       }
     }
-    resolve({ body, statusCode: resp.statusCode, headers: resp.headers || {} })
+    resolve({ body, statusCode, headers: resp.headers || {} })
   })
 })
 
@@ -1566,11 +1571,13 @@ const handleGetMusicUrl = async (source, musicInfo, quality) => {
   for (const backend of backends) {
     try {
       console.log('[' + source + '] 尝试后端: ' + backend.name + ' ID: ' + songId + ' 音质: ' + quality)
-      const url = await backend.fetch(songId, quality, musicInfo)
-      if (url) {
-        console.log('[' + source + '] ' + backend.name + ' 成功')
-        return url
+      const result = await backend.fetch(songId, quality, musicInfo)
+      const url = typeof result === 'string' ? result.trim() : ''
+      if (!/^https?:\/\/[^\s/?#]+(?:[/?#][^\s]*)?$/i.test(url)) {
+        throw new Error('无效的播放地址')
       }
+      console.log('[' + source + '] ' + backend.name + ' 成功')
+      return url
     } catch (e) {
       errors.push(backend.name + ': ' + e.message)
       console.log('[' + source + '] ' + backend.name + ' 失败: ' + e.message)
@@ -1614,18 +1621,18 @@ const existingPic = (musicInfo) => {
 }
 
 const getIntvMs = (musicInfo) => {
-  const raw = musicInfo.interval || musicInfo._interval || ''
-  if (typeof raw === 'number') return Math.round(raw * 1000)
-  if (!raw) return 0
-  const parts = String(raw).split(':').map(Number)
-  if (parts.some(Number.isNaN)) return 0
-  let unit = 1
-  let total = 0
-  while (parts.length) {
-    total += parts.pop() * unit
-    unit *= 60
+  if (Number.isSafeInteger(musicInfo.duration_ms) && musicInfo.duration_ms >= 0) {
+    return musicInfo.duration_ms
   }
-  return Math.round(total * 1000)
+  const raw = musicInfo.interval || musicInfo._interval || ''
+  if (typeof raw !== 'number' && typeof raw !== 'string') return 0
+  const parts = String(raw).trim().split(':')
+  if (parts.length > 3 || parts.some(part => !/^\d+(?:\.\d+)?$/.test(part))) return 0
+  const millis = Math.round(parts.reduce((total, part) => total * 60 + Number(part), 0) * 1000)
+  if (!Number.isSafeInteger(millis) || millis < 0) {
+    return 0
+  }
+  return millis
 }
 
 const lyricKw = async (musicInfo) => {
