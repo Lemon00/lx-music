@@ -345,8 +345,8 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
     body.set_vexpand(true);
 
     let (sidebar, nav_buttons) = build_sidebar(&state);
-    // The mock-up pins the sidebar to 200px; box layout must not stretch it.
-    sidebar.set_size_request(200, -1);
+    // Match the reference card's 208px outer width without stretching it.
+    sidebar.set_size_request(208, -1);
     sidebar.set_hexpand(false);
     sidebar.set_halign(Align::Start);
     sidebar.set_valign(Align::Fill);
@@ -370,8 +370,7 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
     root.append(&header);
     root.append(&body);
 
-    // The player bar is the window's bottom rail: it runs edge to edge under the
-    // sidebar too, like a desktop player status bar.
+    // The player card shares the sidebar and content cards' outer inset.
     let playbar = build_playbar(&state, &window);
     root.append(&playbar);
 
@@ -617,6 +616,9 @@ fn build_header(
     let red = traffic_dot("lx-dot-red");
     let yellow = traffic_dot("lx-dot-yellow");
     let green = traffic_dot("lx-dot-green");
+    red.set_tooltip_text(Some("关闭窗口"));
+    yellow.set_tooltip_text(Some("最小化窗口"));
+    green.set_tooltip_text(Some("最大化 / 还原窗口"));
     {
         let win = window.clone();
         red.connect_clicked(move |_| win.close());
@@ -746,11 +748,12 @@ fn build_sidebar(state: &Arc<AppState>) -> (GtkBox, Rc<RefCell<Vec<(Page, Button
 
     let nav = GtkBox::new(Orientation::Vertical, 0);
     nav.add_css_class("lx-nav");
+    nav.set_vexpand(true);
     let buttons = Rc::new(RefCell::new(Vec::new()));
 
-    let sections: [(&str, &[(Page, &str)]); 2] = [
+    let sections: [(&str, &[(Page, &str)]); 3] = [
         (
-            "在线音乐",
+            "发现",
             &[
                 (Page::Search, "搜索音乐"),
                 (Page::SongList, "歌单精选"),
@@ -758,22 +761,19 @@ fn build_sidebar(state: &Arc<AppState>) -> (GtkBox, Rc<RefCell<Vec<(Page, Button
             ],
         ),
         (
-            "我的媒体库",
+            "我的音乐",
             &[
                 (Page::List, "我喜欢"),
                 (Page::Download, "下载管理"),
-                (Page::Setting, "偏好设置"),
             ],
         ),
+        ("系统", &[(Page::Setting, "偏好设置")]),
     ];
 
-    for (index, (group_title, items)) in sections.iter().enumerate() {
-        let group_label = Label::new(Some(*group_title));
+    for (group_title, items) in sections {
+        let group_label = Label::new(Some(group_title));
         group_label.add_css_class("lx-sidebar-group-title");
         group_label.set_halign(Align::Start);
-        if index > 0 {
-            group_label.set_margin_top(20);
-        }
         nav.append(&group_label);
 
         for &(page, text) in items.iter() {
@@ -784,8 +784,8 @@ fn build_sidebar(state: &Arc<AppState>) -> (GtkBox, Rc<RefCell<Vec<(Page, Button
             dot.add_css_class("lx-nav-dot");
             dot.set_widget_name("nav-dot");
             dot.set_size_request(6, 6);
-            dot.set_margin_start(17);
-            dot.set_margin_end(11);
+            dot.set_margin_start(11);
+            dot.set_margin_end(10);
             dot.set_valign(Align::Center);
             dot.set_halign(Align::Center);
             dot.set_opacity(if is_active { 1.0 } else { 0.0 });
@@ -801,10 +801,9 @@ fn build_sidebar(state: &Arc<AppState>) -> (GtkBox, Rc<RefCell<Vec<(Page, Button
                 let badge = Label::new(Some(&pending_download_count(state).to_string()));
                 badge.add_css_class("lx-nav-badge");
                 badge.set_widget_name("nav-badge");
-                badge.set_size_request(28, 18);
                 badge.set_halign(Align::End);
                 badge.set_valign(Align::Center);
-                badge.set_margin_end(14);
+                badge.set_margin_end(11);
                 content.append(&badge);
             }
 
@@ -823,6 +822,30 @@ fn build_sidebar(state: &Arc<AppState>) -> (GtkBox, Rc<RefCell<Vec<(Page, Button
         }
     }
     bar.append(&nav);
+
+    let library = Button::new();
+    library.add_css_class("lx-sidebar-library");
+    library.set_tooltip_text(Some("打开我的音乐，导入与管理本地歌曲"));
+    let content = GtkBox::new(Orientation::Horizontal, 9);
+    let dot = GtkBox::new(Orientation::Vertical, 0);
+    dot.add_css_class("lx-sidebar-library-dot");
+    dot.set_valign(Align::Center);
+    content.append(&dot);
+    let text = GtkBox::new(Orientation::Vertical, 2);
+    for (label, class) in [
+        ("本地音乐", "lx-sidebar-library-title"),
+        ("导入与管理歌曲", "lx-sidebar-library-sub"),
+    ] {
+        let label = Label::new(Some(label));
+        label.add_css_class(class);
+        label.set_halign(Align::Start);
+        text.append(&label);
+    }
+    content.append(&text);
+    library.set_child(Some(&content));
+    let state = state.clone();
+    library.connect_clicked(move |_| state.goto_page(Page::List));
+    bar.append(&library);
     (bar, buttons)
 }
 
@@ -2096,33 +2119,6 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     tag_bar.append(&source_bar);
     page.append(&tag_bar);
 
-    // ---- TODAY'S SPECIAL banner (mock-up 02)
-    let banner = GtkBox::new(Orientation::Horizontal, 0);
-    banner.add_css_class("lx-banner");
-    let banner_text = GtkBox::new(Orientation::Vertical, 6);
-    banner_text.set_valign(Align::Center);
-    let kicker = Label::new(Some("TODAY'S SPECIAL"));
-    kicker.add_css_class("lx-banner-kicker");
-    kicker.set_halign(Align::Start);
-    let banner_title = Label::new(Some("每日精选歌单，陪你度过今天"));
-    banner_title.add_css_class("lx-banner-title");
-    banner_title.set_halign(Align::Start);
-    let banner_sub = Label::new(Some("精选各平台高热度歌单，一键开始播放"));
-    banner_sub.add_css_class("lx-banner-sub");
-    banner_sub.set_halign(Align::Start);
-    banner_text.append(&kicker);
-    banner_text.append(&banner_title);
-    banner_text.append(&banner_sub);
-    banner.append(&banner_text);
-    let banner_spacer = GtkBox::new(Orientation::Horizontal, 0);
-    banner_spacer.set_hexpand(true);
-    banner.append(&banner_spacer);
-    let banner_play = Button::with_label("立即播放");
-    banner_play.add_css_class("lx-pill-primary");
-    banner_play.set_valign(Align::Center);
-    banner.append(&banner_play);
-    page.append(&banner);
-
     let list_header = GtkBox::new(Orientation::Horizontal, 8);
     let list_title = Label::new(Some("热门推荐歌单"));
     list_title.add_css_class("lx-section-title");
@@ -2142,31 +2138,17 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     list_header.append(&refresh_grid);
     list_header.append(&sort_bar);
 
-    // Five 167px tiles per row with 24px gutters: a FlowBox gives exact control,
-    // where GtkGridView stretches items to the column width.
+    // A FlowBox keeps the tiles compact without stretching their artwork.
     let flow = gtk::FlowBox::new();
     flow.set_max_children_per_line(5);
     flow.set_min_children_per_line(1);
     flow.set_selection_mode(gtk::SelectionMode::None);
-    flow.set_column_spacing(16);
-    flow.set_row_spacing(20);
+    flow.set_column_spacing(12);
+    flow.set_row_spacing(12);
     flow.set_valign(Align::Start);
     flow.set_halign(Align::Fill);
-    let flow_items: Rc<RefCell<Vec<OnlineSongList>>> = Rc::new(RefCell::new(Vec::new()));
-    {
-        let state_b = state.clone();
-        let items_b = flow_items.clone();
-        banner_play.connect_clicked(move |_| {
-            if let Some(first) = items_b.borrow().first().cloned() {
-                open_online_songlist(&state_b, first, Page::SongList);
-            } else {
-                state_b.toast("歌单还在加载中");
-            }
-        });
-    }
     let state_g = state.clone();
     let flow_c = flow.clone();
-    let flow_items_c = flow_items.clone();
     let list_status_c = list_status.clone();
     let fetched_songlist = Rc::new(RefCell::new(None::<(String, String, String, u64)>));
     let fetched_songlist_c = fetched_songlist.clone();
@@ -2434,7 +2416,6 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                         return;
                     }
                 };
-                *flow_items_c.borrow_mut() = lists.clone();
                 let count = lists.len();
                 render_songlist_tiles(&flow_c, &state_g, &lists, Page::SongList);
                 let tag_hint = if current.2.is_empty() {
@@ -2450,7 +2431,6 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                 *requested_songlist.borrow_mut() = Some(key);
             }
             if *fetched_songlist_c.borrow() != Some(current.clone()) {
-                *flow_items_c.borrow_mut() = Vec::new();
                 render_songlist_tiles(&flow_c, &state_g, &[], Page::SongList);
                 if *requested_songlist.borrow() != Some(current.clone()) {
                     *requested_songlist.borrow_mut() = Some(current);
@@ -2523,7 +2503,9 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     let previous = Button::with_label("上一页");
     let next_page = Button::with_label("下一页");
     let page_label = Label::new(Some("第 1 页 · 每页最多 100 首"));
+    page_label.add_css_class("lx-page-count");
     for (button, forward) in [(&previous, false), (&next_page, true)] {
+        button.add_css_class("lx-pill-white");
         let state = state.clone();
         button.connect_clicked(move |_| {
             let page = state.navigation.songlist_page.load(Ordering::Relaxed);
@@ -2539,6 +2521,7 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
         });
     }
     let retry = Button::with_label("重新加载");
+    retry.add_css_class("lx-pill-white");
     {
         let last = last_detail.clone();
         retry.connect_clicked(move |_| {
@@ -2729,7 +2712,7 @@ fn build_board_page(state: &Arc<AppState>) -> GtkBox {
     // ---- right column
     let right = GtkBox::new(Orientation::Vertical, 0);
     right.set_hexpand(true);
-    right.set_margin_start(60);
+    right.set_margin_start(12);
     right.set_margin_top(10);
 
     let head = GtkBox::new(Orientation::Horizontal, 0);
@@ -3107,7 +3090,7 @@ fn build_list_page(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox 
     // ---- right column: header, table head, rows (740px at the design width)
     let right = GtkBox::new(Orientation::Vertical, 0);
     right.set_hexpand(true);
-    right.set_margin_start(60);
+    right.set_margin_start(12);
     right.set_margin_top(10);
 
     let head = GtkBox::new(Orientation::Horizontal, 0);
@@ -3181,6 +3164,10 @@ fn build_list_page(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox 
     let clear_search = Button::with_label("清除搜索");
     let search_prev = Button::with_label("上一页");
     let search_next = Button::with_label("下一页");
+    for button in [&clear_search, &search_prev, &search_next] {
+        button.add_css_class("lx-pill-white");
+        button.set_valign(Align::Center);
+    }
     search_prev.set_sensitive(false);
     search_next.set_sensitive(false);
     {

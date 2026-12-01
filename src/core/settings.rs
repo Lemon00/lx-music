@@ -314,7 +314,7 @@ impl Default for Settings {
 
             theme_id: "ios_alpine_light".into(),
             theme_light_id: "ios_alpine_light".into(),
-            theme_dark_id: "ios_alpine_dark".into(),
+            theme_dark_id: "deep_space".into(),
 
             odc_clear_search_input: false,
             odc_clear_search_list: false,

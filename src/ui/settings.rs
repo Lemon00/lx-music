@@ -166,8 +166,8 @@ pub fn build(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
         .build();
     scroll.add_css_class("lx-setting-canvas");
 
-    // Floating rail + content cards with a 12px capsule gap.
-    let split = GtkBox::new(Orientation::Horizontal, 12);
+    // Keep the settings rail close to the content, like the main navigation.
+    let split = GtkBox::new(Orientation::Horizontal, 8);
     split.set_vexpand(true);
     split.set_hexpand(true);
     split.append(&nav_scroll);
@@ -329,14 +329,13 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     for t in theme::Theme::all() {
         let btn = Button::with_label(t.name);
         btn.add_css_class("lx-setting-theme");
-        if current_theme == t.id {
+        if current_theme != "auto" && theme::Theme::by_id(&current_theme).id == t.id {
             btn.add_css_class("active");
         }
         let state = state.clone();
         let id = t.id.to_string();
         btn.connect_clicked(move |_| {
             state.update_settings(|s| s.theme_id = id.clone());
-            theme::apply_from_settings(&state.settings.read());
             state.persist();
             state.bump_settings_ui();
         });
@@ -358,7 +357,6 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
             state_auto.settings.read().theme_light_id.clone()
         };
         state_auto.update_settings(|s| s.theme_id = "auto".into());
-        theme::apply_from_settings(&state_auto.settings.read());
         state_auto.persist();
         state_auto.toast(format!("已跟随系统主题 → {id}"));
         state_auto.bump_settings_ui();

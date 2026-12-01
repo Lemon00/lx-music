@@ -2,8 +2,19 @@ use crate::core::settings::Settings;
 use gtk::CssProvider;
 use std::cell::RefCell;
 
+mod palette;
+use palette::{Palette, THEMES};
+
+struct AppliedTheme {
+    id: &'static str,
+    font_size: i32,
+    font_family: String,
+    provider: CssProvider,
+}
+
 thread_local! {
-    static APP_CSS: RefCell<Option<CssProvider>> = RefCell::new(None);
+    // Retain only the active stylesheet, regardless of how many palettes exist.
+    static APP_CSS: RefCell<Option<AppliedTheme>> = RefCell::new(None);
 }
 
 /// Design reference size. The mock-ups are authored 1:1 for this font size, which
@@ -16,7 +27,7 @@ const DESIGN_FONT_PX: f32 = 20.0;
 /// keep the design geometry.
 const TYPE_BOOST: f32 = 1.22;
 
-/// Single visual language: Apple-style liquid glass (default 苍岭绿).
+/// All themes share one widget tree and stylesheet; only static colors vary.
 #[derive(Debug, Clone)]
 pub struct Theme {
     pub id: &'static str,
@@ -24,6 +35,7 @@ pub struct Theme {
     pub is_dark: bool,
     pub primary: (u8, u8, u8),
     pub font: (u8, u8, u8),
+    palette: Palette,
 }
 
 impl Theme {
@@ -34,13 +46,11 @@ impl Theme {
     pub fn by_id(id: &str) -> &'static Theme {
         let normalized = match id {
             "green" => "ios_alpine_light",
-            "black" => "ios_alpine_dark",
-            // Retired Android M3E themes map onto the default iOS pair.
-            "lemon" | "bamboo" | "android_m3e_light" => "ios_alpine_light",
-            "jade_dark" | "android_m3e_dark" => "ios_alpine_dark",
-            // Legacy dark themes stay dark after the pool was trimmed.
-            "harmonoid_dark" => "ios_alpine_dark",
-            "blue2" | "mist" => "blue",
+            // Keep old saved settings usable without exposing retired themes.
+            "black" | "ios_alpine_dark" | "jade_dark" | "android_m3e_dark"
+            | "harmonoid_dark" | "ink_night" => "deep_space",
+            "lemon" | "bamboo" | "android_m3e_light" | "blue" | "blue2" | "mist"
+            | "orange" | "purple" | "pink" | "canghai" => "ios_alpine_light",
             other => other,
         };
         THEMES.iter().find(|t| t.id == normalized).unwrap_or(&THEMES[0])
@@ -82,28 +92,23 @@ impl Theme {
         let fs_heading = soft_px(22.0, size, TYPE_BOOST);
 
         // ---------------------------------------------------------------- colours
-        // Light tokens follow AGENTS.md 苍岭绿; dark stays Cupertino night.
-        let (app, chrome, sidebar, main, border, divider) = if dark {
-            ("#161618", "#1c1c1e", "#121214", "#161618", "#2c2c2e", "#242426")
-        } else {
-            ("#f1f4f8", "#f1f4f8", "#ffffff", "#f1f4f8", "#dfe4ea", "#dfe4ea")
-        };
-
-        let panel = if dark { "#242426" } else { "#ffffff" };
-        let muted = if dark { "#8e8e93" } else { "#64748b" };
-        let subtle = if dark { "#636366" } else { "#94a3b8" };
-        let nav_fg = if dark { "#aeaeb2" } else { "#64748b" };
-        let section_fg = if dark { "#636366" } else { "#64748b" };
-        let chip_bg = if dark { "#242426" } else { "#f1f4f8" };
+        // Shared surfaces keep the navigation and content cards in one palette.
+        let palette = &self.palette;
+        let (app, chrome) = (palette.canvas, palette.canvas);
+        let (sidebar, main) = (palette.surface, palette.surface);
+        let (border, divider) = (palette.border, palette.border);
+        let panel = sidebar;
+        let muted = palette.muted;
+        let subtle = palette.subtle;
+        let nav_fg = muted;
+        let section_fg = subtle;
+        let surface_soft = palette.raised;
+        let chip_bg = palette.inset;
         let chip_fg = nav_fg;
         let chip_bar_bg = chip_bg;
-        let search_bg = if dark { "#2c2c2e" } else { "#f1f4f8" };
-        let icon_btn = if dark { "#2c2c2e" } else { "#f1f4f8" };
-        let (badge_bg, badge_fg) = if dark {
-            ("#2c2c2e", "#aeaeb2")
-        } else {
-            ("#dcfce7", "#15803d")
-        };
+        let search_bg = palette.search;
+        let icon_btn = surface_soft;
+        let (badge_bg, badge_fg) = (palette.accent_soft, palette.accent_ink);
         let alpha = |a: f32| {
             format!(
                 "rgba({},{},{},{:.2})",
@@ -111,50 +116,35 @@ impl Theme {
             )
         };
         let focus_ring = alpha(0.18);
-        let selected_bg = alpha(0.12);
-        let (chip_sel_bg, chip_sel_fg) = if dark {
-            ("#636366".to_string(), "#ffffff".to_string())
-        } else {
-            ("#ffffff".to_string(), "#1c1c1e".to_string())
-        };
+        let selected_bg = palette.accent_soft;
+        let (chip_sel_bg, chip_sel_fg) = (panel, font.as_str());
         let (pill_active_bg, pill_active_fg, pill_active_border) =
-            (alpha(0.14), p.clone(), alpha(0.30));
-        let row_active = alpha(0.08);
-        let nav_active = if dark { alpha(0.15) } else { alpha(0.14) };
-        let hover = if dark { "rgba(255,255,255,0.06)" } else { "rgba(0,0,0,0.035)" };
-        let row_cover_bg = if dark { "#1c1c1e" } else { "#f1f4f8" };
-        let title_active_fg = p.clone();
-        let nav_active_fg = p.clone();
+            (palette.accent_soft, palette.accent_ink, palette.accent_line);
+        let row_active = palette.accent_soft;
+        let nav_active = palette.accent_soft;
+        let hover = surface_soft;
+        let row_cover_bg = palette.inset;
+        let title_active_fg = palette.accent_ink;
+        let nav_active_fg = palette.accent_ink;
         let (badge_active_bg, badge_active_fg) = (badge_bg.to_string(), badge_fg.to_string());
         let row_cover_active_bg = row_cover_bg.to_string();
-        let (lyric_bg, lyric_fg) = (alpha(0.12), p.clone());
-        let play_fg = "#ffffff";
+        let (lyric_bg, lyric_fg) = (palette.accent_soft, palette.accent_ink);
+        let play_fg = palette.on_accent;
         let heart_fg = p.as_str();
-        let progress_track = if dark { "#3a3a3c" } else { "#dfe4ea" };
-        let (dock_bg, dock_border, dock_shadow) = if dark {
-            (
-                "linear-gradient(to bottom, #242426, #1c1c1e)",
-                "#3a3a3c",
-                "0 16px 32px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.35)",
-            )
-        } else {
-            (
-                "linear-gradient(to bottom, #ffffff, #f8f8fa)",
-                "#d1d1d6",
-                "0 16px 24px rgba(0, 0, 0, 0.08), 0 2px 6px rgba(40, 167, 69, 0.18)",
-            )
-        };
+        let progress_track = palette.track;
+        // Surface contrast and borders provide depth without blurred shadows.
+        let (dock_bg, dock_border, dock_shadow) = (panel, border, "none");
         let page_bg = main;
-        let thumb_border = if dark { "#1c1c1e" } else { "#ffffff" };
+        let thumb_border = panel;
 
         // ---------------------------------------------------------------- geometry
         let (r_sm, r_md, r_lg) = (space(6.0), space(10.0), space(18.0));
         let (mh_nav, r_nav, pad_nav, gap_nav) =
             (space(34.0), space(8.0), format!("0 {}", space(12.0)), space(2.0));
         let mh_header = space(52.0);
-        // Sidebar outer width is locked at 200px in Rust; keep CSS padding L/R at 0
-        // so the content box is not squeezed below the AGENTS.md budget.
-        let w_sidebar = space(200.0);
+        // The card is 208px including its two 1px borders. Horizontal insets live
+        // on the rows so padding cannot inflate the sidebar's width.
+        let w_sidebar = "206px";
         let pad_side = format!("{} 0", space(12.0));
         let (w_search, mh_search, pad_search, r_search) =
             (space(328.0), space(32.0), space(16.0), space(16.0));
@@ -191,7 +181,7 @@ impl Theme {
         let (sz_ctrl_sm, w_lyric_btn, mh_lyric_btn, r_lyric_btn) =
             (space(30.0), space(30.0), space(30.0), space(15.0));
         let lyric_btn_bg = alpha(0.16);
-        let cover_dot = if dark { "#2c2c2e" } else { "#dfe4ea" };
+        let cover_dot = palette.track;
         let badge_h = space(14.0);
         let (mh_lyric, r_lyric) = (space(36.0), space(18.0));
         // The dock artwork is bigger than the list artwork.
@@ -225,40 +215,37 @@ impl Theme {
         let header_rule = format!("border-bottom: 1px solid {border};");
         let sidebar_rule = format!("border-right: 1px solid {border};");
         let main_rule = String::new();
-        // The iOS family follows the shipped mock-ups pixel for pixel.
-        let spec = if dark {
-            IOS_SPEC
-                .replace("@P@", &p)
-                .replace("@BORDER@", "#2c2c2e")
-                .replace("@CANVAS@", "#161618")
-                .replace("@CARD@", "#1e1e20")
-                .replace("@SIDEBARBG@", "#121214")
-                .replace("@HEADERBG@", "#1c1c1e")
-                .replace("@SOFT@", "rgba(52, 199, 89, 0.16)")
-                .replace("@SOFTBORDER@", "rgba(52, 199, 89, 0.32)")
-                .replace("@FONT@", &font)
-                .replace("@SUBTLE@", "#636366")
-                .replace("@MUTED@", "#8e8e93")
-                .replace("@NAVFG@", "#aeaeb2")
-                .replace("@SEARCHBG@", "#2c2c2e")
-                .replace("@ICONBTN@", "#2c2c2e")
+        let (danger_bg, danger_fg, warning_bg, warning_fg, info_bg, info_fg) = if dark {
+            ("#392329", "#ff959f", "#382e1e", "#e8be74", "#203346", "#8dcafa")
         } else {
-            IOS_SPEC
-                .replace("@P@", &p)
-                .replace("@BORDER@", "#dfe4ea")
-                .replace("@CANVAS@", "#f1f4f8")
-                .replace("@CARD@", "#ffffff")
-                .replace("@SIDEBARBG@", "#ffffff")
-                .replace("@HEADERBG@", "#ffffff")
-                .replace("@SOFT@", "#dcfce7")
-                .replace("@SOFTBORDER@", "#bbf7d0")
-                .replace("@FONT@", &font)
-                .replace("@SUBTLE@", "#94a3b8")
-                .replace("@MUTED@", "#64748b")
-                .replace("@NAVFG@", "#64748b")
-                .replace("@SEARCHBG@", "#f1f4f8")
-                .replace("@ICONBTN@", "#f1f4f8")
+            ("#fee2e2", "#b42335", "#fef3c7", "#925600", "#e0f2fe", "#0369a1")
         };
+        let spec = IOS_SPEC
+            .replace("@P@", &p)
+            .replace("@ACCENTINK@", palette.accent_ink)
+            .replace("@ONACCENT@", palette.on_accent)
+            .replace("@BORDER@", border)
+            .replace("@BORDERSTRONG@", palette.border_strong)
+            .replace("@CANVAS@", app)
+            .replace("@CARD@", panel)
+            .replace("@SURFACESOFT@", surface_soft)
+            .replace("@INSET@", palette.inset)
+            .replace("@TRACK@", palette.track)
+            .replace("@SIDEBARBG@", sidebar)
+            .replace("@SOFT@", palette.accent_soft)
+            .replace("@SOFTBORDER@", palette.accent_line)
+            .replace("@FONT@", &font)
+            .replace("@SUBTLE@", subtle)
+            .replace("@MUTED@", muted)
+            .replace("@NAVFG@", nav_fg)
+            .replace("@SEARCHBG@", search_bg)
+            .replace("@ICONBTN@", surface_soft)
+            .replace("@DANGERBG@", danger_bg)
+            .replace("@DANGERFG@", danger_fg)
+            .replace("@WARNINGBG@", warning_bg)
+            .replace("@WARNINGFG@", warning_fg)
+            .replace("@INFOBG@", info_bg)
+            .replace("@INFOFG@", info_fg);
         // The spec layer hard-codes the mock-up's pixel type sizes; scale them with
         // the same factor the generated layer uses so one knob resizes everything.
         let spec = scale_font_sizes(&spec, type_scale * TYPE_BOOST);
@@ -328,7 +315,7 @@ headerbar .title {{
   background: {hover};
   color: {p};
 }}
-.lx-nav button:focus {{
+.lx-nav button:focus-visible {{
   outline: 2px solid {p};
   outline-offset: 1px;
 }}
@@ -831,8 +818,8 @@ scrolledwindow > viewport {{
   color: {badge_active_fg};
 }}
 .lx-page.lx-settings-page {{
-  padding: 10px 12px 12px 12px;
-  background: {app};
+  padding: 8px;
+  background: transparent;
 }}
 .lx-setting-nav-scroll,
 scrolledwindow.lx-setting-nav-scroll,
@@ -1517,14 +1504,24 @@ pub fn apply_from_settings(settings: &Settings) {
         &settings.theme_id
     };
     let theme = Theme::by_id(theme_id);
-    let css = theme.css(settings.font_size, &settings.font);
-    if let Ok(path) = std::env::var("LX_DUMP_CSS") {
-        let _ = std::fs::write(&path, &css);
-    }
     APP_CSS.with(|slot| {
         let mut guard = slot.borrow_mut();
-        if let Some(provider) = guard.as_ref() {
-            provider.load_from_string(&css);
+        let font_size = settings.font_size.clamp(14, 26);
+        let font_family = settings.font.trim();
+        if guard.as_ref().is_some_and(|active| {
+            active.id == theme.id && active.font_size == font_size && active.font_family == font_family
+        }) {
+            return;
+        }
+        let css = theme.css(font_size, font_family);
+        if let Ok(path) = std::env::var("LX_DUMP_CSS") {
+            let _ = std::fs::write(&path, &css);
+        }
+        if let Some(active) = guard.as_mut() {
+            active.provider.load_from_string(&css);
+            active.id = theme.id;
+            active.font_size = font_size;
+            active.font_family = font_family.to_string();
             return;
         }
         let provider = CssProvider::new();
@@ -1534,30 +1531,35 @@ pub fn apply_from_settings(settings: &Settings) {
             &provider,
             gtk::STYLE_PROVIDER_PRIORITY_USER,
         );
-        *guard = Some(provider);
+        *guard = Some(AppliedTheme {
+            id: theme.id,
+            font_size,
+            font_family: font_family.to_string(),
+            provider,
+        });
     });
 }
 
-/// Pixel spec taken 1:1 from `themm-target/*.svg` (canvas 1200×800).
+/// Shared shell follows `docs/ui-beautify-preview.html` (canvas 1200×800).
 /// `@TOKEN@` placeholders are filled with the active theme's palette so the
 /// geometry stays identical across themes.
 const IOS_SPEC: &str = r#"
-/* ================= mock-up spec layer (iOS family 1:1 from themm-target) ================= */
+/* ================= shared reference layout and theme palette ================= */
 
 /* ---------- window chrome: 58px bar, traffic lights, pill search ---------- */
 .lx-header {
-  background: @HEADERBG@;
-  border-bottom: 1px solid @BORDER@;
-  min-height: 58px;
+  background: transparent;
+  border: none;
+  min-height: 56px;
 }
 button.lx-dot {
-  min-width: 12px; min-height: 12px;
+  min-width: 18px; min-height: 18px;
   padding: 0; margin: 0;
   border: none; outline: none; border-radius: 999px;
   box-shadow: none;
-  background: #cbd5e1;
+  background: @BORDERSTRONG@;
 }
-button.lx-dot:hover { background: #94a3b8; }
+button.lx-dot:hover { background: @SUBTLE@; }
 button.lx-dot-red { background: #ff5f56; }
 button.lx-dot-red:hover { background: #ff5f56; }
 button.lx-dot-yellow { background: #ffbd2e; }
@@ -1572,16 +1574,22 @@ button.lx-dot-green:hover { background: #27c93f; }
 }
 .lx-gtk-badge {
   background: @SOFT@;
-  color: @P@;
+  color: @ACCENTINK@;
   font-size: 10px;
   font-weight: 700;
   border-radius: 8.5px;
   padding: 1px 7px;
   min-height: 17px;
 }
-.lx-root,
-.lx-body { background: @CANVAS@; }
-.lx-main { background: @CANVAS@; }
+.lx-root { background: @CANVAS@; }
+.lx-body { background: transparent; padding: 4px 8px 6px; }
+.lx-main {
+  background: @CARD@;
+  border: 1px solid @BORDER@;
+  border-radius: 18px;
+  box-shadow: none;
+  margin-left: 6px;
+}
 .lx-search-capsule {
   background: @SEARCHBG@;
   border: 1px solid @BORDER@;
@@ -1610,7 +1618,7 @@ entry.lx-search-field:focus-within {
   outline: none;
 }
 entry.lx-search-field > text > placeholder {
-  color: #94a3b8;
+  color: @SUBTLE@;
   font-weight: 500;
 }
 button.lx-search-clear {
@@ -1620,11 +1628,11 @@ button.lx-search-clear {
   border: none;
   outline: none;
   border-radius: 999px;
-  background: #cbd5e1;
+  background: @BORDERSTRONG@;
   color: #ffffff;
   box-shadow: none;
 }
-button.lx-search-clear:hover { background: #94a3b8; }
+button.lx-search-clear:hover { background: @SUBTLE@; }
 button.lx-icon-btn,
 menubutton.lx-icon-btn,
 menubutton.lx-icon-btn > button {
@@ -1635,45 +1643,58 @@ menubutton.lx-icon-btn > button {
   outline: none;
   border-radius: 999px;
   background: @ICONBTN@;
-  color: #64748b;
+  color: @MUTED@;
   box-shadow: none;
 }
 button.lx-icon-btn:hover,
 menubutton.lx-icon-btn:hover,
-menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
+menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @ACCENTINK@; }
 
-/* ---------- sidebar: 200px, text rows, dot marker, count capsule ---------- */
+/* ---------- sidebar card: 208px, grouped rows, accent marker, count capsule ---------- */
 .lx-sidebar {
   background: @SIDEBARBG@;
-  min-width: 200px;
-  /* L/R padding stays 0 so the 200px size_request is the full rail width. */
-  padding: 24px 0 12px 0;
-  border-right: 1px solid @BORDER@;
+  min-width: 206px;
+  padding: 12px 0 10px;
+  border: 1px solid @BORDER@;
+  border-radius: 18px;
+  box-shadow: none;
 }
 .lx-nav { padding: 0; }
 .lx-sidebar-group-title {
-  color: #94a3b8;
-  font-size: 11px;
+  color: @SUBTLE@;
+  font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.5px;
-  padding: 0 0 8px 24px;
+  padding: 10px 22px 5px;
   min-height: 0;
-  text-transform: uppercase;
+  text-transform: none;
 }
+.lx-sidebar-group-title:first-child { padding-top: 4px; }
 .lx-nav button {
   background: transparent;
-  border: none;
+  border: 1px solid transparent;
   border-radius: 10px;
-  min-height: 36px;
+  min-height: 32px;
   padding: 0;
-  margin: 0 12px 4px 12px;
+  margin: 4px 10px 0;
   color: @NAVFG@;
   font-size: 13px;
   font-weight: 500;
   box-shadow: none;
+  text-shadow: none;
+  outline: none;
 }
-.lx-nav button:hover { background: @SOFT@; color: @P@; }
-.lx-nav button.active { background: @SOFT@; color: @P@; font-weight: 600; }
+.lx-nav button:hover { background: @SURFACESOFT@; color: @FONT@; }
+.lx-nav button.active {
+  background: @SOFT@;
+  color: @ACCENTINK@;
+  font-weight: 600;
+  box-shadow: inset 3px 0 @P@;
+}
+.lx-nav button:focus-visible {
+  outline: 2px solid @P@;
+  outline-offset: 1px;
+}
 .lx-nav-dot {
   min-width: 6px; min-height: 6px;
   border-radius: 999px;
@@ -1681,22 +1702,40 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
   padding: 0;
 }
 .lx-nav-badge {
-  background: @ICONBTN@;
-  color: #64748b;
-  font-size: 11px;
+  background: @SOFT@;
+  color: @ACCENTINK@;
+  font-size: 10.5px;
   font-weight: 600;
   border-radius: 9px;
-  min-width: 28px;
+  min-width: 14px;
   min-height: 18px;
-  padding: 0;
+  padding: 0 6px;
 }
-.lx-nav button.active .lx-nav-badge { background: @P@; color: #ffffff; }
+.lx-nav button.active .lx-nav-badge { background: @CARD@; color: @ACCENTINK@; }
+button.lx-sidebar-library {
+  background: @SURFACESOFT@;
+  border: 1px solid @BORDER@;
+  border-radius: 12px;
+  padding: 10px 11px;
+  margin: 16px 10px 0;
+  box-shadow: none;
+  text-shadow: none;
+}
+button.lx-sidebar-library:hover { background: @SOFT@; border-color: @SOFTBORDER@; }
+.lx-sidebar-library-dot {
+  min-width: 8px; min-height: 8px;
+  border-radius: 999px;
+  background: @P@;
+  box-shadow: none;
+}
+.lx-sidebar-library-title { color: @FONT@; font-size: 11.5px; font-weight: 600; }
+.lx-sidebar-library-sub { color: @MUTED@; font-size: 10.5px; font-weight: 400; }
 
 /* ---------- content canvas ---------- */
 .lx-content { background: transparent; padding: 0; }
 .lx-page {
   background: transparent;
-  padding: 22px 40px 120px 30px;
+  padding: 12px 14px 10px;
 }
 .lx-page-title {
   font-size: 18px;
@@ -1707,10 +1746,10 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
 .lx-page-count {
   font-size: 13px;
   font-weight: 500;
-  color: #94a3b8;
+  color: @SUBTLE@;
 }
 .lx-table-head {
-  background: #f1f4f8;
+  background: @INSET@;
   border-radius: 8px;
   min-height: 32px;
   padding: 0;
@@ -1718,7 +1757,7 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
 .lx-col-head {
   font-size: 11px;
   font-weight: 600;
-  color: #94a3b8;
+  color: @SUBTLE@;
 }
 
 /* ---------- song rows: 52px capsule row + floating action cluster ---------- */
@@ -1731,7 +1770,7 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
   margin-bottom: 4px;
 }
 .lx-row:hover {
-  background: #f1f4f8;
+  background: @INSET@;
   border-color: @BORDER@;
 }
 .lx-row.active {
@@ -1741,7 +1780,7 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
 .lx-row-index {
   font-size: 13px;
   font-weight: 600;
-  color: #94a3b8;
+  color: @SUBTLE@;
   min-width: 28px;
 }
 .lx-row-cover {
@@ -1761,25 +1800,25 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
   font-weight: 600;
   color: @FONT@;
 }
-.lx-row.active .lx-row-title { font-weight: 700; color: @P@; }
+.lx-row.active .lx-row-title { font-weight: 700; color: @ACCENTINK@; }
 .lx-row-sub {
   font-size: 12px;
   font-weight: 400;
-  color: #64748b;
+  color: @MUTED@;
 }
 .lx-row-dur {
   font-size: 13px;
-  color: #64748b;
+  color: @MUTED@;
   font-variant-numeric: tabular-nums;
 }
 .lx-row-artist {
   font-size: 13px;
   font-weight: 500;
-  color: #475569;
+  color: @MUTED@;
 }
 .lx-row-album {
   font-size: 13px;
-  color: #64748b;
+  color: @MUTED@;
 }
 .lx-eq-bar {
   background: @P@;
@@ -1787,8 +1826,8 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
   min-width: 3px;
 }
 .lx-sq-badge {
-  background: #fee2e2;
-  color: #ef4444;
+  background: @DANGERBG@;
+  color: @DANGERFG@;
   font-size: 11px;
   font-weight: 700;
   border-radius: 999px;
@@ -1796,8 +1835,8 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
   min-height: 16px;
 }
 .lx-hq-badge {
-  background: #e0f2fe;
-  color: #0284c7;
+  background: @INFOBG@;
+  color: @INFOFG@;
   font-size: 11px;
   font-weight: 700;
   border-radius: 999px;
@@ -1805,16 +1844,16 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
   min-height: 16px;
 }
 .lx-action-capsule {
-  background: #ffffff;
+  background: @CARD@;
   border: 1px solid @BORDER@;
   border-radius: 999px;
   padding: 2px;
   min-height: 34px;
-  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.06);
+  box-shadow: none;
 }
 .lx-row.active .lx-action-capsule {
   border-color: @SOFTBORDER@;
-  box-shadow: 0 2px 4px rgba(40, 167, 69, 0.12);
+  box-shadow: none;
 }
 .lx-action-capsule button.lx-row-play,
 .lx-action-capsule button.lx-row-fav,
@@ -1830,64 +1869,64 @@ menubutton.lx-icon-btn > button:hover { background: @SOFT@; color: @P@; }
   outline: none;
   border-radius: 999px;
   background: transparent;
-  color: #64748b;
+  color: @MUTED@;
   box-shadow: none;
 }
 .lx-action-capsule button.lx-row-play {
   background: @SOFT@;
-  color: @P@;
+  color: @ACCENTINK@;
 }
 .lx-action-capsule button.lx-row-play:hover {
   background: @P@;
-  color: #ffffff;
+  color: @ONACCENT@;
 }
 .lx-row.active .lx-action-capsule button.lx-row-play {
   background: @P@;
-  color: #ffffff;
+  color: @ONACCENT@;
 }
 .lx-action-capsule button.lx-btn-download:hover,
 .lx-action-capsule button.lx-row-more:hover,
 .lx-action-capsule menubutton.lx-row-more:hover,
 .lx-action-capsule menubutton.lx-row-more > button:hover {
-  background: #f1f4f8;
-  color: @P@;
+  background: @INSET@;
+  color: @ACCENTINK@;
 }
-.lx-action-capsule button.lx-btn-download.done { color: @P@; }
-.lx-action-capsule button.lx-row-fav { color: #94a3b8; }
-.lx-action-capsule button.lx-row-fav:hover { background: #fee2e2; color: #ef4444; }
-.lx-action-capsule button.lx-row-fav.loved { color: #ef4444; background: #fee2e2; }
+.lx-action-capsule button.lx-btn-download.done { color: @ACCENTINK@; }
+.lx-action-capsule button.lx-row-fav { color: @SUBTLE@; }
+.lx-action-capsule button.lx-row-fav:hover { background: @DANGERBG@; color: @DANGERFG@; }
+.lx-action-capsule button.lx-row-fav.loved { color: @DANGERFG@; background: @DANGERBG@; }
 .lx-action-capsule button.lx-row-fav > label { font-size: 14px; line-height: 1; padding: 0; margin: 0; }
 
 /* ---------- shared pills / segments / chips ---------- */
 button.lx-pill-primary {
-  background-image: linear-gradient(to bottom right, #34c759, #28a745);
-  color: #ffffff;
+  background: @P@;
+  color: @ONACCENT@;
   border: none;
   border-radius: 999px;
   font-size: 13px;
   font-weight: 700;
   padding: 0 18px;
   min-height: 34px;
-  box-shadow: 0 2px 4px rgba(40, 167, 69, 0.18);
+  box-shadow: none;
 }
 button.lx-pill-primary:hover {
-  background-image: linear-gradient(to bottom right, #2fbe52, #228b3b);
+  background: shade(@P@, 0.94);
 }
 button.lx-pill-soft {
   background: @SOFT@;
-  color: @P@;
+  color: @ACCENTINK@;
   border: 1px solid @SOFTBORDER@;
   border-radius: 999px;
   font-size: 13px;
   font-weight: 700;
   padding: 0 18px;
   min-height: 34px;
-  box-shadow: 0 2px 4px rgba(40, 167, 69, 0.10);
+  box-shadow: none;
 }
 button.lx-pill-soft:hover {
   background: @P@;
-  color: #ffffff;
-  border-color: @P@;
+  color: @ONACCENT@;
+  border-color: @ACCENTINK@;
 }
 button.lx-btn-back {
   min-height: 32px;
@@ -1897,42 +1936,50 @@ button.lx-btn-back {
 }
 button.lx-pill-white {
   background: @CARD@;
-  color: #334155;
+  color: @FONT@;
   border: 1px solid @BORDER@;
   border-radius: 999px;
   font-size: 12.5px;
   font-weight: 600;
   padding: 0 16px;
   min-height: 32px;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  box-shadow: none;
 }
-button.lx-pill-white:hover { border-color: @P@; color: @P@; background: #ffffff; }
+button.lx-pill-white:hover { border-color: @ACCENTINK@; color: @ACCENTINK@; background: @CARD@; }
+button.lx-pill-white:disabled {
+  background: @SURFACESOFT@;
+  border-color: @BORDER@;
+  color: @MUTED@;
+  opacity: 0.45;
+  box-shadow: none;
+}
+button.lx-pill-white:focus-visible { outline: 2px solid @P@; outline-offset: 1px; }
 .lx-setting-actions button.lx-pill-soft,
 .lx-setting-controls > button.lx-pill-soft,
 .lx-setting-source-row button.lx-pill-soft {
   background: @SOFT@;
-  color: @P@;
+  color: @ACCENTINK@;
   border-color: @SOFTBORDER@;
 }
 .lx-setting-actions button.lx-pill-primary,
 .lx-setting-controls > button.lx-pill-primary {
-  background-image: linear-gradient(to bottom right, #34c759, #28a745);
-  color: #ffffff;
+  background: @P@;
+  color: @ONACCENT@;
   border: none;
 }
 .lx-segmented {
-  background: #f1f4f8;
+  background: @INSET@;
   border: 1px solid @BORDER@;
   border-radius: 999px;
   padding: 3px;
   min-height: 32px;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  box-shadow: none;
 }
 .lx-segmented button {
   background: transparent;
   border: none;
   border-radius: 999px;
-  color: #64748b;
+  color: @MUTED@;
   font-size: 12.5px;
   font-weight: 600;
   padding: 0 12px;
@@ -1940,14 +1987,14 @@ button.lx-pill-white:hover { border-color: @P@; color: @P@; background: #ffffff;
   box-shadow: none;
 }
 .lx-segmented button.active {
-  background: #ffffff;
-  color: @P@;
+  background: @CARD@;
+  color: @ACCENTINK@;
   font-weight: 700;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+  box-shadow: none;
 }
 .lx-segmented menubutton button { padding: 0 10px; color: @MUTED@; }
 .lx-setting-segment {
-  background: #f1f4f8;
+  background: @INSET@;
   border: 1px solid @BORDER@;
   border-radius: 999px;
   padding: 3px;
@@ -1963,11 +2010,11 @@ button.lx-pill-white:hover { border-color: @P@; color: @P@; background: #ffffff;
   color: @FONT@;
   font-size: 12.5px;
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  box-shadow: none;
 }
 .lx-setting-dropdown > button:hover {
-  border-color: @P@;
-  color: @P@;
+  border-color: @ACCENTINK@;
+  color: @ACCENTINK@;
 }
 .lx-setting-controls entry {
   min-height: 32px;
@@ -1988,7 +2035,7 @@ button.lx-menu-item {
   color: @NAVFG@;
   box-shadow: none;
 }
-button.lx-menu-item:hover { background: @SOFT@; color: @P@; }
+button.lx-menu-item:hover { background: @SOFT@; color: @ACCENTINK@; }
 
 /* Pagination */
 .lx-pager button {
@@ -2003,8 +2050,8 @@ button.lx-menu-item:hover { background: @SOFT@; color: @P@; }
   font-weight: 600;
   box-shadow: none;
 }
-.lx-pager button:hover { background: @SOFT@; color: @P@; border-color: @SOFTBORDER@; }
-.lx-pager button.active { background: @P@; border-color: @P@; color: #ffffff; }
+.lx-pager button:hover { background: @SOFT@; color: @ACCENTINK@; border-color: @SOFTBORDER@; }
+.lx-pager button.active { background: @P@; border-color: @ACCENTINK@; color: @ONACCENT@; }
 .lx-pager button:disabled { opacity: 0.45; }
 
 /* Category Chips */
@@ -2012,36 +2059,28 @@ button.lx-chip {
   background: @CARD@;
   border: 1px solid @BORDER@;
   border-radius: 999px;
-  color: #475569;
+  color: @MUTED@;
   font-size: 12px;
   font-weight: 500;
   padding: 0 16px;
   min-height: 32px;
   box-shadow: none;
 }
-button.lx-chip:hover { border-color: @P@; color: @P@; }
+button.lx-chip:hover { border-color: @ACCENTINK@; color: @ACCENTINK@; }
 button.lx-chip.active {
   background: @P@;
-  border-color: @P@;
-  color: #ffffff;
+  border-color: @ACCENTINK@;
+  color: @ONACCENT@;
   font-weight: 600;
 }
 .lx-card {
   background: @CARD@;
   border: 1px solid @BORDER@;
   border-radius: 16px;
-  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.04);
+  box-shadow: none;
 }
-.lx-banner {
-  min-height: 120px;
-  border-radius: 20px;
-  background-image: linear-gradient(135deg, #ecfdf5 0%, #d1fae5 100%);
-  border: 1px solid #bbf7d0;
-  padding: 24px 32px;
-}
-
 /* ---------- 我喜欢 / 我的媒体库 / 排行榜 ---------- */
-.lx-list-page { padding: 12px 40px 120px 0; }
+.lx-list-page { padding: 10px 14px 10px 0; }
 .lx-playlist-card {
   background: @CARD@;
   border: 1px solid @BORDER@;
@@ -2066,13 +2105,13 @@ button.lx-playlist-item {
   font-weight: 500;
   box-shadow: none;
 }
-button.lx-playlist-item:hover { background: @SOFT@; color: @P@; }
-button.lx-playlist-item.active { background: @SOFT@; color: @P@; font-weight: 600; }
+button.lx-playlist-item:hover { background: @SOFT@; color: @ACCENTINK@; }
+button.lx-playlist-item.active { background: @SOFT@; color: @ACCENTINK@; font-weight: 600; }
 button.lx-playlist-new {
   background: transparent;
   border: 1px dashed @P@;
   border-radius: 10px;
-  color: @P@;
+  color: @ACCENTINK@;
   font-size: 12px;
   font-weight: 600;
   min-height: 36px;
@@ -2087,7 +2126,7 @@ button.lx-playlist-new:hover { background: @SOFT@; }
 }
 .lx-row-heart {
   font-size: 16px;
-  color: #ef4444;
+  color: @DANGERFG@;
 }
 .lx-board-rail {
   min-width: 180px;
@@ -2107,8 +2146,8 @@ button.lx-board-item {
   font-weight: 500;
   box-shadow: none;
 }
-button.lx-board-item:hover { background: @SOFT@; color: @P@; }
-button.lx-board-item.active { background: @SOFT@; color: @P@; font-weight: 600; }
+button.lx-board-item:hover { background: @SOFT@; color: @ACCENTINK@; }
+button.lx-board-item.active { background: @SOFT@; color: @ACCENTINK@; font-weight: 600; }
 .lx-board-badge {
   min-width: 22px;
   min-height: 22px;
@@ -2118,7 +2157,7 @@ button.lx-board-item.active { background: @SOFT@; color: @P@; font-weight: 600; 
   font-weight: 700;
   color: #ffffff;
 }
-.lx-board-badge.badge-red { background: #ef4444; }
+.lx-board-badge.badge-red { background: #b42335; }
 .lx-board-badge.badge-blue { background: #3b82f6; }
 .lx-board-badge.badge-orange { background: #f97316; }
 .lx-board-badge.badge-pink { background: #ec4899; }
@@ -2143,7 +2182,7 @@ menubutton.lx-card-menu > button {
   color: @SUBTLE@;
 }
 .lx-rank-gold { color: #fbbf24; font-size: 24px; font-weight: 900; }
-.lx-rank-silver { color: #94a3b8; font-size: 24px; font-weight: 900; }
+.lx-rank-silver { color: @SUBTLE@; font-size: 24px; font-weight: 900; }
 .lx-rank-bronze { color: #f97316; font-size: 24px; font-weight: 900; }
 
 /* ---------- download manager & storage card ---------- */
@@ -2161,13 +2200,13 @@ menubutton.lx-card-menu > button {
   border-radius: 8px;
   padding: 2px 8px;
 }
-.lx-status.running { background: #e8f5e9; color: @P@; }
-.lx-status.done { background: #f1f5f9; color: #64748b; }
-.lx-status.error { background: #fee2e2; color: #ef4444; }
-.lx-status.paused { background: #fef3c7; color: #d97706; }
+.lx-status.running { background: @SOFT@; color: @ACCENTINK@; }
+.lx-status.done { background: @SURFACESOFT@; color: @MUTED@; }
+.lx-status.error { background: @DANGERBG@; color: @DANGERFG@; }
+.lx-status.paused { background: @WARNINGBG@; color: @WARNINGFG@; }
 button.lx-btn-play-pill {
-  background: #e8f5e9;
-  color: @P@;
+  background: @SOFT@;
+  color: @ACCENTINK@;
   border: none;
   border-radius: 16px;
   font-size: 12px;
@@ -2176,12 +2215,12 @@ button.lx-btn-play-pill {
   min-height: 32px;
   box-shadow: none;
 }
-button.lx-btn-play-pill:hover { background: @P@; color: #ffffff; }
+button.lx-btn-play-pill:hover { background: @P@; color: @ONACCENT@; }
 
 /* ---------- settings: floating capsule rail + white cards ---------- */
-.lx-settings-page {
-  background: @CANVAS@;
-  padding: 10px 12px 12px 12px;
+.lx-page.lx-settings-page {
+  background: transparent;
+  padding: 8px;
 }
 scrolledwindow.lx-setting-nav-scroll,
 .lx-setting-nav-scroll {
@@ -2189,7 +2228,7 @@ scrolledwindow.lx-setting-nav-scroll,
   border: 1px solid @BORDER@;
   border-radius: 18px;
   background: @CARD@;
-  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.05);
+  box-shadow: none;
 }
 .lx-setting-nav {
   background: @CARD@;
@@ -2214,32 +2253,32 @@ scrolledwindow.lx-setting-nav-scroll,
   box-shadow: none;
 }
 .lx-setting-nav button:hover {
-  background: #ffffff;
+  background: @CARD@;
   color: @FONT@;
-  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.05);
+  box-shadow: none;
 }
 .lx-setting-nav button.active {
   background: @SOFT@;
-  color: @P@;
+  color: @ACCENTINK@;
   font-weight: 700;
   border-color: @SOFTBORDER@;
-  box-shadow: 0 2px 4px rgba(40, 167, 69, 0.12);
+  box-shadow: none;
 }
 .lx-setting-canvas { background: transparent; }
-.lx-setting-panel { padding: 0 0 0 4px; }
+.lx-setting-panel { padding: 0; }
 .lx-setting-heading {
   font-size: 18px;
   font-weight: 700;
   color: @FONT@;
-  margin: 0 0 12px;
+  margin: 0 0 8px;
 }
 .lx-setting-card {
   background: @CARD@;
   border: 1px solid @BORDER@;
   border-radius: 18px;
-  padding: 16px 18px;
-  margin-bottom: 14px;
-  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.05);
+  padding: 12px 14px;
+  margin-bottom: 8px;
+  box-shadow: none;
 }
 .lx-setting-card-title {
   font-size: 15px;
@@ -2255,7 +2294,7 @@ scrolledwindow.lx-setting-nav-scroll,
 .lx-setting-row {
   padding: 10px 0;
   margin: 0;
-  border-bottom: 1px solid #f1f4f8;
+  border-bottom: 1px solid @INSET@;
   min-height: 44px;
 }
 .lx-setting-card .lx-setting-row:last-child {
@@ -2272,7 +2311,7 @@ button.lx-setting-theme {
   min-height: 40px;
   border-radius: 14px;
   border: 1px solid @BORDER@;
-  background: #f1f4f8;
+  background: @INSET@;
   font-size: 12.5px;
   font-weight: 600;
   color: @NAVFG@;
@@ -2280,22 +2319,22 @@ button.lx-setting-theme {
   box-shadow: none;
 }
 button.lx-setting-theme:hover {
-  border-color: @P@;
-  background: #ffffff;
-  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.05);
+  border-color: @ACCENTINK@;
+  background: @CARD@;
+  box-shadow: none;
 }
 button.lx-setting-theme.active {
   border: 1px solid @SOFTBORDER@;
   background: @SOFT@;
-  color: @P@;
+  color: @ACCENTINK@;
   font-weight: 700;
-  box-shadow: 0 2px 4px rgba(40, 167, 69, 0.12);
+  box-shadow: none;
 }
 switch {
   border-radius: 999px;
   min-width: 44px;
   min-height: 26px;
-  background: #dfe4ea;
+  background: @TRACK@;
   border: none;
   box-shadow: none;
 }
@@ -2308,12 +2347,12 @@ switch slider {
   min-height: 20px;
   margin: 3px;
   background: #ffffff;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.18);
+  box-shadow: none;
 }
 scale trough {
   min-height: 6px;
   border-radius: 999px;
-  background: #dfe4ea;
+  background: @TRACK@;
 }
 scale highlight {
   border-radius: 999px;
@@ -2325,17 +2364,17 @@ scale slider {
   border-radius: 999px;
   background: #ffffff;
   border: 2px solid @P@;
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12);
+  box-shadow: none;
 }
 
-/* ---------- docked player bar: full width of the content column ---------- */
+/* ---------- player card aligned with the sidebar and content cards ---------- */
 .lx-dock,
 .lx-playbar {
   background: @CARD@;
-  border: none;
-  border-top: 1px solid @BORDER@;
-  border-radius: 0;
+  border: 1px solid @BORDER@;
+  border-radius: 18px;
   box-shadow: none;
+  margin: 0 8px 8px;
   padding: 0;
   min-height: 84px;
 }
@@ -2348,10 +2387,10 @@ scale slider {
 .lx-dock-sub {
   font-size: 12px;
   font-weight: 400;
-  color: #64748b;
+  color: @MUTED@;
 }
 .lx-dock-lyric {
-  color: @P@;
+  color: @ACCENTINK@;
   font-size: 13px;
   font-weight: 600;
   padding: 0;
@@ -2362,17 +2401,17 @@ button.lx-dock-ctrl {
   padding: 0;
   border: none;
   border-radius: 999px;
-  background: #f1f4f8;
-  color: #334155;
+  background: @SURFACESOFT@;
+  color: @NAVFG@;
   box-shadow: none;
 }
-button.lx-dock-ctrl:hover { background: @SOFT@; color: @P@; }
+button.lx-dock-ctrl:hover { background: @SOFT@; color: @ACCENTINK@; }
 /* Docked 收藏: hollow heart by default, red once collected. */
 button.lx-dock-fav {
   font-size: 18px;
   font-weight: 600;
   line-height: 1;
-  color: #94a3b8;
+  color: @SUBTLE@;
   padding: 0;
   margin: 0;
   border: none;
@@ -2382,8 +2421,8 @@ button.lx-dock-fav {
   min-width: 30px;
   min-height: 30px;
 }
-button.lx-dock-fav:hover { color: #ef4444; }
-button.lx-dock-fav.loved { color: #ef4444; }
+button.lx-dock-fav:hover { color: @DANGERFG@; }
+button.lx-dock-fav.loved { color: @DANGERFG@; }
 /* MenuButton wraps a real button node; flatten it so every dock control matches. */
 menubutton.lx-dock-ctrl {
   min-width: 32px;
@@ -2391,7 +2430,7 @@ menubutton.lx-dock-ctrl {
   padding: 0;
   border: none;
   border-radius: 999px;
-  background: #f1f4f8;
+  background: @SURFACESOFT@;
 }
 menubutton.lx-dock-ctrl > button {
   min-width: 0;
@@ -2401,9 +2440,9 @@ menubutton.lx-dock-ctrl > button {
   border-radius: 999px;
   background: transparent;
   box-shadow: none;
-  color: #334155;
+  color: @NAVFG@;
 }
-menubutton.lx-dock-ctrl > button:hover { background: transparent; color: @P@; }
+menubutton.lx-dock-ctrl > button:hover { background: transparent; color: @ACCENTINK@; }
 menubutton.lx-dock-ctrl > button > image { -gtk-icon-size: 18px; }
 button.lx-dock-play {
   min-width: 52px;
@@ -2411,12 +2450,12 @@ button.lx-dock-play {
   padding: 0;
   border: none;
   border-radius: 999px;
-  background-image: linear-gradient(to bottom right, #34c759, #28a745);
-  color: #ffffff;
-  box-shadow: 0 4px 10px rgba(40, 167, 69, 0.3);
+  background: @P@;
+  color: @ONACCENT@;
+  box-shadow: none;
 }
 button.lx-dock-play:hover {
-  background-image: linear-gradient(to bottom right, #2fbe52, #228b3b);
+  background: shade(@P@, 0.94);
 }
 button.lx-dock-ctrl.lx-dock-ctrl-sm {
   min-width: 32px;
@@ -2433,13 +2472,13 @@ button.lx-dock-ctrl > image { -gtk-icon-size: 18px; }
 .lx-dock-time-sub {
   font-size: 12px;
   font-weight: 500;
-  color: #94a3b8;
+  color: @SUBTLE@;
   font-variant-numeric: tabular-nums;
 }
 scale.lx-dock-progress trough {
   min-height: 5px;
   border-radius: 999px;
-  background: #dfe4ea;
+  background: @TRACK@;
 }
 scale.lx-dock-progress highlight {
   border-radius: 999px;
@@ -2451,10 +2490,10 @@ scale.lx-dock-progress slider {
   border-radius: 999px;
   background: #ffffff;
   border: 2px solid @P@;
-  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.1);
+  box-shadow: none;
 }
 .lx-toast {
-  color: #64748b;
+  color: @MUTED@;
   font-size: 12px;
   padding: 0;
   min-height: 0;
@@ -2463,19 +2502,6 @@ scale.lx-dock-progress slider {
 }
 
 /* ============ mock-up alignment overrides (kept last so they win) ============ */
-.lx-dock,
-.lx-playbar {
-  background: @CARD@;
-  border: none;
-  border-top: 1px solid @BORDER@;
-  border-radius: 0;
-  box-shadow: none;
-  padding: 0;
-  min-height: 84px;
-  min-width: 0;
-}
-.lx-page { padding: 22px 40px 20px 30px; }
-.lx-list-page { padding: 12px 40px 20px 0; }
 .lx-table-head { padding: 0; }
 /* Keep capsule download icon-only; do not re-widen to the old text-pill size. */
 .lx-action-capsule button.lx-btn-download {
@@ -2494,7 +2520,7 @@ scale.lx-dock-progress slider {
   border-radius: 12px;
   padding: 0;
 }
-.lx-card-tile:hover { border-color: @P@; }
+.lx-card-tile:hover { border-color: @ACCENTINK@; }
 .lx-tile-footer { padding: 10px 12px 12px 12px; min-height: 50px; }
 .lx-tile-title { font-size: 13px; font-weight: 700; color: @FONT@; }
 .lx-tile-sub { font-size: 11px; color: @SUBTLE@; }
@@ -2506,18 +2532,6 @@ scale.lx-dock-progress slider {
   border-radius: 8px;
   padding: 2px 7px;
 }
-.lx-banner {
-  background: #e8f5e9;
-  background-image: none;
-  border: 1px solid #bbf7d0;
-  border-radius: 16px;
-  padding: 22px 24px;
-  min-height: 96px;
-  margin-top: 14px;
-}
-.lx-banner-kicker { font-size: 11px; font-weight: 700; color: @P@; }
-.lx-banner-title { font-size: 22px; font-weight: 800; color: @FONT@; }
-.lx-banner-sub { font-size: 12px; color: @MUTED@; }
 .lx-section-title { font-size: 15px; font-weight: 700; color: @FONT@; }
 
 /* leaderboard card (界面 04) */
@@ -2530,7 +2544,7 @@ scale.lx-dock-progress slider {
   color: #ffffff;
   padding: 0 4px;
 }
-.lx-board-badge.badge-red { background: #ef4444; }
+.lx-board-badge.badge-red { background: #b42335; }
 .lx-board-badge.badge-blue { background: #3b82f6; }
 .lx-board-badge.badge-orange { background: #f97316; }
 .lx-board-badge.badge-pink { background: #ec4899; }
@@ -2549,11 +2563,11 @@ menubutton.lx-card-menu > button {
   color: @SUBTLE@;
   box-shadow: none;
 }
-.lx-row-heart { font-size: 14px; color: #ef4444; }
+.lx-row-heart { font-size: 14px; color: @DANGERFG@; }
 .lx-rank { font-size: 20px; font-weight: 800; color: @SUBTLE@; }
 .lx-rank-gold { color: #f59e0b; }
-.lx-rank-silver { color: #94a3b8; }
-.lx-rank-bronze { color: #d97706; }
+.lx-rank-silver { color: @SUBTLE@; }
+.lx-rank-bronze { color: @WARNINGFG@; }
 
 /* download page (界面 06) */
 .lx-status {
@@ -2562,13 +2576,13 @@ menubutton.lx-card-menu > button {
   border-radius: 8px;
   padding: 2px 8px;
 }
-.lx-status.running { background: #e8f5e9; color: @P@; }
-.lx-status.done { background: #f1f5f9; color: #64748b; }
-.lx-status.error { background: #fee2e2; color: #ef4444; }
-.lx-status.paused { background: #fef3c7; color: #d97706; }
+.lx-status.running { background: @SOFT@; color: @ACCENTINK@; }
+.lx-status.done { background: @SURFACESOFT@; color: @MUTED@; }
+.lx-status.error { background: @DANGERBG@; color: @DANGERFG@; }
+.lx-status.paused { background: @WARNINGBG@; color: @WARNINGFG@; }
 button.lx-btn-play-pill {
-  background: #e8f5e9;
-  color: @P@;
+  background: @SOFT@;
+  color: @ACCENTINK@;
   border: none;
   border-radius: 16px;
   font-size: 12px;
@@ -2577,7 +2591,7 @@ button.lx-btn-play-pill {
   min-height: 32px;
   box-shadow: none;
 }
-button.lx-btn-play-pill:hover { background: @P@; color: #ffffff; }
+button.lx-btn-play-pill:hover { background: @P@; color: @ONACCENT@; }
 
 /* pager + platform menu */
 .lx-pager button {
@@ -2592,8 +2606,8 @@ button.lx-btn-play-pill:hover { background: @P@; color: #ffffff; }
   font-weight: 600;
   box-shadow: none;
 }
-.lx-pager button:hover { background: @SOFT@; color: @P@; }
-.lx-pager button.active { background: @P@; border-color: @P@; color: #ffffff; }
+.lx-pager button:hover { background: @SOFT@; color: @ACCENTINK@; }
+.lx-pager button.active { background: @P@; border-color: @ACCENTINK@; color: @ONACCENT@; }
 .lx-pager button:disabled { opacity: 0.45; }
 button.lx-menu-item {
   background: transparent;
@@ -2605,19 +2619,8 @@ button.lx-menu-item {
   color: @NAVFG@;
   box-shadow: none;
 }
-button.lx-menu-item:hover { background: @SOFT@; color: @P@; }
+button.lx-menu-item:hover { background: @SOFT@; color: @ACCENTINK@; }
 "#;
-
-const THEMES: [Theme; 8] = [
-    Theme { id: "ios_alpine_light", name: "苍岭绿 (浅色)", is_dark: false, primary: (40, 167, 69), font: (28, 28, 30) },
-    Theme { id: "ios_alpine_dark", name: "苍岭绿 (深色)", is_dark: true, primary: (48, 209, 88), font: (245, 245, 247) },
-    Theme { id: "blue", name: "晴空湛蓝", is_dark: false, primary: (0, 122, 255), font: (28, 28, 30) },
-    Theme { id: "orange", name: "暮色落日", is_dark: false, primary: (245, 158, 11), font: (31, 31, 36) },
-    Theme { id: "purple", name: "星河鸢尾", is_dark: false, primary: (139, 92, 246), font: (28, 28, 32) },
-    Theme { id: "pink", name: "浅樱珊瑚", is_dark: false, primary: (244, 63, 94), font: (30, 27, 29) },
-    Theme { id: "canghai", name: "沧海碧澜", is_dark: false, primary: (13, 148, 136), font: (25, 33, 33) },
-    Theme { id: "ink_night", name: "墨夜金粟 (深色)", is_dark: true, primary: (245, 158, 11), font: (245, 245, 247) },
-];
 
 #[cfg(test)]
 mod tests {
@@ -2642,7 +2645,7 @@ mod tests {
         eprintln!("gtk initialized: {parsed}");
         let errors: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         for theme in Theme::all() {
-            for font_size in [16, 22] {
+            for font_size in [14, 20, 26] {
                 let css = theme.css(font_size, "");
                 assert!(
                     css.len() > 4000,
@@ -2651,6 +2654,7 @@ mod tests {
                     font_size
                 );
                 assert!(!css.contains("{{") && !css.contains("}}"), "{}: braces not escaped", theme.id);
+                assert!(!css.contains('@'), "{}: unresolved palette token", theme.id);
                 assert!(!css.contains('{') || css.matches('{').count() == css.matches('}').count());
                 if !parsed {
                     continue;
