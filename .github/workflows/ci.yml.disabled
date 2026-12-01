@@ -70,7 +70,7 @@ jobs:
           $env:Path = (Join-Path $prefix 'bin') + ';' + $env:Path
           $env:PKG_CONFIG_PATH = Join-Path $prefix 'lib/pkgconfig'
           $env:PKG_CONFIG = (Resolve-Path target/windows-pkg-config/pkg-config.exe).Path
-          cargo test --locked --target x86_64-pc-windows-gnu --lib -- --test-threads=1
+          cargo test --locked --target x86_64-pc-windows-gnu --lib --test search_input -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/test-build-windows.ps1
       - uses: actions/upload-artifact@v4

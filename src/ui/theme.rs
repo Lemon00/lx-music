@@ -409,7 +409,8 @@ button.lx-suggest-row:hover {{ background: {hover}; color: {p}; }}
   padding: {chip_bar_pad};
   margin-bottom: {gap_xs};
 }}
-.lx-tab {{
+button.lx-tab,
+menubutton.lx-tab > button {{
   min-height: {mh_chip};
   padding: 0 {pad_chip};
   border-radius: {r_chip};
@@ -420,11 +421,13 @@ button.lx-suggest-row:hover {{ background: {hover}; color: {p}; }}
   font-weight: {tab_weight};
   box-shadow: none;
 }}
-.lx-tab:hover {{
+button.lx-tab:hover,
+menubutton.lx-tab > button:hover {{
   color: {p};
 }}
-.lx-tab:checked,
-.lx-tab.active {{
+button.lx-tab:checked,
+button.lx-tab.active,
+menubutton.lx-tab > button:checked {{
   background: {chip_sel_bg};
   color: {chip_sel_fg};
   font-weight: {tab_active_weight};

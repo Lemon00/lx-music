@@ -328,7 +328,7 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
         window.set_opacity(0.92);
     }
 
-    let (search_capsule, search_entry) = build_toolbar(&state);
+    let (search_capsule, search_entry) = build_toolbar(&state, &window);
     let header = build_header(&state, &window, &search_capsule);
 
     let revealer = Revealer::new();
@@ -830,7 +830,7 @@ fn pending_download_count(state: &Arc<AppState>) -> usize {
     state.db.pending_download_count()
 }
 
-fn build_toolbar(state: &Arc<AppState>) -> (GtkBox, Entry) {
+fn build_toolbar(state: &Arc<AppState>, window: &ApplicationWindow) -> (GtkBox, Entry) {
     let capsule = GtkBox::new(Orientation::Horizontal, 0);
     capsule.add_css_class("lx-search-capsule");
     capsule.set_valign(Align::Center);
@@ -882,6 +882,7 @@ fn build_toolbar(state: &Arc<AppState>) -> (GtkBox, Entry) {
     let suggest_pop = Popover::new();
     suggest_pop.add_css_class("lx-suggest-pop");
     suggest_pop.set_has_arrow(false);
+    suggest_pop.set_autohide(false);
     let suggest_box = GtkBox::new(Orientation::Vertical, 2);
     suggest_box.add_css_class("lx-suggest");
     suggest_box.set_size_request(320, -1);
@@ -895,6 +896,75 @@ fn build_toolbar(state: &Arc<AppState>) -> (GtkBox, Entry) {
     suggest_pop.set_parent(&search);
 
     let suppress = Rc::new(Cell::new(false));
+    let composing = Rc::new(Cell::new(false));
+    let pending = Rc::new(Cell::new(0u32));
+    {
+        let click = gtk::GestureClick::new();
+        click.set_button(0);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let entry = search.downgrade();
+        let pop = suggest_pop.clone();
+        let pending = pending.clone();
+        click.connect_pressed(move |gesture, _, click_x, click_y| {
+            let (Some(entry), Some(widget)) = (entry.upgrade(), gesture.widget()) else {
+                return;
+            };
+            if gesture
+                .current_event()
+                .and_then(|event| event.surface())
+                .is_some_and(|surface| Some(surface) == pop.surface())
+            {
+                return;
+            }
+            if widget
+                .pick(click_x, click_y, gtk::PickFlags::DEFAULT)
+                .is_some_and(|target| target == entry || target.is_ancestor(&entry))
+            {
+                return;
+            }
+            pending.set(pending.get().wrapping_add(1));
+            pop.popdown();
+        });
+        window.add_controller(click);
+    }
+    let focus = gtk::EventControllerFocus::new();
+    {
+        let pop = suggest_pop.clone();
+        let pending = pending.clone();
+        focus.connect_leave(move |_| {
+            pending.set(pending.get().wrapping_add(1));
+            pop.popdown();
+        });
+    }
+    search.add_controller(focus.clone());
+    if let Some(text) = search.delegate().and_downcast::<gtk::Text>() {
+        let composing = composing.clone();
+        let pending = pending.clone();
+        let pop = suggest_pop.clone();
+        text.connect_preedit_changed(move |_, preedit| {
+            composing.set(!preedit.is_empty());
+            if composing.get() {
+                pending.set(pending.get().wrapping_add(1));
+                pop.popdown();
+            }
+        });
+    }
+    {
+        let keys = gtk::EventControllerKey::new();
+        let pop = suggest_pop.clone();
+        let pending = pending.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                pending.set(pending.get().wrapping_add(1));
+                if pop.is_visible() {
+                    pop.popdown();
+                    return glib::Propagation::Stop;
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        search.add_controller(keys);
+    }
     // Last successfully read history, reused when the DB is busy.
     let snapshot: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let refresh_suggest = {
@@ -904,6 +974,8 @@ fn build_toolbar(state: &Arc<AppState>) -> (GtkBox, Entry) {
         let search_c = search.downgrade();
         let submit = submit.clone();
         let suppress = suppress.clone();
+        let composing = composing.clone();
+        let pending = pending.clone();
         let snapshot = snapshot.clone();
         Rc::new(move |entry: &Entry| {
             if !state.settings.read().search_show_history {
@@ -915,7 +987,7 @@ fn build_toolbar(state: &Arc<AppState>) -> (GtkBox, Entry) {
             }
             // A popover can only be raised once its anchor sits in a mapped toplevel;
             // programmatic `set_text` (startup prefill, hotkeys) must not realize it early.
-            if !entry.is_mapped() {
+            if !entry.is_mapped() || !focus.contains_focus() || composing.get() {
                 return;
             }
             let query = entry.text().trim().to_lowercase();
@@ -941,6 +1013,7 @@ fn build_toolbar(state: &Arc<AppState>) -> (GtkBox, Entry) {
                 let row = Button::new();
                 row.add_css_class("lx-suggest-row");
                 row.set_halign(Align::Fill);
+                row.set_focus_on_click(false);
                 let label = Label::new(Some(&keyword));
                 label.set_halign(Align::Start);
                 label.set_xalign(0.0);
@@ -949,6 +1022,7 @@ fn build_toolbar(state: &Arc<AppState>) -> (GtkBox, Entry) {
                 let search_c = search_c.clone();
                 let submit = submit.clone();
                 let suppress = suppress.clone();
+                let pending = pending.clone();
                 let pop = suggest_pop.downgrade();
                 row.connect_clicked(move |_| {
                     let Some(search_c) = search_c.upgrade() else {
@@ -957,6 +1031,7 @@ fn build_toolbar(state: &Arc<AppState>) -> (GtkBox, Entry) {
                     suppress.set(true);
                     search_c.set_text(&keyword);
                     suppress.set(false);
+                    pending.set(pending.get().wrapping_add(1));
                     if let Some(pop) = pop.upgrade() {
                         pop.popdown();
                     }
@@ -973,19 +1048,23 @@ fn build_toolbar(state: &Arc<AppState>) -> (GtkBox, Entry) {
     };
     {
         let refresh = refresh_suggest.clone();
-        let pending = Rc::new(Cell::new(0u32));
+        let pending = pending.clone();
+        let suppress = suppress.clone();
         search.connect_changed(move |entry| {
             clear_icon_state(entry, entry.text().is_empty());
-            // Debounce the popover: reacting on every keystroke (and while an IME
-            // is still composing) popped the list mid-edit and could wedge input.
             let ticket = pending.get().wrapping_add(1);
             pending.set(ticket);
-            let entry = entry.clone();
+            if suppress.get() {
+                return;
+            }
+            let entry = entry.downgrade();
             let refresh = refresh.clone();
             let pending = pending.clone();
             glib::timeout_add_local_once(std::time::Duration::from_millis(180), move || {
                 if pending.get() == ticket {
-                    refresh(&entry);
+                    if let Some(entry) = entry.upgrade() {
+                        refresh(&entry);
+                    }
                 }
             });
         });
@@ -994,6 +1073,7 @@ fn build_toolbar(state: &Arc<AppState>) -> (GtkBox, Entry) {
         let submit = submit.clone();
         let pop = suggest_pop.clone();
         search.connect_activate(move |entry| {
+            pending.set(pending.get().wrapping_add(1));
             pop.popdown();
             submit(entry);
         });
@@ -1991,7 +2071,8 @@ fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     tag_bar.append(&tag_strip);
     let more_btn = MenuButton::new();
     more_btn.set_label("更多分类");
-    more_btn.add_css_class("lx-secondary");
+    more_btn.add_css_class("lx-tab");
+    more_btn.set_valign(Align::Center);
     let tag_popover = Popover::new();
     let tag_popover_box = GtkBox::new(Orientation::Vertical, 8);
     tag_popover_box.set_margin_top(8);
