@@ -1,6 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use lx_music_gtk::{application, core, ui};
+use lx_music_gtk::{application, runtime_env, ui};
 
 use gio::ApplicationFlags;
 use gtk::prelude::*;
@@ -16,7 +16,7 @@ struct UiControllers {
 
 fn main() -> anyhow::Result<()> {
     // Must happen before any GTK/GIO init so portable schemas and loaders resolve.
-    core::paths::prepare_runtime_env();
+    runtime_env::prepare_runtime_env();
 
     let state = application::state::AppState::new()?;
     application::scheme::apply_startup_args(&state);

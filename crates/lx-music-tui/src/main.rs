@@ -1,0 +1,118 @@
+mod app;
+mod theme;
+mod ui;
+mod widgets;
+
+use app::{App, AsyncMsg};
+use crossbeam_channel::{select, tick, unbounded};
+use crossterm::{
+    event::{self, Event},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use lx_music_core::{
+    application::{runtime::AppRuntime, scheme, state::AppState},
+    core::{events::DataEvent, mem},
+};
+use ratatui::{backend::CrosstermBackend, Terminal};
+use std::io;
+use std::time::Duration;
+
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), LeaveAlternateScreen);
+}
+
+fn main() -> anyhow::Result<()> {
+    mem::configure_allocator();
+
+    let no_fx = std::env::args().any(|arg| arg == "--no-fx");
+    let state = AppState::new()?;
+    scheme::apply_startup_args(&state);
+    let runtime = AppRuntime::start(state.clone());
+
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        default_hook(info);
+    }));
+
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
+    let (async_tx, async_rx) = unbounded::<AsyncMsg>();
+    let (term_tx, term_rx) = unbounded::<Event>();
+    std::thread::Builder::new()
+        .name("lx-tui-input".into())
+        .spawn(move || {
+            while let Ok(ev) = event::read() {
+                if term_tx.send(ev).is_err() {
+                    break;
+                }
+            }
+        })?;
+
+    let player_rx = state.player.subscribe();
+    let mut app = App::new(state.clone(), async_tx.clone(), no_fx);
+
+    let app_tx = async_tx.clone();
+    let _app_sub = state.events.subscribe(move |ev| {
+        use lx_music_core::application::state::AppEvent;
+        if matches!(ev, AppEvent::Notification) {
+            let _ = app_tx.send(AsyncMsg::StateNotification);
+        }
+    });
+
+    let db_tx = async_tx.clone();
+    let _db_sub = state.db.subscribe(move |ev| match ev {
+        DataEvent::LibraryChanged => {
+            let _ = db_tx.send(AsyncMsg::LibraryChanged);
+        }
+        DataEvent::DownloadsChanged => {
+            let _ = db_tx.send(AsyncMsg::DownloadsChanged);
+        }
+    });
+
+    let ticker = tick(Duration::from_millis(65));
+
+    loop {
+        terminal.draw(|frame| ui::draw(frame, &app))?;
+        if app.should_quit {
+            break;
+        }
+
+        select! {
+            recv(term_rx) -> ev => {
+                if let Ok(Event::Key(key)) = ev {
+                    if key.kind == crossterm::event::KeyEventKind::Press {
+                        app.handle_key(key);
+                    }
+                }
+            }
+            recv(player_rx) -> ev => {
+                if let Ok(ev) = ev {
+                    app.on_player_event(ev);
+                }
+            }
+            recv(async_rx) -> msg => {
+                if let Ok(msg) = msg {
+                    app.on_async(msg);
+                }
+            }
+            recv(ticker) -> _ => {
+                app.on_tick();
+            }
+        }
+    }
+
+    restore_terminal();
+    drop(runtime);
+    if let Err(err) = state.persist_now() {
+        eprintln!("保存设置失败: {err}");
+    }
+    Ok(())
+}

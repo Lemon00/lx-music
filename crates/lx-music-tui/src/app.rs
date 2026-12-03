@@ -1,0 +1,1286 @@
+use crate::theme::{self, TuiTheme};
+use crate::widgets::FxState;
+use crossbeam_channel::Sender;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use lx_music_core::{
+    application::state::AppState,
+    core::{
+        models::{
+            Board, DownloadStatus, DownloadTask, MusicInfo, OnlineSongList, Playlist, Quality,
+            Source, UserApiInfo, LIST_DEFAULT, LIST_LOVE,
+        },
+        worker,
+    },
+    player::PlayerEvent,
+};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Search,
+    Playlists,
+    Leaderboard,
+    SongList,
+    Downloads,
+    Lyrics,
+    Settings,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 7] = [
+        Tab::Search,
+        Tab::Playlists,
+        Tab::Leaderboard,
+        Tab::SongList,
+        Tab::Downloads,
+        Tab::Lyrics,
+        Tab::Settings,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Search => "1 搜索",
+            Tab::Playlists => "2 歌单",
+            Tab::Leaderboard => "3 榜单",
+            Tab::SongList => "4 广场",
+            Tab::Downloads => "5 下载",
+            Tab::Lyrics => "6 歌词",
+            Tab::Settings => "7 设置",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputMode {
+    Normal,
+    SearchQuery,
+    CreatePlaylist,
+    RenamePlaylist,
+}
+
+#[derive(Debug, Clone)]
+pub enum Popup {
+    None,
+    Help,
+    AddToPlaylist { music: MusicInfo, selected: usize },
+    LaterQueue { selected: usize },
+}
+
+pub enum AsyncMsg {
+    SearchDone {
+        gen: u64,
+        result: anyhow::Result<(Vec<MusicInfo>, u32)>,
+    },
+    SearchSongListDone {
+        gen: u64,
+        result: anyhow::Result<Vec<OnlineSongList>>,
+    },
+    BoardsDone {
+        source: Source,
+        result: anyhow::Result<Vec<Board>>,
+    },
+    BoardSongsDone {
+        board_id: String,
+        result: anyhow::Result<Vec<MusicInfo>>,
+    },
+    SongListsDone {
+        source: Source,
+        result: anyhow::Result<Vec<OnlineSongList>>,
+    },
+    SongListDetailDone {
+        list_id: String,
+        result: anyhow::Result<Vec<MusicInfo>>,
+    },
+    StateNotification,
+    LibraryChanged,
+    DownloadsChanged,
+    Toast(String),
+}
+
+pub const SEARCH_SOURCES: &[Option<Source>] = &[
+    Some(Source::Kw),
+    Some(Source::Kg),
+    Some(Source::Tx),
+    Some(Source::Wy),
+    Some(Source::Mg),
+    None,
+];
+
+const ONLINE_SOURCES: &[Source] = &[Source::Kw, Source::Kg, Source::Tx, Source::Wy, Source::Mg];
+const QUALITIES: &[Quality] = &[Quality::Q128k, Quality::Q320k, Quality::Flac, Quality::Wav];
+
+pub struct App {
+    pub state: Arc<AppState>,
+    pub async_tx: Sender<AsyncMsg>,
+    pub should_quit: bool,
+    pub tab: Tab,
+    pub input_mode: InputMode,
+    pub input_buf: String,
+    pub popup: Popup,
+    pub tick: u64,
+
+    pub spectrum: [f32; 16],
+    pub spectrum_peaks: [f32; 16],
+    pub fx: FxState,
+    pub toast: Option<(String, Instant)>,
+    pub show_translation: bool,
+
+    // Tab 1: Search
+    pub search_source_idx: usize,
+    pub search_is_songlist: bool,
+    pub search_page: u32,
+    pub search_total: u32,
+    pub search_results: Vec<MusicInfo>,
+    pub search_songlists: Vec<OnlineSongList>,
+    pub search_selected: usize,
+    pub search_loading: bool,
+    pub search_gen: u64,
+    pub search_history: Vec<String>,
+    pub search_history_idx: usize,
+
+    // Tab 2: Playlists
+    pub playlists: Vec<(Playlist, usize)>,
+    pub playlist_idx: usize,
+    pub playlist_songs: Vec<MusicInfo>,
+    pub playlist_song_idx: usize,
+    pub playlist_focus_right: bool,
+
+    // Tab 3: Leaderboard
+    pub board_source_idx: usize,
+    pub boards: Vec<Board>,
+    pub board_idx: usize,
+    pub board_songs: Vec<MusicInfo>,
+    pub board_song_idx: usize,
+    pub board_focus_right: bool,
+    pub board_loading: bool,
+
+    // Tab 4: Online SongList
+    pub songlist_source_idx: usize,
+    pub songlists: Vec<OnlineSongList>,
+    pub songlist_idx: usize,
+    pub active_songlist: Option<OnlineSongList>,
+    pub songlist_detail_songs: Vec<MusicInfo>,
+    pub songlist_detail_idx: usize,
+    pub songlist_loading: bool,
+
+    // Tab 5: Downloads
+    pub downloads: Vec<DownloadTask>,
+    pub download_idx: usize,
+
+    // Tab 7: Settings
+    pub settings_idx: usize,
+    pub user_apis: Vec<UserApiInfo>,
+}
+
+impl App {
+    pub fn new(state: Arc<AppState>, async_tx: Sender<AsyncMsg>, no_fx: bool) -> Self {
+        let (fx_on, show_trans) = {
+            let s = state.settings.read();
+            (!no_fx && s.is_show_animation, s.is_show_lyric_translation)
+        };
+        let mut app = Self {
+            state,
+            async_tx,
+            should_quit: false,
+            tab: Tab::Playlists,
+            input_mode: InputMode::Normal,
+            input_buf: String::new(),
+            popup: Popup::None,
+            tick: 0,
+            spectrum: [0.0; 16],
+            spectrum_peaks: [0.0; 16],
+            fx: FxState::with_enabled(fx_on),
+            toast: None,
+            show_translation: show_trans,
+            search_source_idx: 0,
+            search_is_songlist: false,
+            search_page: 1,
+            search_total: 0,
+            search_results: Vec::new(),
+            search_songlists: Vec::new(),
+            search_selected: 0,
+            search_loading: false,
+            search_gen: 0,
+            search_history: Vec::new(),
+            search_history_idx: 0,
+            playlists: Vec::new(),
+            playlist_idx: 0,
+            playlist_songs: Vec::new(),
+            playlist_song_idx: 0,
+            playlist_focus_right: true,
+            board_source_idx: 0,
+            boards: Vec::new(),
+            board_idx: 0,
+            board_songs: Vec::new(),
+            board_song_idx: 0,
+            board_focus_right: false,
+            board_loading: false,
+            songlist_source_idx: 0,
+            songlists: Vec::new(),
+            songlist_idx: 0,
+            active_songlist: None,
+            songlist_detail_songs: Vec::new(),
+            songlist_detail_idx: 0,
+            songlist_loading: false,
+            downloads: Vec::new(),
+            download_idx: 0,
+            settings_idx: 0,
+            user_apis: Vec::new(),
+        };
+        app.refresh_library();
+        app.refresh_downloads();
+        app.refresh_history();
+        app.refresh_user_apis();
+        app
+    }
+
+    pub fn theme(&self) -> &'static TuiTheme {
+        let id = self.state.settings.read().theme_id.clone();
+        theme::by_id(&id)
+    }
+
+    pub fn cycle_theme(&mut self) {
+        let cur = self.state.settings.read().theme_id.clone();
+        let next = theme::next_theme_id(&cur);
+        self.state.update_settings(|s| s.theme_id = next.id.to_string());
+        self.show_toast(format!("主题已切换: {}", next.name));
+    }
+
+    pub fn toggle_fx(&mut self) {
+        let next = !self.fx.fx_enabled;
+        self.fx.fx_enabled = next;
+        self.state.update_settings(|s| s.is_show_animation = next);
+        self.show_toast(if next {
+            "已开启界面特效"
+        } else {
+            "已关闭界面特效"
+        });
+    }
+
+    pub fn show_toast(&mut self, msg: impl Into<String>) {
+        let text = msg.into();
+        if !text.is_empty() {
+            self.toast = Some((text, Instant::now()));
+        }
+    }
+
+    pub fn on_tick(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+        let playing = self.state.player.is_playing();
+        if playing && self.fx.fx_enabled {
+            self.state.player.tick_spectrum();
+        }
+        if self.fx.fx_enabled {
+            let raw = self.state.player.spectrum();
+            for i in 0..16 {
+                self.spectrum[i] = self.spectrum[i] * 0.45 + raw[i] * 0.55;
+                if self.spectrum[i] >= self.spectrum_peaks[i] {
+                    self.spectrum_peaks[i] = self.spectrum[i];
+                } else {
+                    self.spectrum_peaks[i] = (self.spectrum_peaks[i] - 0.025).max(0.0);
+                }
+            }
+        } else {
+            self.spectrum = [0.0; 16];
+            self.spectrum_peaks = [0.0; 16];
+        }
+        self.fx.update(&self.spectrum, playing);
+        if let Some((_, at)) = &self.toast {
+            if at.elapsed() > Duration::from_secs(3) {
+                self.toast = None;
+            }
+        }
+    }
+
+    pub fn on_player_event(&mut self, ev: PlayerEvent) {
+        if matches!(ev, PlayerEvent::LoadFailed) {
+            self.show_toast("播放加载失败，请检查音源或网络");
+        }
+    }
+
+    pub fn on_async(&mut self, msg: AsyncMsg) {
+        match msg {
+            AsyncMsg::SearchDone { gen, result } => {
+                if gen != self.search_gen {
+                    return;
+                }
+                self.search_loading = false;
+                match result {
+                    Ok((list, total)) => {
+                        self.search_results = list;
+                        self.search_total = total;
+                        self.search_selected = 0;
+                    }
+                    Err(e) => self.show_toast(format!("搜索失败: {e}")),
+                }
+            }
+            AsyncMsg::SearchSongListDone { gen, result } => {
+                if gen != self.search_gen {
+                    return;
+                }
+                self.search_loading = false;
+                match result {
+                    Ok(lists) => {
+                        self.search_total = lists.len() as u32;
+                        self.search_songlists = lists;
+                        self.search_selected = 0;
+                    }
+                    Err(e) => self.show_toast(format!("歌单搜索失败: {e}")),
+                }
+            }
+            AsyncMsg::BoardsDone { source, result } => {
+                if source != ONLINE_SOURCES[self.board_source_idx] {
+                    return;
+                }
+                self.board_loading = false;
+                match result {
+                    Ok(boards) => {
+                        self.boards = boards;
+                        self.board_idx = 0;
+                        self.board_songs.clear();
+                        if let Some(first) = self.boards.first().cloned() {
+                            self.fetch_board_songs(first);
+                        }
+                    }
+                    Err(e) => self.show_toast(format!("获取榜单失败: {e}")),
+                }
+            }
+            AsyncMsg::BoardSongsDone { board_id, result } => {
+                if self.boards.get(self.board_idx).map(|b| &b.id) != Some(&board_id) {
+                    return;
+                }
+                self.board_loading = false;
+                match result {
+                    Ok(songs) => {
+                        self.board_songs = songs;
+                        self.board_song_idx = 0;
+                    }
+                    Err(e) => self.show_toast(format!("获取榜单歌曲失败: {e}")),
+                }
+            }
+            AsyncMsg::SongListsDone { source, result } => {
+                if source != ONLINE_SOURCES[self.songlist_source_idx] {
+                    return;
+                }
+                self.songlist_loading = false;
+                match result {
+                    Ok(lists) => {
+                        self.songlists = lists;
+                        self.songlist_idx = 0;
+                    }
+                    Err(e) => self.show_toast(format!("获取歌单广场失败: {e}")),
+                }
+            }
+            AsyncMsg::SongListDetailDone { list_id, result } => {
+                if self.active_songlist.as_ref().map(|l| &l.id) != Some(&list_id) {
+                    return;
+                }
+                self.songlist_loading = false;
+                match result {
+                    Ok(songs) => {
+                        self.songlist_detail_songs = songs;
+                        self.songlist_detail_idx = 0;
+                    }
+                    Err(e) => self.show_toast(format!("获取歌单详情失败: {e}")),
+                }
+            }
+            AsyncMsg::StateNotification => {
+                let latest = self.state.toast.lock().clone();
+                if !latest.is_empty() {
+                    self.show_toast(latest);
+                }
+            }
+            AsyncMsg::LibraryChanged => self.refresh_library(),
+            AsyncMsg::DownloadsChanged => self.refresh_downloads(),
+            AsyncMsg::Toast(msg) => self.show_toast(msg),
+        }
+    }
+
+    pub fn refresh_library(&mut self) {
+        if let Ok(lists) = self.state.db.lists_with_counts() {
+            self.playlists = lists;
+            if self.playlist_idx >= self.playlists.len() {
+                self.playlist_idx = self.playlists.len().saturating_sub(1);
+            }
+            if let Some((pl, _)) = self.playlists.get(self.playlist_idx) {
+                self.playlist_songs = self.state.db.list_musics(&pl.id).unwrap_or_default();
+                if self.playlist_song_idx >= self.playlist_songs.len() {
+                    self.playlist_song_idx = self.playlist_songs.len().saturating_sub(1);
+                }
+            } else {
+                self.playlist_songs.clear();
+            }
+        }
+    }
+
+    pub fn refresh_downloads(&mut self) {
+        self.downloads = self.state.db.downloads();
+        if self.download_idx >= self.downloads.len() {
+            self.download_idx = self.downloads.len().saturating_sub(1);
+        }
+    }
+
+    pub fn refresh_history(&mut self) {
+        self.search_history = self.state.db.try_history(12).unwrap_or_default();
+        if self.search_history_idx >= self.search_history.len() {
+            self.search_history_idx = self.search_history.len().saturating_sub(1);
+        }
+    }
+
+    pub fn refresh_user_apis(&mut self) {
+        self.user_apis = self.state.sources.user_apis().unwrap_or_default();
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.should_quit = true;
+            return;
+        }
+
+        if self.input_mode != InputMode::Normal {
+            self.handle_input_key(key);
+            return;
+        }
+
+        if !matches!(self.popup, Popup::None) {
+            self.handle_popup_key(key);
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.popup = Popup::Help,
+            KeyCode::Char('1') => self.switch_tab(Tab::Search),
+            KeyCode::Char('2') => self.switch_tab(Tab::Playlists),
+            KeyCode::Char('3') => self.switch_tab(Tab::Leaderboard),
+            KeyCode::Char('4') => self.switch_tab(Tab::SongList),
+            KeyCode::Char('5') => self.switch_tab(Tab::Downloads),
+            KeyCode::Char('6') => self.switch_tab(Tab::Lyrics),
+            KeyCode::Char('7') => self.switch_tab(Tab::Settings),
+            KeyCode::Char(' ') => self.state.player.toggle(),
+            KeyCode::Char('>') | KeyCode::Char('N') => self.state.player.next(),
+            KeyCode::Char('<') | KeyCode::Char('P') => self.state.player.prev(),
+            KeyCode::Left if self.tab != Tab::Settings => {
+                let pos = self.state.player.position_ms().saturating_sub(5000);
+                self.state.player.seek(pos);
+            }
+            KeyCode::Right if self.tab != Tab::Settings => {
+                let pos = self.state.player.position_ms().saturating_add(5000);
+                let dur = self.state.player.duration_ms();
+                self.state.player.seek(pos.min(dur));
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                let v = (self.state.player.volume() + 0.05).min(1.0);
+                self.state.player.set_volume(v);
+                self.state.persist();
+                self.show_toast(format!("音量: {}%", (v * 100.0).round() as u32));
+            }
+            KeyCode::Char('-') => {
+                let v = (self.state.player.volume() - 0.05).max(0.0);
+                self.state.player.set_volume(v);
+                self.state.persist();
+                self.show_toast(format!("音量: {}%", (v * 100.0).round() as u32));
+            }
+            KeyCode::Char('m') => {
+                let mode = self.state.player.cycle_mode();
+                self.state.persist();
+                self.show_toast(format!("播放模式: {}", mode.label()));
+            }
+            KeyCode::Char('M') => {
+                self.state.player.toggle_mute();
+                self.state.persist();
+                let label = if self.state.player.is_muted() {
+                    "已静音"
+                } else {
+                    "取消静音"
+                };
+                self.show_toast(label);
+            }
+            KeyCode::Char('L') => {
+                self.popup = Popup::LaterQueue { selected: 0 };
+            }
+            KeyCode::Char('v') => {
+                self.fx.viz_mode = self.fx.viz_mode.next();
+                self.show_toast(format!("频谱模式: {}", self.fx.viz_mode.label()));
+            }
+            KeyCode::Char('e') => self.toggle_fx(),
+            KeyCode::Char('C') => self.cycle_theme(),
+            KeyCode::Char('/') => {
+                self.tab = Tab::Search;
+                self.input_mode = InputMode::SearchQuery;
+            }
+            _ => self.handle_tab_key(key),
+        }
+    }
+
+    fn switch_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        match tab {
+            Tab::Leaderboard if self.boards.is_empty() => self.fetch_boards(),
+            Tab::SongList if self.songlists.is_empty() => self.fetch_songlists(),
+            Tab::Downloads => self.refresh_downloads(),
+            Tab::Settings => self.refresh_user_apis(),
+            Tab::Playlists => self.refresh_library(),
+            _ => {}
+        }
+    }
+
+    fn handle_input_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.input_mode = InputMode::Normal;
+            }
+            KeyCode::Enter => {
+                let text = self.input_buf.trim().to_string();
+                let mode = self.input_mode;
+                self.input_mode = InputMode::Normal;
+                match mode {
+                    InputMode::SearchQuery => {
+                        if !text.is_empty() {
+                            self.search_page = 1;
+                            self.run_search(text);
+                        }
+                    }
+                    InputMode::CreatePlaylist => {
+                        if !text.is_empty() {
+                            let id = format!("user_{}", uuid_like_id());
+                            let pos = self.playlists.len() as i64;
+                            let pl = Playlist {
+                                id,
+                                name: text.clone(),
+                                source: None,
+                                source_list_id: None,
+                                position: pos,
+                            };
+                            match self.state.db.add_list(&pl) {
+                                Ok(()) => {
+                                    self.refresh_library();
+                                    self.show_toast(format!("已创建歌单: {text}"));
+                                }
+                                Err(e) => self.show_toast(format!("创建失败: {e}")),
+                            }
+                        }
+                    }
+                    InputMode::RenamePlaylist => {
+                        if !text.is_empty() {
+                            if let Some((pl, _)) = self.playlists.get(self.playlist_idx) {
+                                let id = pl.id.clone();
+                                match self.state.db.rename_list(&id, &text) {
+                                    Ok(()) => {
+                                        self.refresh_library();
+                                        self.show_toast(format!("已重命名为: {text}"));
+                                    }
+                                    Err(e) => self.show_toast(format!("重命名失败: {e}")),
+                                }
+                            }
+                        }
+                    }
+                    InputMode::Normal => {}
+                }
+            }
+            KeyCode::Backspace => {
+                self.input_buf.pop();
+            }
+            KeyCode::Char(c) => {
+                self.input_buf.push(c);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_popup_key(&mut self, key: KeyEvent) {
+        match &mut self.popup {
+            Popup::Help => match key.code {
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter | KeyCode::Char('q') => {
+                    self.popup = Popup::None;
+                }
+                _ => {}
+            },
+            Popup::AddToPlaylist { music, selected } => {
+                let len = self.playlists.len();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => self.popup = Popup::None,
+                    KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                        *selected = (*selected + 1) % len;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                        *selected = (*selected + len - 1) % len;
+                    }
+                    KeyCode::Enter => {
+                        if let Some((pl, _)) = self.playlists.get(*selected) {
+                            let list_id = pl.id.clone();
+                            let list_name = pl.name.clone();
+                            let song = music.clone();
+                            match self.state.library.add(&list_id, &song) {
+                                Ok(()) => self.show_toast(format!("已添加到 {list_name}")),
+                                Err(e) => self.show_toast(format!("添加失败: {e}")),
+                            }
+                        }
+                        self.popup = Popup::None;
+                    }
+                    _ => {}
+                }
+            }
+            Popup::LaterQueue { selected } => {
+                let queue = self.state.player.later_queue();
+                let len = queue.len();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('L') => {
+                        self.popup = Popup::None;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                        *selected = (*selected + 1) % len;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                        *selected = (*selected + len - 1) % len;
+                    }
+                    KeyCode::Char('x') | KeyCode::Delete => {
+                        if let Some(song) = queue.get(*selected) {
+                            self.state.player.remove_later(&song.id);
+                            self.show_toast("已从稍后播放移除");
+                        }
+                    }
+                    KeyCode::Char('C') => {
+                        self.state.player.clear_later();
+                        self.show_toast("已清空稍后播放队列");
+                    }
+                    _ => {}
+                }
+            }
+            Popup::None => {}
+        }
+    }
+
+    fn handle_tab_key(&mut self, key: KeyEvent) {
+        match self.tab {
+            Tab::Search => self.handle_search_key(key),
+            Tab::Playlists => self.handle_playlist_key(key),
+            Tab::Leaderboard => self.handle_leaderboard_key(key),
+            Tab::SongList => self.handle_songlist_key(key),
+            Tab::Downloads => self.handle_download_key(key),
+            Tab::Lyrics => self.handle_lyric_key(key),
+            Tab::Settings => self.handle_settings_key(key),
+        }
+    }
+
+    fn handle_song_action(&mut self, key: KeyEvent, song: MusicInfo, group: &str) -> bool {
+        match key.code {
+            KeyCode::Char('f') => {
+                self.toggle_favorite(&song);
+                true
+            }
+            KeyCode::Char('a') => {
+                self.popup = Popup::AddToPlaylist {
+                    music: song,
+                    selected: 0,
+                };
+                true
+            }
+            KeyCode::Char('l') => {
+                match self.state.player.enqueue_later(song, false) {
+                    Ok(()) => self.show_toast("已加入稍后播放"),
+                    Err(e) => self.show_toast(format!("加入失败: {e}")),
+                }
+                true
+            }
+            KeyCode::Char('d') => {
+                self.enqueue_download(song, group);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_search_key(&mut self, key: KeyEvent) {
+        let len = if self.search_is_songlist {
+            self.search_songlists.len()
+        } else {
+            self.search_results.len()
+        };
+
+        if len == 0 && !self.search_history.is_empty() {
+            match key.code {
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.search_history_idx =
+                        (self.search_history_idx + 1) % self.search_history.len();
+                    return;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.search_history_idx = (self.search_history_idx + self.search_history.len()
+                        - 1)
+                        % self.search_history.len();
+                    return;
+                }
+                KeyCode::Enter => {
+                    if let Some(kw) = self.search_history.get(self.search_history_idx).cloned() {
+                        self.input_buf = kw.clone();
+                        self.search_page = 1;
+                        self.run_search(kw);
+                    }
+                    return;
+                }
+                KeyCode::Char('c') => {
+                    self.state.db.clear_history();
+                    self.refresh_history();
+                    self.show_toast("已清空搜索历史");
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match key.code {
+            KeyCode::Tab => {
+                self.search_source_idx = (self.search_source_idx + 1) % SEARCH_SOURCES.len();
+                if !self.input_buf.trim().is_empty() {
+                    self.search_page = 1;
+                    self.run_search(self.input_buf.trim().to_string());
+                }
+            }
+            KeyCode::Char('t') => {
+                self.search_is_songlist = !self.search_is_songlist;
+                self.search_selected = 0;
+                if !self.input_buf.trim().is_empty() {
+                    self.search_page = 1;
+                    self.run_search(self.input_buf.trim().to_string());
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                self.search_selected = (self.search_selected + 1) % len;
+            }
+            KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                self.search_selected = (self.search_selected + len - 1) % len;
+            }
+            KeyCode::Char(']') | KeyCode::PageDown if !self.input_buf.trim().is_empty() => {
+                self.search_page += 1;
+                self.run_search(self.input_buf.trim().to_string());
+            }
+            KeyCode::Char('[') | KeyCode::PageUp
+                if self.search_page > 1 && !self.input_buf.trim().is_empty() =>
+            {
+                self.search_page -= 1;
+                self.run_search(self.input_buf.trim().to_string());
+            }
+            KeyCode::Enter => {
+                if self.search_is_songlist {
+                    if let Some(list) = self.search_songlists.get(self.search_selected).cloned() {
+                        self.open_songlist_detail(list);
+                        self.tab = Tab::SongList;
+                    }
+                } else if let Some(song) = self.search_results.get(self.search_selected).cloned() {
+                    self.state.player.play_music(song);
+                }
+            }
+            _ => {
+                if !self.search_is_songlist {
+                    if let Some(song) = self.search_results.get(self.search_selected).cloned() {
+                        self.handle_song_action(key, song, "搜索");
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_playlist_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Tab | KeyCode::Char('h') | KeyCode::Char('l')
+                if !self.playlists.is_empty() && key.code != KeyCode::Char('l') =>
+            {
+                self.playlist_focus_right = !self.playlist_focus_right;
+            }
+            KeyCode::Char('h') if !self.playlists.is_empty() => {
+                self.playlist_focus_right = false;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.playlist_focus_right {
+                    let len = self.playlist_songs.len();
+                    if len > 0 {
+                        self.playlist_song_idx = (self.playlist_song_idx + 1) % len;
+                    }
+                } else {
+                    let len = self.playlists.len();
+                    if len > 0 {
+                        self.playlist_idx = (self.playlist_idx + 1) % len;
+                        self.playlist_song_idx = 0;
+                        self.refresh_library();
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.playlist_focus_right {
+                    let len = self.playlist_songs.len();
+                    if len > 0 {
+                        self.playlist_song_idx = (self.playlist_song_idx + len - 1) % len;
+                    }
+                } else {
+                    let len = self.playlists.len();
+                    if len > 0 {
+                        self.playlist_idx = (self.playlist_idx + len - 1) % len;
+                        self.playlist_song_idx = 0;
+                        self.refresh_library();
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                if self.playlist_focus_right {
+                    if let Some((pl, _)) = self.playlists.get(self.playlist_idx) {
+                        if !self.playlist_songs.is_empty() {
+                            let list_id = pl.id.clone();
+                            let songs: Arc<[MusicInfo]> = self.playlist_songs.clone().into();
+                            self.state
+                                .play_from_list(&list_id, songs, self.playlist_song_idx);
+                        }
+                    }
+                } else {
+                    self.playlist_focus_right = true;
+                }
+            }
+            KeyCode::Char('c') => {
+                self.input_buf.clear();
+                self.input_mode = InputMode::CreatePlaylist;
+            }
+            KeyCode::Char('r') => {
+                if let Some((pl, _)) = self.playlists.get(self.playlist_idx) {
+                    if pl.id != LIST_DEFAULT && pl.id != LIST_LOVE {
+                        self.input_buf = pl.name.clone();
+                        self.input_mode = InputMode::RenamePlaylist;
+                    } else {
+                        self.show_toast("内置歌单不可重命名");
+                    }
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                if self.playlist_focus_right {
+                    if let (Some((pl, _)), Some(song)) = (
+                        self.playlists.get(self.playlist_idx),
+                        self.playlist_songs.get(self.playlist_song_idx),
+                    ) {
+                        if let Err(e) = self
+                            .state
+                            .db
+                            .remove_musics(&pl.id, std::slice::from_ref(&song.id))
+                        {
+                            self.show_toast(format!("移除失败: {e}"));
+                        } else {
+                            self.refresh_library();
+                            self.show_toast("已从歌单移除");
+                        }
+                    }
+                } else if let Some((pl, _)) = self.playlists.get(self.playlist_idx) {
+                    if pl.id != LIST_DEFAULT && pl.id != LIST_LOVE {
+                        let id = pl.id.clone();
+                        if let Err(e) = self.state.db.remove_list(&id) {
+                            self.show_toast(format!("删除歌单失败: {e}"));
+                        } else {
+                            self.refresh_library();
+                            self.show_toast("已删除歌单");
+                        }
+                    } else {
+                        self.show_toast("内置歌单不可删除");
+                    }
+                }
+            }
+            _ => {
+                if self.playlist_focus_right {
+                    if let Some(song) = self.playlist_songs.get(self.playlist_song_idx).cloned() {
+                        let group = self
+                            .playlists
+                            .get(self.playlist_idx)
+                            .map(|(p, _)| p.name.clone())
+                            .unwrap_or_else(|| "歌单".into());
+                        self.handle_song_action(key, song, &group);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_leaderboard_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Tab => {
+                self.board_source_idx = (self.board_source_idx + 1) % ONLINE_SOURCES.len();
+                self.fetch_boards();
+            }
+            KeyCode::Char('h') => self.board_focus_right = !self.board_focus_right,
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.board_focus_right {
+                    let len = self.board_songs.len();
+                    if len > 0 {
+                        self.board_song_idx = (self.board_song_idx + 1) % len;
+                    }
+                } else {
+                    let len = self.boards.len();
+                    if len > 0 {
+                        self.board_idx = (self.board_idx + 1) % len;
+                        if let Some(b) = self.boards.get(self.board_idx).cloned() {
+                            self.fetch_board_songs(b);
+                        }
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.board_focus_right {
+                    let len = self.board_songs.len();
+                    if len > 0 {
+                        self.board_song_idx = (self.board_song_idx + len - 1) % len;
+                    }
+                } else {
+                    let len = self.boards.len();
+                    if len > 0 {
+                        self.board_idx = (self.board_idx + len - 1) % len;
+                        if let Some(b) = self.boards.get(self.board_idx).cloned() {
+                            self.fetch_board_songs(b);
+                        }
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                if self.board_focus_right {
+                    if !self.board_songs.is_empty() {
+                        let songs: Arc<[MusicInfo]> = self.board_songs.clone().into();
+                        self.state
+                            .player
+                            .play_list("board", songs, self.board_song_idx);
+                    }
+                } else {
+                    self.board_focus_right = true;
+                }
+            }
+            _ => {
+                if self.board_focus_right {
+                    if let Some(song) = self.board_songs.get(self.board_song_idx).cloned() {
+                        self.handle_song_action(key, song, "排行榜");
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_songlist_key(&mut self, key: KeyEvent) {
+        if self.active_songlist.is_some() {
+            let len = self.songlist_detail_songs.len();
+            match key.code {
+                KeyCode::Esc | KeyCode::Backspace => {
+                    self.active_songlist = None;
+                    self.songlist_detail_songs.clear();
+                }
+                KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                    self.songlist_detail_idx = (self.songlist_detail_idx + 1) % len;
+                }
+                KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                    self.songlist_detail_idx = (self.songlist_detail_idx + len - 1) % len;
+                }
+                KeyCode::Enter => {
+                    if !self.songlist_detail_songs.is_empty() {
+                        let songs: Arc<[MusicInfo]> = self.songlist_detail_songs.clone().into();
+                        self.state.player.play_list(
+                            "online_songlist",
+                            songs,
+                            self.songlist_detail_idx,
+                        );
+                    }
+                }
+                _ => {
+                    if let Some(song) = self
+                        .songlist_detail_songs
+                        .get(self.songlist_detail_idx)
+                        .cloned()
+                    {
+                        self.handle_song_action(key, song, "歌单广场");
+                    }
+                }
+            }
+            return;
+        }
+
+        let len = self.songlists.len();
+        match key.code {
+            KeyCode::Tab => {
+                self.songlist_source_idx = (self.songlist_source_idx + 1) % ONLINE_SOURCES.len();
+                self.fetch_songlists();
+            }
+            KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                self.songlist_idx = (self.songlist_idx + 1) % len;
+            }
+            KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                self.songlist_idx = (self.songlist_idx + len - 1) % len;
+            }
+            KeyCode::Enter => {
+                if let Some(list) = self.songlists.get(self.songlist_idx).cloned() {
+                    self.open_songlist_detail(list);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn open_songlist_detail(&mut self, list: OnlineSongList) {
+        self.active_songlist = Some(list.clone());
+        self.songlist_loading = true;
+        let sources = self.state.sources.clone();
+        let tx = self.async_tx.clone();
+        let list_id = list.id.clone();
+        worker::spawn_work(move || {
+            let res = sources.song_list_detail(&list);
+            let _ = tx.send(AsyncMsg::SongListDetailDone {
+                list_id,
+                result: res,
+            });
+        });
+    }
+
+    fn handle_download_key(&mut self, key: KeyEvent) {
+        let len = self.downloads.len();
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                self.download_idx = (self.download_idx + 1) % len;
+            }
+            KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                self.download_idx = (self.download_idx + len - 1) % len;
+            }
+            KeyCode::Char('p') => {
+                if let Some(task) = self.downloads.get(self.download_idx) {
+                    let res = match task.status {
+                        DownloadStatus::Pause | DownloadStatus::Error => {
+                            self.state.downloads.resume(&task.id)
+                        }
+                        DownloadStatus::Waiting | DownloadStatus::Run => {
+                            self.state.downloads.pause(&task.id)
+                        }
+                        DownloadStatus::Completed => Ok(()),
+                    };
+                    if let Err(e) = res {
+                        self.show_toast(format!("操作失败: {e}"));
+                    }
+                    self.refresh_downloads();
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                if let Some(task) = self.downloads.get(self.download_idx) {
+                    let _ = self.state.db.remove_download(&task.id);
+                    self.refresh_downloads();
+                    self.show_toast("已移除下载任务");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_lyric_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('[') => self.adjust_lyric_offset(Some(-100)),
+            KeyCode::Char(']') => self.adjust_lyric_offset(Some(100)),
+            KeyCode::Char('0') => self.adjust_lyric_offset(None),
+            KeyCode::Char('T') => {
+                self.show_translation = !self.show_translation;
+                self.show_toast(if self.show_translation {
+                    "已开启翻译歌词"
+                } else {
+                    "已隐藏翻译歌词"
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_settings_key(&mut self, key: KeyEvent) {
+        let total_items = 10 + self.user_apis.len();
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') if total_items > 0 => {
+                self.settings_idx = (self.settings_idx + 1) % total_items;
+            }
+            KeyCode::Up | KeyCode::Char('k') if total_items > 0 => {
+                self.settings_idx = (self.settings_idx + total_items - 1) % total_items;
+            }
+            KeyCode::Enter | KeyCode::Right | KeyCode::Left => match self.settings_idx {
+                0 => self.cycle_theme(),
+                1 => self.toggle_fx(),
+                2 => {
+                    self.fx.viz_mode = self.fx.viz_mode.next();
+                    self.show_toast(format!("频谱模式: {}", self.fx.viz_mode.label()));
+                }
+                3 => {
+                    let cur = self.state.settings.read().play_quality;
+                    let idx = QUALITIES.iter().position(|q| *q == cur).unwrap_or(0);
+                    let next = QUALITIES[(idx + 1) % QUALITIES.len()];
+                    self.state.update_settings(|s| s.play_quality = next);
+                    self.show_toast(format!("默认音质: {}", next.as_str()));
+                }
+                4 => {
+                    let mode = self.state.player.cycle_mode();
+                    self.state.persist();
+                    self.show_toast(format!("播放模式: {}", mode.label()));
+                }
+                5 => {
+                    let next = !self.state.settings.read().is_save_play_time;
+                    self.state.update_settings(|s| s.is_save_play_time = next);
+                    self.show_toast(if next {
+                        "已开启记住播放进度"
+                    } else {
+                        "已关闭记住播放进度"
+                    });
+                }
+                6 => {
+                    let next = !self.state.settings.read().startup_auto_play;
+                    self.state.update_settings(|s| s.startup_auto_play = next);
+                    self.show_toast(if next {
+                        "已开启启动自动播放"
+                    } else {
+                        "已关闭启动自动播放"
+                    });
+                }
+                7 => {
+                    let next = !self.show_translation;
+                    self.show_translation = next;
+                    self.state
+                        .update_settings(|s| s.is_show_lyric_translation = next);
+                    self.show_toast(if next {
+                        "已开启翻译歌词"
+                    } else {
+                        "已关闭翻译歌词"
+                    });
+                }
+                8 => {
+                    let next = !self.state.settings.read().download_enable;
+                    self.state.update_settings(|s| s.download_enable = next);
+                    self.show_toast(if next { "已启用下载" } else { "已禁用下载" });
+                }
+                9 => {
+                    let next = !self.state.settings.read().open_api_enable;
+                    self.state.update_settings(|s| s.open_api_enable = next);
+                    self.show_toast("OpenAPI 设置已更新（重启后生效）");
+                }
+                idx => {
+                    if let Some(api) = self.user_apis.get(idx - 10).cloned() {
+                        let id = api.id.clone();
+                        let name = api.name.clone();
+                        let sources = self.state.sources.clone();
+                        let tx = self.async_tx.clone();
+                        worker::spawn_work(move || {
+                            let msg = match sources.activate_user_api(&id) {
+                                Ok(()) => format!("已切换音源: {name}"),
+                                Err(e) => format!("切换音源失败: {e}"),
+                            };
+                            let _ = tx.send(AsyncMsg::Toast(msg));
+                        });
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn adjust_lyric_offset(&mut self, delta: Option<i64>) {
+        let Some(music) = self.state.player.current() else {
+            self.show_toast("当前没有播放歌曲");
+            return;
+        };
+        match self.state.player.adjust_lyric_offset(&music.id, delta) {
+            Ok(offset) => self.show_toast(format!("歌词微调 {offset:+} ms")),
+            Err(e) => self.show_toast(format!("微调失败: {e}")),
+        }
+    }
+
+    fn toggle_favorite(&mut self, song: &MusicInfo) {
+        match self.state.library.toggle_favorite(song) {
+            Ok(true) => self.show_toast(format!("♥ 已收藏: {}", song.name)),
+            Ok(false) => self.show_toast(format!("♡ 已取消收藏: {}", song.name)),
+            Err(e) => self.show_toast(format!("收藏失败: {e}")),
+        }
+        self.refresh_library();
+    }
+
+    fn enqueue_download(&mut self, song: MusicInfo, group: &str) {
+        match self.state.downloads.enqueue(song, group) {
+            Ok(res) => {
+                use lx_music_core::application::downloads::EnqueueResult;
+                let msg = match res {
+                    EnqueueResult::Added => "已加入下载队列",
+                    EnqueueResult::AlreadyQueued => "已在下载队列中",
+                    EnqueueResult::AlreadyExists => "本地文件已存在",
+                };
+                self.show_toast(msg);
+                self.refresh_downloads();
+            }
+            Err(e) => self.show_toast(format!("下载失败: {e}")),
+        }
+    }
+
+    fn run_search(&mut self, keyword: String) {
+        self.search_gen = self.search_gen.wrapping_add(1);
+        let gen = self.search_gen;
+        let page = self.search_page;
+        let source = SEARCH_SOURCES[self.search_source_idx];
+        let is_songlist = self.search_is_songlist;
+        self.search_loading = true;
+        self.state.db.add_history(&keyword);
+        self.refresh_history();
+
+        let sources = self.state.sources.clone();
+        let tx = self.async_tx.clone();
+        worker::spawn_work(move || {
+            let source_id = source.map(|s| s.id()).unwrap_or("all");
+            if is_songlist {
+                let res = sources.search_songlists(&keyword, source_id, page);
+                let _ = tx.send(AsyncMsg::SearchSongListDone { gen, result: res });
+            } else {
+                let res = sources
+                    .search(&keyword, source_id, page)
+                    .map(|(r, _)| (r.list, r.total));
+                let _ = tx.send(AsyncMsg::SearchDone { gen, result: res });
+            }
+        });
+    }
+
+    fn fetch_boards(&mut self) {
+        let source = ONLINE_SOURCES[self.board_source_idx];
+        self.board_loading = true;
+        let sources = self.state.sources.clone();
+        let tx = self.async_tx.clone();
+        worker::spawn_work(move || {
+            let res = sources.boards(source);
+            let _ = tx.send(AsyncMsg::BoardsDone {
+                source,
+                result: res,
+            });
+        });
+    }
+
+    fn fetch_board_songs(&mut self, board: Board) {
+        self.board_loading = true;
+        let board_id = board.id.clone();
+        let sources = self.state.sources.clone();
+        let tx = self.async_tx.clone();
+        worker::spawn_work(move || {
+            let res = sources.board_songs(&board);
+            let _ = tx.send(AsyncMsg::BoardSongsDone {
+                board_id,
+                result: res,
+            });
+        });
+    }
+
+    fn fetch_songlists(&mut self) {
+        let source = ONLINE_SOURCES[self.songlist_source_idx];
+        self.songlist_loading = true;
+        let sources = self.state.sources.clone();
+        let tx = self.async_tx.clone();
+        worker::spawn_work(move || {
+            let res = sources.song_lists(source, "hot", "");
+            let _ = tx.send(AsyncMsg::SongListsDone {
+                source,
+                result: res,
+            });
+        });
+    }
+}
+
+fn uuid_like_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:x}")
+}

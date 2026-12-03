@@ -33,7 +33,7 @@ function Assert-NoReparsePath([string]$Candidate) {
     }
 }
 Assert-NoReparsePath $OutDir
-$ExeName = "lx-music-gtk.exe"
+$ExeName = "lx-music.exe"
 
 function Find-MsysRoot {
     foreach ($p in @(
@@ -131,8 +131,10 @@ Write-Host "MSYS2 prefix: $prefix"
 if (-not $SkipBuild) {
     rustup target add x86_64-pc-windows-gnu | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "rustup failed with exit code $LASTEXITCODE" }
-    cargo build --release --locked --target x86_64-pc-windows-gnu
-    if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+    cargo build --release --locked --target x86_64-pc-windows-gnu --bin lx-music
+    if ($LASTEXITCODE -ne 0) { throw "cargo build (desktop) failed with exit code $LASTEXITCODE" }
+    cargo build --release --locked --target x86_64-pc-windows-gnu -p lx-music-tui
+    if ($LASTEXITCODE -ne 0) { throw "cargo build (tui) failed with exit code $LASTEXITCODE" }
 }
 
 $built = Join-Path $Root "target\x86_64-pc-windows-gnu\release\$ExeName"
@@ -367,12 +369,12 @@ set GDK_PIXBUF_MODULEDIR=%~dp0lib\gdk-pixbuf-2.0\2.10.0\loaders
 if exist "%~dp0lib\gdk-pixbuf-2.0\2.10.0\loaders.cache" set GDK_PIXBUF_MODULE_FILE=%~dp0lib\gdk-pixbuf-2.0\2.10.0\loaders.cache
 if not defined GSK_RENDERER set GSK_RENDERER=cairo
 if not defined GTK_MEDIA set GTK_MEDIA=none
-"%~dp0lx-music-gtk.exe" %*
+"%~dp0lx-music.exe" %*
 set "EC=%ERRORLEVEL%"
 endlocal & exit /b %EC%
 "@ | Set-Content -LiteralPath (Join-Path $OutDir "run.cmd") -Encoding ascii
 
-$zip = Join-Path $Root "dist\lx-music-gtk-windows-x64.zip"
+$zip = Join-Path $Root "dist\lx-music-windows-x64.zip"
 Assert-NoReparsePath $zip
 New-Item -ItemType Directory -Path (Split-Path $zip -Parent) -Force | Out-Null
 # The private runtime contains only an empty portable directory.
@@ -402,6 +404,13 @@ try {
 }
 Write-Host "Windows package: $zip"
 Write-Host "Folder: $InstallDir"
+$tuiBuilt = Join-Path $Root "target\x86_64-pc-windows-gnu\release\lx-music-tui.exe"
+if (Test-Path -LiteralPath $tuiBuilt) {
+    $tuiDist = Join-Path $Root "dist\lx-music-tui-windows-x64.exe"
+    Assert-NoReparsePath $tuiDist
+    Copy-Item -LiteralPath $tuiBuilt -Destination $tuiDist -Force
+    Write-Host "Windows TUI: $tuiDist"
+}
 } finally {
     Assert-NoReparsePath $OutDir
     Remove-Item -LiteralPath $OutDir -Recurse -Force

@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-$ROOT/dist/linux}"
-BIN_NAME="lx-music-gtk"
+BIN_NAME="lx-music"
 
 if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
   echo "This package script requires native x86_64 Linux." >&2
@@ -69,12 +69,12 @@ chmod +x "$OUT_DIR/$BIN_NAME"
 mkdir -p "$OUT_DIR/share/icons"
 cp -a "$ROOT/resources/icons/." "$OUT_DIR/share/icons/"
 
-cat > "$OUT_DIR/lx-music-gtk.desktop" <<EOF
+cat > "$OUT_DIR/lx-music.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=LX Music GTK
+Name=LX Music
 Comment=LX Music desktop remake
-Exec=lx-music-gtk
+Exec=lx-music
 Icon=org.lxmusic.gtk
 Terminal=false
 Categories=AudioVideo;Audio;Player;
@@ -82,15 +82,15 @@ StartupWMClass=org.lxmusic.gtk
 EOF
 
 cat > "$OUT_DIR/README.txt" <<EOF
-LX Music GTK (Linux)
-Run: ./lx-music-gtk
+LX Music (Linux)
+Run: ./lx-music
 Needs GTK4 4.12+, ALSA and libxdo runtime libraries on the target system.
 Portable data: create a portable/ folder next to the binary.
 EOF
 
 mkdir -p "$OUT_DIR/portable"
 mkdir -p "$ROOT/dist"
-ARCHIVE="$ROOT/dist/lx-music-gtk-linux-x64.tar.gz"
+ARCHIVE="$ROOT/dist/lx-music-linux-x64.tar.gz"
 TEMP_ARCHIVE="$(mktemp "$DIST_ROOT/.linux-archive.XXXXXX")"
 tar -C "$OUT_DIR" -czf "$TEMP_ARCHIVE" .
 mkdir -p "$INSTALL_DIR"

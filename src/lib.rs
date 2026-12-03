@@ -1,10 +1,7 @@
-//! Application services and infrastructure can run without creating a GTK window.
-pub mod application;
-pub mod core;
-pub mod player;
-pub mod services;
-pub mod source;
-#[cfg(test)]
-pub(crate) mod test_support;
+//! GTK4 desktop frontend; backend core lives in `lx-music-core`.
+pub use lx_music_core::{application, core, player, services, source};
+
+#[cfg(feature = "desktop")]
+pub mod runtime_env;
 #[cfg(feature = "desktop")]
 pub mod ui;

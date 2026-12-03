@@ -37,7 +37,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
-          path: dist/lx-music-gtk-windows-x64.zip
+          path: |
+            dist/lx-music-windows-x64.zip
+            dist/lx-music-tui-windows-x64.exe
           if-no-files-found: error
 
   linux:
@@ -56,10 +58,14 @@ jobs:
         run: |
           chmod +x scripts/build-linux.sh
           ./scripts/build-linux.sh
+          cargo build --release --locked -p lx-music-tui
+          cp target/release/lx-music-tui dist/lx-music-tui-linux-x64
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x64
-          path: dist/lx-music-gtk-linux-x64.tar.gz
+          path: |
+            dist/lx-music-linux-x64.tar.gz
+            dist/lx-music-tui-linux-x64
           if-no-files-found: error
 
   publish:
@@ -73,7 +79,9 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            artifacts/windows-x64/lx-music-gtk-windows-x64.zip
-            artifacts/linux-x64/lx-music-gtk-linux-x64.tar.gz
+            artifacts/windows-x64/lx-music-windows-x64.zip
+            artifacts/windows-x64/lx-music-tui-windows-x64.exe
+            artifacts/linux-x64/lx-music-linux-x64.tar.gz
+            artifacts/linux-x64/lx-music-tui-linux-x64
           generate_release_notes: true
           fail_on_unmatched_files: true

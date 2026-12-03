@@ -1,28 +1,33 @@
-# LX Music GTK
+# LX Music (Desktop + TUI)
 
-Rust + GTK4 remake of LX Music desktop. Built-in platform adapters provide search, charts, playlists, lyrics and artwork. Online playback requires a user-configured JavaScript source; local files work without one.
+Rust + GTK4 桌面端（`lx-music`）与终端前端（`lx-music-tui`），共用无头后端核心 `lx-music-core`。内置平台适配器提供搜索、排行榜、歌单广场、歌词与封面，本地音乐可直接播放，在线播放需在设置中配置自定义源脚本或 HTTP 接口。
 
 ## Layout
 
-```
+```text
+crates/
+  lx-music-core/          无头后端核心（application / core / source / player / services）
+  lx-music-tui/           终端前端（`lx-music-tui` 二进制）
 src/
-  main.rs                 desktop composition and runtime ownership
-  lib.rs                  application library (desktop feature is optional)
-  application/            commands, navigation, shared settings, service lifecycle
-  core/                   models, persistence, events, HTTP policy, paths
-  source/                 platform adapters, script registry/engine, lyric cache
-  player/                 playback control, audio adapter, resources, downloads
-  ui/                     GTK4 shell, settings page, theme, tray, hotkeys, desktop lyric
-  services/               OpenAPI, sync, MPRIS, power management
-resources/icons/          app icon (LX Music brand) for window / tray / .desktop
+  main.rs                 GTK4 桌面前端入口（`lx-music` 二进制）
+  lib.rs                  重导出 lx_music_core 并挂载 ui 模块
+  runtime_env.rs          GTK4 运行时环境准备
+  ui/                     GTK4 界面、主题、托盘、全局快捷键、桌面歌词
+resources/icons/          应用图标（window / tray / .desktop）
 ```
 
 ## Run
 
-Needs Rust 1.89+ and a working GTK4 4.12+ development stack (`pkg-config gtk4`).
+### TUI 终端版 (`lx-music-tui`)，无需 GTK4 依赖：
 
 ```
-cargo run --release
+cargo run -p lx-music-tui --release
+```
+
+### GTK4 桌面版 (`lx-music`)，需要 Rust 1.89+ 与 GTK4 4.12+ 开发环境（`pkg-config gtk4`）：
+
+```
+cargo run --release --bin lx-music
 ```
 
 Windows: install GTK4 via MSYS2 / gvsbuild, then run from a shell that can see `gtk4`.
@@ -30,7 +35,7 @@ Windows: install GTK4 via MSYS2 / gvsbuild, then run from a shell that can see `
 Windows 本地日常运行可使用优化构建（需要已安装的 MSYS2 GTK4）：
 
 ```
-scripts\build-debug.cmd --locked --profile release-fast --bin lx-music-gtk
+scripts\build-debug.cmd --locked --profile release-fast --bin lx-music
 scripts\run-release.cmd
 ```
 
@@ -48,7 +53,7 @@ Windows (needs MSYS2 UCRT64 + gtk4):
 pwsh ./scripts/build-windows.ps1
 ```
 
-Output: `dist/lx-music-gtk-windows-x64.zip` (`lx-music-gtk.exe` + GTK DLLs).
+Output: `dist/lx-music-windows-x64.zip` (`lx-music.exe` + GTK DLLs) and `dist/lx-music-tui-windows-x64.exe`.
 
 Linux:
 
@@ -57,7 +62,7 @@ chmod +x scripts/build-linux.sh
 ./scripts/build-linux.sh
 ```
 
-Output: `dist/lx-music-gtk-linux-x64.tar.gz`.
+Output: `dist/lx-music-linux-x64.tar.gz`.
 
 GitHub Actions: push a `v*` tag or run the `release` workflow. Artifacts are uploaded; tags also create a GitHub Release. Do not cross-compile GTK4 Windows exe from Linux.
 
