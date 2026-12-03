@@ -4,16 +4,17 @@ use lx_music_core::{
     core::models::{
         format_interval, DownloadStatus, LyricLine, MusicInfo, OnlineSongList, LIST_LOVE,
     },
-    source::lyric::parse_lrc,
+    source::lyric::{current_line, line_word_progress, parse_lrc},
 };
 use ratatui::{
     backend::Backend,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState},
+    widgets::{Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap},
     Frame,
 };
+use unicode_width::UnicodeWidthStr;
 
 pub fn draw<B: Backend>(frame: &mut Frame<B>, app: &App) {
     let area = frame.size();
@@ -27,7 +28,7 @@ pub fn draw<B: Backend>(frame: &mut Frame<B>, app: &App) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(2),
-            Constraint::Min(8),
+            Constraint::Min(6),
             Constraint::Length(4),
         ])
         .split(area);
@@ -46,14 +47,29 @@ fn draw_header<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(area);
 
+    let w = area.width;
+    let right_w = if w >= 96 {
+        28
+    } else if w >= 76 {
+        14
+    } else {
+        8
+    };
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(30), Constraint::Length(28)])
+        .constraints([Constraint::Min(12), Constraint::Length(right_w)])
         .split(rows[0]);
 
+    let brand = if w >= 118 {
+        " ♪ LX MUSIC "
+    } else if w >= 96 {
+        " ♪ LX "
+    } else {
+        " LX "
+    };
     let mut left_spans = vec![
         Span::styled(
-            " ♪ LX MUSIC ",
+            brand,
             Style::default()
                 .bg(th.accent)
                 .fg(th.on_accent)
@@ -61,44 +77,67 @@ fn draw_header<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         ),
         Span::raw(" "),
     ];
-    left_spans.extend(widgets::mini_eq_spans(
-        &app.spectrum,
-        app.state.player.is_playing(),
-        app.fx.fx_enabled,
-        th,
-    ));
-    left_spans.push(Span::raw("  "));
+    if w >= 96 {
+        left_spans.extend(widgets::mini_eq_spans(
+            &app.spectrum,
+            app.state.player.is_playing(),
+            app.fx.fx_enabled,
+            th,
+        ));
+        left_spans.push(Span::raw(" "));
+    }
 
-    for tab in Tab::ALL {
-        let active = tab == app.tab;
+    for (idx, tab) in Tab::ALL.iter().enumerate() {
+        let active = *tab == app.tab;
+        let label = if w >= 118 {
+            format!(" {} ", tab.label())
+        } else if w >= 76 || active {
+            format!(" {} ", tab.label().replace(' ', ""))
+        } else {
+            format!(" {} ", idx + 1)
+        };
         if active {
             left_spans.push(Span::styled(
-                format!(" {} ", tab.label()),
+                label,
                 Style::default()
                     .bg(th.accent_soft)
                     .fg(th.accent_ink)
                     .add_modifier(Modifier::BOLD),
             ));
         } else {
-            left_spans.push(Span::styled(
-                format!(" {} ", tab.label()),
-                Style::default().fg(th.muted),
-            ));
+            left_spans.push(Span::styled(label, Style::default().fg(th.muted)));
         }
-        left_spans.push(Span::raw(" "));
+        if w >= 118 {
+            left_spans.push(Span::raw(" "));
+        }
     }
     frame.render_widget(Paragraph::new(Line::from(left_spans)), cols[0]);
 
-    let right_line = Line::from(vec![
-        Span::styled("[C]", Style::default().fg(th.accent_ink)),
-        Span::styled("主题 ", Style::default().fg(th.subtle)),
-        Span::styled("[L]", Style::default().fg(th.accent_ink)),
-        Span::styled("待播 ", Style::default().fg(th.subtle)),
-        Span::styled("[?]", Style::default().fg(th.accent_ink)),
-        Span::styled("帮助 ", Style::default().fg(th.subtle)),
-        Span::styled("[q]", Style::default().fg(th.danger)),
-        Span::styled("退出", Style::default().fg(th.subtle)),
-    ]);
+    let right_line = if w >= 96 {
+        Line::from(vec![
+            Span::styled("[C]", Style::default().fg(th.accent_ink)),
+            Span::styled("主题 ", Style::default().fg(th.subtle)),
+            Span::styled("[L]", Style::default().fg(th.accent_ink)),
+            Span::styled("待播 ", Style::default().fg(th.subtle)),
+            Span::styled("[?]", Style::default().fg(th.accent_ink)),
+            Span::styled("帮助 ", Style::default().fg(th.subtle)),
+            Span::styled("[q]", Style::default().fg(th.danger)),
+            Span::styled("退出", Style::default().fg(th.subtle)),
+        ])
+    } else if w >= 76 {
+        Line::from(vec![
+            Span::styled("[?]", Style::default().fg(th.accent_ink)),
+            Span::styled("帮助 ", Style::default().fg(th.subtle)),
+            Span::styled("[q]", Style::default().fg(th.danger)),
+            Span::styled("退出", Style::default().fg(th.subtle)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("[?]", Style::default().fg(th.accent_ink)),
+            Span::raw(" "),
+            Span::styled("[q]", Style::default().fg(th.danger)),
+        ])
+    };
     frame.render_widget(
         Paragraph::new(right_line).alignment(Alignment::Right),
         cols[1],
@@ -127,15 +166,19 @@ fn draw_search<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     let th = app.theme();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(4), Constraint::Min(5)])
+        .constraints([Constraint::Length(4), Constraint::Min(4)])
         .split(area);
 
     let search_focused = app.input_mode == InputMode::SearchQuery;
     let kind_label = if app.search_is_songlist { "歌单" } else { "单曲" };
-    let prompt_title = format!(
-        "搜索 · / 输入 · Tab 换源 · t 切换[{kind_label}] · [/] 翻页 (第 {} 页 / 共 {} 条)",
-        app.search_page, app.search_total
-    );
+    let prompt_title = if area.width >= 76 {
+        format!(
+            "搜索 · / 输入 · Tab 换源 · t 切换[{kind_label}] · [/] 翻页 (第 {} 页 / 共 {} 条)",
+            app.search_page, app.search_total
+        )
+    } else {
+        format!("搜索 [{kind_label}] 第{}页 ({})", app.search_page, app.search_total)
+    };
     let block = th.panel_block(prompt_title, search_focused);
     let inner = block.inner(chunks[0]);
     frame.render_widget(block, chunks[0]);
@@ -145,7 +188,11 @@ fn draw_search<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(inner);
 
-    let mut pill_spans = vec![Span::styled(" 音源: ", Style::default().fg(th.subtle))];
+    let mut pill_spans = if area.width >= 60 {
+        vec![Span::styled(" 音源: ", Style::default().fg(th.subtle))]
+    } else {
+        vec![Span::raw(" ")]
+    };
     for (idx, src) in SEARCH_SOURCES.iter().enumerate() {
         let label = match src {
             Some(s) => s.short(),
@@ -165,9 +212,11 @@ fn draw_search<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
                 Style::default().fg(th.muted),
             ));
         }
-        pill_spans.push(Span::raw(" "));
+        if area.width >= 60 {
+            pill_spans.push(Span::raw(" "));
+        }
     }
-    pill_spans.push(Span::raw("  "));
+    pill_spans.push(Span::raw(" "));
     pill_spans.push(Span::styled(
         format!(" {kind_label} "),
         Style::default()
@@ -182,14 +231,14 @@ fn draw_search<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     } else {
         " 🔍 ".to_string()
     };
-    let query_text = if app.input_buf.is_empty() && !search_focused {
-        "按 / 输入关键词开始搜索...".to_string()
-    } else if search_focused {
+    let query_text = if search_focused {
         format!("{}▏", app.input_buf)
+    } else if app.search_query.is_empty() {
+        "按 / 输入关键词开始搜索...".to_string()
     } else {
-        app.input_buf.clone()
+        app.search_query.clone()
     };
-    let query_style = if app.input_buf.is_empty() && !search_focused {
+    let query_style = if !search_focused && app.search_query.is_empty() {
         Style::default().fg(th.subtle)
     } else {
         Style::default().fg(th.text)
@@ -252,7 +301,12 @@ fn draw_search_empty_or_history<B: Backend>(
                 Style::default().fg(th.subtle),
             )),
         ];
-        frame.render_widget(Paragraph::new(hint).alignment(Alignment::Center), inner);
+        frame.render_widget(
+            Paragraph::new(hint)
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true }),
+            inner,
+        );
         return;
     }
 
@@ -277,19 +331,34 @@ fn draw_search_empty_or_history<B: Backend>(
 
 fn draw_playlists<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     let th = app.theme();
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(26), Constraint::Percentage(74)])
-        .split(area);
+    let (left_area, right_area) = if area.width >= 72 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(26), Constraint::Percentage(74)])
+            .split(area);
+        (cols[0], cols[1])
+    } else {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
+            .split(area);
+        (rows[0], rows[1])
+    };
 
-    let left_block = th.panel_block("我的歌单 (c新建 r重命名 x删除)", !app.playlist_focus_right);
+    let name_max = left_area.width.saturating_sub(11) as usize;
+    let left_title = if left_area.width >= 30 {
+        "我的歌单 (c新建 r重命名 x删除)"
+    } else {
+        "我的歌单"
+    };
+    let left_block = th.panel_block(left_title, !app.playlist_focus_right);
     let items: Vec<ListItem> = app
         .playlists
         .iter()
         .map(|(pl, count)| {
             ListItem::new(Line::from(vec![
                 Span::styled(
-                    widgets::truncate_chars(&pl.name, 16),
+                    widgets::truncate_chars(&pl.name, name_max.max(6)),
                     Style::default().fg(th.text),
                 ),
                 Span::styled(format!(" ({count})"), Style::default().fg(th.subtle)),
@@ -301,7 +370,7 @@ fn draw_playlists<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         .highlight_style(th.selected_row_style(!app.playlist_focus_right))
         .highlight_symbol("▸ ");
     let mut state = ListState::default().with_selected(Some(app.playlist_idx));
-    frame.render_stateful_widget(list, cols[0], &mut state);
+    frame.render_stateful_widget(list, left_area, &mut state);
 
     let title = app
         .playlists
@@ -311,7 +380,7 @@ fn draw_playlists<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     draw_song_table(
         frame,
         app,
-        cols[1],
+        right_area,
         &title,
         &app.playlist_songs,
         app.playlist_song_idx,
@@ -321,11 +390,21 @@ fn draw_playlists<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
 
 fn draw_leaderboard<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     let th = app.theme();
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(26), Constraint::Percentage(74)])
-        .split(area);
+    let (left_area, right_area) = if area.width >= 72 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(26), Constraint::Percentage(74)])
+            .split(area);
+        (cols[0], cols[1])
+    } else {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
+            .split(area);
+        (rows[0], rows[1])
+    };
 
+    let name_max = left_area.width.saturating_sub(5) as usize;
     let left_title = if app.board_loading {
         format!("{} 排行榜 (Tab 换源)", widgets::spinner_frame(app.tick))
     } else {
@@ -334,14 +413,14 @@ fn draw_leaderboard<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     let items: Vec<ListItem> = app
         .boards
         .iter()
-        .map(|b| ListItem::new(widgets::truncate_chars(&b.name, 20)))
+        .map(|b| ListItem::new(widgets::truncate_chars(&b.name, name_max.max(8))))
         .collect();
     let list = List::new(items)
         .block(th.panel_block(left_title, !app.board_focus_right))
         .highlight_style(th.selected_row_style(!app.board_focus_right))
         .highlight_symbol("▸ ");
     let mut state = ListState::default().with_selected(Some(app.board_idx));
-    frame.render_stateful_widget(list, cols[0], &mut state);
+    frame.render_stateful_widget(list, left_area, &mut state);
 
     let right_title = app
         .boards
@@ -351,7 +430,7 @@ fn draw_leaderboard<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     draw_song_table(
         frame,
         app,
-        cols[1],
+        right_area,
         &right_title,
         &app.board_songs,
         app.board_song_idx,
@@ -390,7 +469,15 @@ fn draw_songlists<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     } else {
         "歌单广场 (Tab 换源 · Enter 打开)".to_string()
     };
-    draw_online_songlist_list(frame, app, &title, &app.songlists, app.songlist_idx, true, area);
+    draw_online_songlist_list(
+        frame,
+        app,
+        &title,
+        &app.songlists,
+        app.songlist_idx,
+        true,
+        area,
+    );
 }
 
 fn draw_online_songlist_list<B: Backend>(
@@ -403,6 +490,7 @@ fn draw_online_songlist_list<B: Backend>(
     area: Rect,
 ) {
     let th = app.theme();
+    let name_max = (area.width.saturating_sub(32) as usize).max(16);
     let items: Vec<ListItem> = lists
         .iter()
         .map(|sl| {
@@ -415,10 +503,8 @@ fn draw_online_songlist_list<B: Backend>(
                 ),
                 Span::raw(" "),
                 Span::styled(
-                    widgets::truncate_chars(&sl.name, 38),
-                    Style::default()
-                        .fg(th.text)
-                        .add_modifier(Modifier::BOLD),
+                    widgets::truncate_chars(&sl.name, name_max),
+                    Style::default().fg(th.text).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     format!("  by {} · ▶ {}", sl.author, sl.play_count),
@@ -444,11 +530,16 @@ fn draw_downloads<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         frame.render_widget(
             Paragraph::new("\n\n⬇ 暂无下载任务，在歌曲列表按 d 可加入下载队列")
                 .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true })
                 .style(Style::default().fg(th.subtle)),
             inner,
         );
         return;
     }
+
+    let inner_w = area.width.saturating_sub(4) as usize;
+    let name_max = (inner_w * 32 / 100).max(10);
+    let singer_max = (inner_w * 22 / 100).max(8);
 
     let rows: Vec<Row> = app
         .downloads
@@ -472,8 +563,8 @@ fn draw_downloads<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
             let row_bg = if i % 2 == 1 { th.row_alt } else { th.surface };
             Row::new(vec![
                 format!("{:>2}", i + 1),
-                widgets::truncate_chars(&task.music.name, 26),
-                widgets::truncate_chars(&task.music.singer, 18),
+                widgets::truncate_chars(&task.music.name, name_max),
+                widgets::truncate_chars(&task.music.singer, singer_max),
                 task.quality.as_str().to_string(),
                 format!("{pct:>3}%"),
                 task.status_text.clone(),
@@ -505,19 +596,40 @@ fn draw_downloads<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
 
 fn draw_lyrics<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     let th = app.theme();
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
-        .split(area);
+    let (left_area, right_area) = if area.width >= 76 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+            .split(area);
+        (cols[0], cols[1])
+    } else {
+        let top_h = if area.height >= 20 { 8 } else { 5 };
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(top_h), Constraint::Min(6)])
+            .split(area);
+        (rows[0], rows[1])
+    };
 
-    let left_rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(13), Constraint::Min(6)])
-        .split(cols[0]);
+    let (card_area, spec_area) = if left_area.height >= 18 {
+        let left_rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(12), Constraint::Min(5)])
+            .split(left_area);
+        (left_rows[0], Some(left_rows[1]))
+    } else if left_area.height >= 12 {
+        let left_rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(6), Constraint::Min(4)])
+            .split(left_area);
+        (left_rows[0], Some(left_rows[1]))
+    } else {
+        (left_area, None)
+    };
 
     let card_block = th.panel_block("正在播放", false);
-    let card_inner = card_block.inner(left_rows[0]);
-    frame.render_widget(card_block, left_rows[0]);
+    let card_inner = card_block.inner(card_area);
+    frame.render_widget(card_block, card_area);
     let current = app.state.player.current();
     let quality = app.state.settings.read().play_quality.as_str().to_uppercase();
     let (title, artist, album, badge) = match &current {
@@ -529,59 +641,120 @@ fn draw_lyrics<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         ),
         None => ("暂无播放", "选择一首歌曲开始聆听", "", String::new()),
     };
-    frame.render_widget(
-        VinylWidget {
-            tick: app.tick,
-            playing: app.state.player.is_playing(),
-            fx_enabled: app.fx.fx_enabled,
-            beat_flash: app.fx.beat_flash,
-            title,
-            artist,
-            album,
-            badge: &badge,
-            theme: th,
-        },
-        card_inner,
-    );
 
-    let spec_title = format!(
-        "音频频谱 · v {} · e 特效{}",
-        app.fx.viz_mode.label(),
-        if app.fx.fx_enabled { "开" } else { "关" }
-    );
-    let spec_block = th.panel_block(spec_title, false);
-    let spec_inner = spec_block.inner(left_rows[1]);
-    frame.render_widget(spec_block, left_rows[1]);
-    frame.render_widget(
-        SpectrumWidget {
-            bands: &app.spectrum,
-            peaks: &app.spectrum_peaks,
-            playing: app.state.player.is_playing(),
-            mode: app.fx.viz_mode,
-            tick: app.tick,
-            fx_enabled: app.fx.fx_enabled,
-            theme: th,
-        },
-        spec_inner,
-    );
+    if card_inner.height >= 9 && card_inner.width >= 26 {
+        frame.render_widget(
+            VinylWidget {
+                tick: app.tick,
+                playing: app.state.player.is_playing(),
+                fx_enabled: app.fx.fx_enabled,
+                beat_flash: app.fx.beat_flash,
+                bass_energy: app.fx.bass_energy,
+                treble_energy: app.fx.treble_energy,
+                title,
+                artist,
+                album,
+                badge: &badge,
+                theme: th,
+            },
+            card_inner,
+        );
+    } else {
+        let max_w = card_inner.width.saturating_sub(2) as usize;
+        let mut lines = vec![
+            Line::from(Span::styled(
+                widgets::marquee_text(
+                    title,
+                    max_w,
+                    app.tick,
+                    app.state.player.is_playing() && app.fx.fx_enabled,
+                ),
+                Style::default().fg(th.text).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                widgets::truncate_chars(artist, max_w),
+                Style::default().fg(th.accent_ink),
+            )),
+        ];
+        if !album.is_empty() && card_inner.height >= 3 {
+            lines.push(Line::from(Span::styled(
+                widgets::truncate_chars(album, max_w),
+                Style::default().fg(th.subtle),
+            )));
+        }
+        if !badge.is_empty() && card_inner.height >= 4 {
+            lines.push(Line::from(Span::styled(
+                format!(" {badge} "),
+                Style::default().bg(th.accent_soft).fg(th.accent_ink),
+            )));
+        }
+        frame.render_widget(
+            Paragraph::new(lines).alignment(Alignment::Center),
+            card_inner,
+        );
+    }
+
+    if let Some(spec_area) = spec_area {
+        let spec_title = format!(
+            "音频频谱 · v {} · e 特效{}",
+            app.fx.viz_mode.label(),
+            if app.fx.fx_enabled { "开" } else { "关" }
+        );
+        let spec_block = th.panel_block(spec_title, false);
+        let spec_inner = spec_block.inner(spec_area);
+        frame.render_widget(spec_block, spec_area);
+        frame.render_widget(
+            SpectrumWidget {
+                bands: &app.spectrum,
+                peaks: &app.spectrum_peaks,
+                fx: &app.fx,
+                playing: app.state.player.is_playing(),
+                tick: app.tick,
+                theme: th,
+            },
+            spec_inner,
+        );
+    }
 
     let offset = app.state.player.lyric_offset_ms();
     let trans_label = if app.show_translation { "开" } else { "关" };
-    let lyric_block = th.panel_block(
-        format!("同步歌词 (微调 {offset:+} ms · [ ] 微调 · 0 归零 · T 翻译:{trans_label})"),
-        true,
-    );
-    let lyric_inner = lyric_block.inner(cols[1]);
-    frame.render_widget(lyric_block, cols[1]);
+    let lyric_title = if right_area.width >= 56 {
+        format!("同步歌词 (微调 {offset:+} ms · [ ] 微调 · 0 归零 · T 翻译:{trans_label})")
+    } else {
+        format!("同步歌词 ({offset:+} ms)")
+    };
+    let lyric_block = th.panel_block(lyric_title, true);
+    let lyric_inner = lyric_block.inner(right_area);
+    frame.render_widget(lyric_block, right_area);
 
-    let lines = app.state.player.lyric_lines(false);
+    let prefer_lx = app.state.settings.read().is_play_lxlrc;
+    let lines = app.state.player.lyric_lines(prefer_lx);
+    let lyric_info = app.state.player.lyric();
+
     if lines.is_empty() {
-        frame.render_widget(
-            Paragraph::new("\n\n♪ 暂无歌词 ♪")
-                .alignment(Alignment::Center)
-                .style(Style::default().fg(th.subtle)),
-            lyric_inner,
-        );
+        let raw_lines: Vec<Line> = lyric_info
+            .lyric
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(lyric_inner.height as usize)
+            .map(|l| Line::from(Span::styled(l, Style::default().fg(th.text))))
+            .collect();
+        if raw_lines.is_empty() {
+            frame.render_widget(
+                Paragraph::new("\n\n♪ 暂无歌词 ♪")
+                    .alignment(Alignment::Center)
+                    .style(Style::default().fg(th.subtle)),
+                lyric_inner,
+            );
+        } else {
+            frame.render_widget(
+                Paragraph::new(raw_lines)
+                    .alignment(Alignment::Center)
+                    .wrap(Wrap { trim: false }),
+                lyric_inner,
+            );
+        }
         frame.render_widget(
             StarfieldWidget {
                 fx: &app.fx,
@@ -593,7 +766,6 @@ fn draw_lyrics<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         return;
     }
 
-    let lyric_info = app.state.player.lyric();
     let tlines: Vec<LyricLine> = if app.show_translation {
         lyric_info
             .tlyric
@@ -605,29 +777,37 @@ fn draw_lyrics<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     };
 
     let pos_ms = app.state.player.position_ms();
-    let active_idx = lines
-        .iter()
-        .rposition(|l| l.time_ms <= pos_ms)
-        .unwrap_or(0);
+    let active_idx = current_line(&lines, pos_ms);
 
     let visible_rows = lyric_inner.height as usize;
-    let half = visible_rows / 2;
-    let start = active_idx.saturating_sub(half);
+    let inner_cols = (lyric_inner.width as usize).max(1);
+    let active_rows = (lines[active_idx].text.width() + 4).div_ceil(inner_cols).max(1)
+        + usize::from(find_translation(&tlines, lines[active_idx].time_ms, offset).is_some_and(|t| !t.is_empty()));
+    let before_budget = visible_rows.saturating_sub(active_rows) / 2;
+    let mut start = active_idx;
+    let mut used_before = 0;
+    while start > 0 {
+        let h = lines[start - 1].text.width().div_ceil(inner_cols).max(1);
+        if used_before + h > before_budget {
+            break;
+        }
+        used_before += h;
+        start -= 1;
+    }
     let end = (start + visible_rows).min(lines.len());
 
     let mut rendered = Vec::with_capacity(end.saturating_sub(start) + 2);
     for (idx, line) in lines.iter().enumerate().take(end).skip(start) {
         if idx == active_idx {
-            rendered.push(Line::from(vec![
-                Span::styled("▶ ", Style::default().fg(th.accent)),
-                Span::styled(
-                    &line.text,
-                    Style::default()
-                        .fg(th.accent_ink)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" ◀", Style::default().fg(th.accent)),
-            ]));
+            rendered.push(karaoke_lyric_line(
+                line,
+                lines.get(idx + 1).map(|n| n.time_ms),
+                pos_ms,
+                app.tick,
+                app.fx.fx_enabled,
+                app.fx.beat_flash,
+                th,
+            ));
             if let Some(trans) = find_translation(&tlines, line.time_ms, offset) {
                 if !trans.is_empty() {
                     rendered.push(Line::from(Span::styled(
@@ -647,7 +827,9 @@ fn draw_lyrics<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     }
 
     frame.render_widget(
-        Paragraph::new(rendered).alignment(Alignment::Center),
+        Paragraph::new(rendered)
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: false }),
         lyric_inner,
     );
     frame.render_widget(
@@ -658,6 +840,75 @@ fn draw_lyrics<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         },
         lyric_inner,
     );
+}
+
+fn karaoke_lyric_line(
+    line: &LyricLine,
+    next_time_ms: Option<u64>,
+    pos_ms: u64,
+    tick: u64,
+    fx_enabled: bool,
+    beat_flash: f32,
+    th: &crate::theme::TuiTheme,
+) -> Line<'static> {
+    let ornament = if !fx_enabled {
+        "▶"
+    } else if beat_flash > 0.5 {
+        "★"
+    } else if (tick / 5) % 2 == 0 {
+        "✦"
+    } else {
+        "✧"
+    };
+    let ornament_right = if !fx_enabled { "◀" } else { ornament };
+
+    let mut spans = vec![Span::styled(
+        format!("{ornament} "),
+        Style::default().fg(th.accent),
+    )];
+
+    if fx_enabled && !line.text.is_empty() {
+        let ratio = if !line.words.is_empty() {
+            line_word_progress(line, pos_ms)
+        } else {
+            let span_ms = next_time_ms
+                .map(|t| t.saturating_sub(line.time_ms))
+                .filter(|&d| d > 0 && d < 20_000)
+                .unwrap_or(4_000);
+            (pos_ms.saturating_sub(line.time_ms) as f64 / span_ms as f64).clamp(0.0, 1.0)
+        };
+        let chars: Vec<char> = line.text.chars().collect();
+        let split = ((chars.len() as f64) * ratio).round() as usize;
+        let sung: String = chars[..split.min(chars.len())].iter().collect();
+        let rest: String = chars[split.min(chars.len())..].iter().collect();
+        if !sung.is_empty() {
+            spans.push(Span::styled(
+                sung,
+                Style::default()
+                    .fg(th.accent_ink)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if !rest.is_empty() {
+            spans.push(Span::styled(
+                rest,
+                Style::default().fg(th.text).add_modifier(Modifier::BOLD),
+            ));
+        }
+    } else {
+        spans.push(Span::styled(
+            line.text.clone(),
+            Style::default()
+                .fg(th.accent_ink)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    spans.push(Span::styled(
+        format!(" {ornament_right}"),
+        Style::default().fg(th.accent),
+    ));
+    Line::from(spans)
 }
 
 fn find_translation(tlines: &[LyricLine], time_ms: u64, offset_ms: i64) -> Option<&str> {
@@ -682,10 +933,7 @@ fn toggle_span(on: bool, th: &crate::theme::TuiTheme) -> Span<'static> {
                 .add_modifier(Modifier::BOLD),
         )
     } else {
-        Span::styled(
-            " ○ 关闭 ",
-            Style::default().bg(th.raised).fg(th.subtle),
-        )
+        Span::styled(" ○ 关闭 ", Style::default().bg(th.raised).fg(th.subtle))
     }
 }
 
@@ -830,6 +1078,20 @@ fn draw_song_table<B: Backend>(
         return;
     }
 
+    let show_album = area.width >= 68;
+    let inner_w = area.width.saturating_sub(24) as usize;
+    let title_max = if show_album {
+        (inner_w * 42 / 100).max(12)
+    } else {
+        (inner_w * 58 / 100).max(12)
+    };
+    let singer_max = if show_album {
+        (inner_w * 30 / 100).max(8)
+    } else {
+        (inner_w * 38 / 100).max(8)
+    };
+    let album_max = (inner_w * 26 / 100).max(8);
+
     let playing_id = app.state.player.current().map(|m| m.id.clone());
     let rows: Vec<Row> = songs
         .iter()
@@ -860,33 +1122,59 @@ fn draw_song_table<B: Backend>(
                 Cell::from(" ")
             };
 
-            Row::new(vec![
+            let mut cells = vec![
                 idx_cell,
                 fav_cell,
-                Cell::from(widgets::truncate_chars(&m.name, 28)).style(title_style),
-                Cell::from(widgets::truncate_chars(&m.singer, 20))
+                Cell::from(widgets::truncate_chars(&m.name, title_max)).style(title_style),
+                Cell::from(widgets::truncate_chars(&m.singer, singer_max))
                     .style(Style::default().fg(th.muted)),
-                Cell::from(widgets::truncate_chars(&m.album, 18))
-                    .style(Style::default().fg(th.subtle)),
+            ];
+            if show_album {
+                cells.push(
+                    Cell::from(widgets::truncate_chars(&m.album, album_max))
+                        .style(Style::default().fg(th.subtle)),
+                );
+            }
+            cells.push(
                 Cell::from(m.source.short()).style(Style::default().fg(th.source_color(m.source))),
-                Cell::from(m.interval_or()).style(Style::default().fg(th.subtle)),
-            ])
-            .style(Style::default().bg(row_bg))
+            );
+            cells.push(Cell::from(m.interval_or()).style(Style::default().fg(th.subtle)));
+
+            Row::new(cells).style(Style::default().bg(row_bg))
         })
         .collect();
 
+    let (header_cells, widths): (Vec<&str>, Vec<Constraint>) = if show_album {
+        (
+            vec!["#", " ", "歌曲", "歌手", "专辑", "来源", "时长"],
+            vec![
+                Constraint::Length(3),
+                Constraint::Length(2),
+                Constraint::Percentage(34),
+                Constraint::Percentage(24),
+                Constraint::Percentage(22),
+                Constraint::Length(6),
+                Constraint::Length(7),
+            ],
+        )
+    } else {
+        (
+            vec!["#", " ", "歌曲", "歌手", "来源", "时长"],
+            vec![
+                Constraint::Length(3),
+                Constraint::Length(2),
+                Constraint::Percentage(46),
+                Constraint::Percentage(32),
+                Constraint::Length(6),
+                Constraint::Length(7),
+            ],
+        )
+    };
+
     let table = Table::new(rows)
-        .widths(&[
-            Constraint::Length(3),
-            Constraint::Length(2),
-            Constraint::Percentage(34),
-            Constraint::Percentage(24),
-            Constraint::Percentage(22),
-            Constraint::Length(6),
-            Constraint::Length(7),
-        ])
+        .widths(&widths)
         .header(
-            Row::new(vec!["#", " ", "歌曲", "歌手", "专辑", "来源", "时长"])
+            Row::new(header_cells)
                 .style(Style::default().fg(th.accent_ink).add_modifier(Modifier::BOLD)),
         )
         .block(block)
@@ -922,9 +1210,16 @@ fn draw_playbar<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     let mode_label = app.state.player.mode().label();
     let quality_badge = app.state.settings.read().play_quality.as_str().to_uppercase();
 
+    let right_w = if inner.width >= 96 {
+        44
+    } else if inner.width >= 66 {
+        26
+    } else {
+        12
+    };
     let info_cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(20), Constraint::Length(44)])
+        .constraints([Constraint::Min(12), Constraint::Length(right_w)])
         .split(rows[0]);
 
     let track_label = match &cur {
@@ -950,29 +1245,41 @@ fn draw_playbar<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     );
 
     let source_badge = cur.as_ref().map(|m| m.source.short()).unwrap_or("无");
-    let mut right_spans = vec![
-        Span::styled(
+    let mut right_spans = Vec::new();
+    if inner.width >= 96 {
+        right_spans.push(Span::styled(
             format!(" {source_badge} · {quality_badge} "),
             Style::default()
                 .bg(th.accent_soft)
                 .fg(th.accent_ink)
                 .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(format!("[{mode_label}]"), Style::default().fg(th.muted)),
-        Span::raw(" "),
-        Span::styled(
-            format!("{mute_tag} {vol:>3}%"),
+        ));
+        right_spans.push(Span::raw(" "));
+        right_spans.push(Span::styled(
+            format!("[{mode_label}]"),
             Style::default().fg(th.muted),
-        ),
-        Span::raw(" "),
-    ];
-    right_spans.extend(widgets::mini_eq_spans(
-        &app.spectrum,
-        playing,
-        app.fx.fx_enabled,
-        th,
+        ));
+        right_spans.push(Span::raw(" "));
+    } else if inner.width >= 66 {
+        right_spans.push(Span::styled(
+            format!("[{mode_label}]"),
+            Style::default().fg(th.muted),
+        ));
+        right_spans.push(Span::raw(" "));
+    }
+    right_spans.push(Span::styled(
+        format!("{mute_tag} {vol:>3}%"),
+        Style::default().fg(th.muted),
     ));
+    if inner.width >= 76 {
+        right_spans.push(Span::raw(" "));
+        right_spans.extend(widgets::mini_eq_spans(
+            &app.spectrum,
+            playing,
+            app.fx.fx_enabled,
+            th,
+        ));
+    }
     frame.render_widget(
         Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right),
         info_cols[1],
@@ -982,7 +1289,7 @@ fn draw_playbar<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Length(7),
-            Constraint::Min(10),
+            Constraint::Min(8),
             Constraint::Length(7),
         ])
         .split(rows[1]);
@@ -1019,12 +1326,12 @@ fn draw_toast_pill<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         return;
     };
     let text = format!(" ✦ {toast} ");
-    let width = (text.chars().count() as u16 + 4)
-        .min(area.width.saturating_sub(4))
-        .max(18);
+    let width = (text.width() as u16 + 2)
+        .max(18)
+        .min(area.width.saturating_sub(4));
     let x = area.x + area.width.saturating_sub(width + 2);
     let y = area.y + 2;
-    if y + 3 > area.y + area.height {
+    if y + 3 > area.y + area.height || area.width < 22 {
         return;
     }
     let pill = Rect::new(x, y, width, 3);
@@ -1037,7 +1344,10 @@ fn draw_toast_pill<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     let inner = block.inner(pill);
     frame.render_widget(block, pill);
     frame.render_widget(
-        Paragraph::new(Span::styled(text, Style::default().fg(th.accent_ink))),
+        Paragraph::new(Span::styled(
+            widgets::truncate_chars(&text, inner.width as usize),
+            Style::default().fg(th.accent_ink),
+        )),
         inner,
     );
 }
@@ -1050,7 +1360,7 @@ fn draw_popup<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         } else {
             "重命名歌单"
         };
-        let popup_area = centered_rect(50, 22, area);
+        let popup_area = centered_rect(54, 28, area);
         frame.render_widget(Clear, popup_area);
         let block = th.modal_block(title);
         let inner = block.inner(popup_area);
@@ -1065,7 +1375,8 @@ fn draw_popup<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
                         .fg(th.accent_ink)
                         .add_modifier(Modifier::BOLD),
                 )),
-            ]),
+            ])
+            .wrap(Wrap { trim: false }),
             inner,
         );
         return;
@@ -1074,47 +1385,69 @@ fn draw_popup<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     match &app.popup {
         Popup::None => {}
         Popup::Help => {
-            let popup_area = centered_rect(64, 74, area);
+            let popup_area = centered_rect(76, 78, area);
             frame.render_widget(Clear, popup_area);
-            let block = th.modal_block("LX Music TUI 快捷键");
+            let block = th.modal_block("LX Music TUI 快捷键 (Esc / ? 关闭)");
             let inner = block.inner(popup_area);
             frame.render_widget(block, popup_area);
-            let lines = vec![
+            let global_lines = vec![
                 Line::from(Span::styled(
                     "全局控制",
                     Style::default()
                         .fg(th.accent_ink)
                         .add_modifier(Modifier::BOLD),
                 )),
-                Line::from("  1 - 7          切换页面 (搜索/歌单/榜单/广场/下载/歌词/设置)"),
+                Line::from("  1 - 7          切换页面"),
                 Line::from("  Space          播放 / 暂停"),
                 Line::from("  > / < (N / P)  下一首 / 上一首"),
                 Line::from("  ← / →          快退 / 快进 5 秒"),
                 Line::from("  + / -          音量增减"),
-                Line::from("  m / M          切换播放模式 / 静音"),
-                Line::from("  C              切换主题配色 (同步桌面端 7 套主题)"),
-                Line::from("  L              打开稍后播放队列"),
-                Line::from("  v / e          切换频谱模式 / 开关界面特效 (--no-fx)"),
+                Line::from("  m / M          播放模式 / 静音"),
+                Line::from("  C              切换主题配色"),
+                Line::from("  L              稍后播放队列"),
+                Line::from("  v / e          频谱模式 / 开关特效"),
                 Line::from("  /              快速搜索"),
                 Line::from("  q / Ctrl+C     退出程序"),
-                Line::from(""),
+            ];
+            let list_lines = vec![
                 Line::from(Span::styled(
-                    "列表与歌词操作",
+                    "列表 / 歌单 / 歌词 / 设置",
                     Style::default()
                         .fg(th.accent)
                         .add_modifier(Modifier::BOLD),
                 )),
                 Line::from("  j / k / ↑ / ↓  上下移动"),
-                Line::from("  Tab / h        切换分栏或音源"),
-                Line::from("  t              搜索页切换 单曲 / 歌单"),
-                Line::from("  Enter          播放歌曲 / 进入歌单"),
-                Line::from("  f / a / l / d  收藏 / 加歌单 / 稍后播 / 下载"),
-                Line::from("  [ / ] / 0 / T  歌词提前/延后 100ms / 归零 / 翻译开关"),
+                Line::from("  Tab / h / l    切换分栏或音源"),
+                Line::from("  t              搜索切换单曲/歌单"),
+                Line::from("  Enter          播放 / 进入 / 切换"),
+                Line::from("  f / a / l / d  收藏/加单/稍后/下载"),
+                Line::from("  c / r / x      新建/重命名/删除"),
+                Line::from("  [ / ] / 0      歌词微调 ±100ms/归零"),
+                Line::from("  T              开关翻译歌词"),
+                Line::from("  ← / → (设置页) 切换开关与选项"),
             ];
-            frame.render_widget(Paragraph::new(lines), inner);
+            if inner.width >= 68 {
+                let cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                    .split(inner);
+                frame.render_widget(
+                    Paragraph::new(global_lines).wrap(Wrap { trim: false }),
+                    cols[0],
+                );
+                frame.render_widget(
+                    Paragraph::new(list_lines).wrap(Wrap { trim: false }),
+                    cols[1],
+                );
+            } else {
+                let mut combined = global_lines;
+                combined.push(Line::from(""));
+                combined.extend(list_lines);
+                frame.render_widget(Paragraph::new(combined).wrap(Wrap { trim: false }), inner);
+            }
         }
         Popup::AddToPlaylist { music, selected } => {
-            let popup_area = centered_rect(50, 55, area);
+            let popup_area = centered_rect(54, 60, area);
             frame.render_widget(Clear, popup_area);
             let block = th.modal_block(format!("添加到歌单: {}", music.name));
             let items: Vec<ListItem> = app
@@ -1130,7 +1463,7 @@ fn draw_popup<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
             frame.render_stateful_widget(list, popup_area, &mut state);
         }
         Popup::LaterQueue { selected } => {
-            let popup_area = centered_rect(60, 60, area);
+            let popup_area = centered_rect(64, 64, area);
             frame.render_widget(Clear, popup_area);
             let queue = app.state.player.later_queue();
             let block = th.modal_block(format!("稍后播放队列 ({} 首 · x移除 · C清空)", queue.len()));
@@ -1149,20 +1482,13 @@ fn draw_popup<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let vert = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(area);
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(vert[1])[1]
+    let w = ((area.width as u32 * percent_x as u32) / 100)
+        .max(32)
+        .min(area.width as u32) as u16;
+    let h = ((area.height as u32 * percent_y as u32) / 100)
+        .max(8)
+        .min(area.height as u32) as u16;
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    Rect::new(x, y, w, h)
 }

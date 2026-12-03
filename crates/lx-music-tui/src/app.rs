@@ -117,6 +117,7 @@ pub struct App {
     pub tab: Tab,
     pub input_mode: InputMode,
     pub input_buf: String,
+    pub search_query: String,
     pub popup: Popup,
     pub tick: u64,
 
@@ -171,6 +172,8 @@ pub struct App {
     // Tab 7: Settings
     pub settings_idx: usize,
     pub user_apis: Vec<UserApiInfo>,
+
+    pub lyric_fetched_for: Option<String>,
 }
 
 impl App {
@@ -186,6 +189,7 @@ impl App {
             tab: Tab::Playlists,
             input_mode: InputMode::Normal,
             input_buf: String::new(),
+            search_query: String::new(),
             popup: Popup::None,
             tick: 0,
             spectrum: [0.0; 16],
@@ -227,12 +231,45 @@ impl App {
             download_idx: 0,
             settings_idx: 0,
             user_apis: Vec::new(),
+            lyric_fetched_for: None,
         };
         app.refresh_library();
         app.refresh_downloads();
         app.refresh_history();
         app.refresh_user_apis();
+        app.ensure_current_lyric_loaded();
         app
+    }
+
+    pub fn ensure_current_lyric_loaded(&mut self) {
+        let Some(music) = self.state.player.current() else {
+            return;
+        };
+        if !self.state.player.lyric().lyric.is_empty() {
+            self.lyric_fetched_for = Some(music.id.clone());
+            return;
+        }
+        // Active playback/loading already fetches lyrics inside Player::load_at_locked.
+        if self.state.player.is_playing()
+            || self.state.player.is_loaded()
+            || self.state.player.is_loading()
+        {
+            return;
+        }
+        if self.lyric_fetched_for.as_deref() == Some(music.id.as_str()) {
+            return;
+        }
+        self.lyric_fetched_for = Some(music.id.clone());
+        let player = self.state.player.clone();
+        let sources = self.state.sources.clone();
+        let music_owned = (*music).clone();
+        worker::spawn_work(move || {
+            if let Ok(lyric) = sources.lyric(&music_owned) {
+                if !lyric.lyric.is_empty() {
+                    player.apply_lyric_if_current(&music_owned.id, lyric);
+                }
+            }
+        });
     }
 
     pub fn theme(&self) -> &'static TuiTheme {
@@ -240,9 +277,13 @@ impl App {
         theme::by_id(&id)
     }
 
-    pub fn cycle_theme(&mut self) {
+    pub fn cycle_theme(&mut self, forward: bool) {
         let cur = self.state.settings.read().theme_id.clone();
-        let next = theme::next_theme_id(&cur);
+        let next = if forward {
+            theme::next_theme_id(&cur)
+        } else {
+            theme::prev_theme_id(&cur)
+        };
         self.state.update_settings(|s| s.theme_id = next.id.to_string());
         self.show_toast(format!("主题已切换: {}", next.name));
     }
@@ -294,8 +335,14 @@ impl App {
     }
 
     pub fn on_player_event(&mut self, ev: PlayerEvent) {
-        if matches!(ev, PlayerEvent::LoadFailed) {
-            self.show_toast("播放加载失败，请检查音源或网络");
+        match ev {
+            PlayerEvent::LoadFailed => {
+                self.show_toast("播放加载失败，请检查音源或网络");
+            }
+            PlayerEvent::TrackChange(_) => {
+                self.ensure_current_lyric_loaded();
+            }
+            _ => {}
         }
     }
 
@@ -430,6 +477,10 @@ impl App {
 
     pub fn refresh_user_apis(&mut self) {
         self.user_apis = self.state.sources.user_apis().unwrap_or_default();
+        let total = 10 + self.user_apis.len();
+        if self.settings_idx >= total {
+            self.settings_idx = total.saturating_sub(1);
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
@@ -505,9 +556,10 @@ impl App {
                 self.show_toast(format!("频谱模式: {}", self.fx.viz_mode.label()));
             }
             KeyCode::Char('e') => self.toggle_fx(),
-            KeyCode::Char('C') => self.cycle_theme(),
+            KeyCode::Char('C') => self.cycle_theme(true),
             KeyCode::Char('/') => {
                 self.tab = Tab::Search;
+                self.input_buf = self.search_query.clone();
                 self.input_mode = InputMode::SearchQuery;
             }
             _ => self.handle_tab_key(key),
@@ -537,6 +589,7 @@ impl App {
                 self.input_mode = InputMode::Normal;
                 match mode {
                     InputMode::SearchQuery => {
+                        self.search_query = text.clone();
                         if !text.is_empty() {
                             self.search_page = 1;
                             self.run_search(text);
@@ -544,7 +597,7 @@ impl App {
                     }
                     InputMode::CreatePlaylist => {
                         if !text.is_empty() {
-                            let id = format!("user_{}", uuid_like_id());
+                            let id = format!("user_{}_{}", uuid_like_id(), self.playlists.len());
                             let pos = self.playlists.len() as i64;
                             let pl = Playlist {
                                 id,
@@ -638,6 +691,7 @@ impl App {
                     KeyCode::Char('x') | KeyCode::Delete => {
                         if let Some(song) = queue.get(*selected) {
                             self.state.player.remove_later(&song.id);
+                            *selected = (*selected).min(len.saturating_sub(2));
                             self.show_toast("已从稍后播放移除");
                         }
                     }
@@ -714,6 +768,7 @@ impl App {
                 }
                 KeyCode::Enter => {
                     if let Some(kw) = self.search_history.get(self.search_history_idx).cloned() {
+                        self.search_query = kw.clone();
                         self.input_buf = kw.clone();
                         self.search_page = 1;
                         self.run_search(kw);
@@ -733,17 +788,22 @@ impl App {
         match key.code {
             KeyCode::Tab => {
                 self.search_source_idx = (self.search_source_idx + 1) % SEARCH_SOURCES.len();
-                if !self.input_buf.trim().is_empty() {
+                if !self.search_query.trim().is_empty() {
                     self.search_page = 1;
-                    self.run_search(self.input_buf.trim().to_string());
+                    self.run_search(self.search_query.trim().to_string());
                 }
             }
             KeyCode::Char('t') => {
                 self.search_is_songlist = !self.search_is_songlist;
                 self.search_selected = 0;
-                if !self.input_buf.trim().is_empty() {
+                self.search_total = if self.search_is_songlist {
+                    self.search_songlists.len() as u32
+                } else {
+                    self.search_results.len() as u32
+                };
+                if !self.search_query.trim().is_empty() {
                     self.search_page = 1;
-                    self.run_search(self.input_buf.trim().to_string());
+                    self.run_search(self.search_query.trim().to_string());
                 }
             }
             KeyCode::Down | KeyCode::Char('j') if len > 0 => {
@@ -752,15 +812,15 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') if len > 0 => {
                 self.search_selected = (self.search_selected + len - 1) % len;
             }
-            KeyCode::Char(']') | KeyCode::PageDown if !self.input_buf.trim().is_empty() => {
+            KeyCode::Char(']') | KeyCode::PageDown if !self.search_query.trim().is_empty() => {
                 self.search_page += 1;
-                self.run_search(self.input_buf.trim().to_string());
+                self.run_search(self.search_query.trim().to_string());
             }
             KeyCode::Char('[') | KeyCode::PageUp
-                if self.search_page > 1 && !self.input_buf.trim().is_empty() =>
+                if self.search_page > 1 && !self.search_query.trim().is_empty() =>
             {
                 self.search_page -= 1;
-                self.run_search(self.input_buf.trim().to_string());
+                self.run_search(self.search_query.trim().to_string());
             }
             KeyCode::Enter => {
                 if self.search_is_songlist {
@@ -784,13 +844,11 @@ impl App {
 
     fn handle_playlist_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Tab | KeyCode::Char('h') | KeyCode::Char('l')
-                if !self.playlists.is_empty() && key.code != KeyCode::Char('l') =>
-            {
+            KeyCode::Tab | KeyCode::Char('h') if !self.playlists.is_empty() => {
                 self.playlist_focus_right = !self.playlist_focus_right;
             }
-            KeyCode::Char('h') if !self.playlists.is_empty() => {
-                self.playlist_focus_right = false;
+            KeyCode::Char('l') if !self.playlist_focus_right && !self.playlists.is_empty() => {
+                self.playlist_focus_right = true;
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 if self.playlist_focus_right {
@@ -903,6 +961,7 @@ impl App {
                 self.fetch_boards();
             }
             KeyCode::Char('h') => self.board_focus_right = !self.board_focus_right,
+            KeyCode::Char('l') if !self.board_focus_right => self.board_focus_right = true,
             KeyCode::Down | KeyCode::Char('j') => {
                 if self.board_focus_right {
                     let len = self.board_songs.len();
@@ -1073,8 +1132,11 @@ impl App {
             KeyCode::Char(']') => self.adjust_lyric_offset(Some(100)),
             KeyCode::Char('0') => self.adjust_lyric_offset(None),
             KeyCode::Char('T') => {
-                self.show_translation = !self.show_translation;
-                self.show_toast(if self.show_translation {
+                let next = !self.show_translation;
+                self.show_translation = next;
+                self.state
+                    .update_settings(|s| s.is_show_lyric_translation = next);
+                self.show_toast(if next {
                     "已开启翻译歌词"
                 } else {
                     "已隐藏翻译歌词"
@@ -1093,25 +1155,46 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') if total_items > 0 => {
                 self.settings_idx = (self.settings_idx + total_items - 1) % total_items;
             }
-            KeyCode::Enter | KeyCode::Right | KeyCode::Left => match self.settings_idx {
-                0 => self.cycle_theme(),
-                1 => self.toggle_fx(),
-                2 => {
-                    self.fx.viz_mode = self.fx.viz_mode.next();
-                    self.show_toast(format!("频谱模式: {}", self.fx.viz_mode.label()));
-                }
-                3 => {
-                    let cur = self.state.settings.read().play_quality;
-                    let idx = QUALITIES.iter().position(|q| *q == cur).unwrap_or(0);
-                    let next = QUALITIES[(idx + 1) % QUALITIES.len()];
-                    self.state.update_settings(|s| s.play_quality = next);
-                    self.show_toast(format!("默认音质: {}", next.as_str()));
-                }
-                4 => {
-                    let mode = self.state.player.cycle_mode();
-                    self.state.persist();
-                    self.show_toast(format!("播放模式: {}", mode.label()));
-                }
+            KeyCode::Enter | KeyCode::Right | KeyCode::Left => {
+                let forward = key.code != KeyCode::Left;
+                match self.settings_idx {
+                    0 => self.cycle_theme(forward),
+                    1 => self.toggle_fx(),
+                    2 => {
+                        self.fx.viz_mode = if forward {
+                            self.fx.viz_mode.next()
+                        } else {
+                            self.fx.viz_mode.prev()
+                        };
+                        self.show_toast(format!("频谱模式: {}", self.fx.viz_mode.label()));
+                    }
+                    3 => {
+                        let cur = self.state.settings.read().play_quality;
+                        let idx = QUALITIES.iter().position(|q| *q == cur).unwrap_or(0);
+                        let next_idx = if forward {
+                            (idx + 1) % QUALITIES.len()
+                        } else {
+                            (idx + QUALITIES.len() - 1) % QUALITIES.len()
+                        };
+                        let next = QUALITIES[next_idx];
+                        self.state.update_settings(|s| s.play_quality = next);
+                        self.show_toast(format!("默认音质: {}", next.as_str()));
+                    }
+                    4 => {
+                        let mode = if forward {
+                            self.state.player.cycle_mode()
+                        } else {
+                            // Step backward by cycling 4 times over 5-variant PlayMode.
+                            let mut cur = self.state.player.mode();
+                            for _ in 0..4 {
+                                cur = cur.next();
+                            }
+                            self.state.player.set_mode(cur);
+                            cur
+                        };
+                        self.state.persist();
+                        self.show_toast(format!("播放模式: {}", mode.label()));
+                    }
                 5 => {
                     let next = !self.state.settings.read().is_save_play_time;
                     self.state.update_settings(|s| s.is_save_play_time = next);
@@ -1166,7 +1249,8 @@ impl App {
                         });
                     }
                 }
-            },
+            }
+            }
             _ => {}
         }
     }

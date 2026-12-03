@@ -317,12 +317,17 @@ impl SourceHub {
             }
         }
         if let Some(path) = &music.file_path {
-            let lrc = std::path::Path::new(path).with_extension("lrc");
+            let audio_path = std::path::Path::new(path);
+            let lrc = audio_path.with_extension("lrc");
             if let Ok(raw) = read_local_lyric(&lrc) {
                 let info = LyricInfo {
                     lyric: raw,
                     ..LyricInfo::default()
                 };
+                self.db.save_lyric(&music.id, &info).ok();
+                return Ok(info);
+            }
+            if let Some(info) = read_embedded_lyric(audio_path) {
                 self.db.save_lyric(&music.id, &info).ok();
                 return Ok(info);
             }
@@ -445,6 +450,39 @@ impl SourceHub {
         }
         Ok(api)
     }
+}
+
+fn read_embedded_lyric(path: &std::path::Path) -> Option<LyricInfo> {
+    use lofty::prelude::{ItemKey, TaggedFileExt};
+    let tagged = lofty::read_from_path(path).ok()?;
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
+    let mut info = LyricInfo::default();
+    for item in tag.items() {
+        match item.key() {
+            ItemKey::Lyrics => {
+                if let Some(text) = item.value().text() {
+                    if info.lyric.is_empty() && !text.trim().is_empty() {
+                        info.lyric = text.to_string();
+                    }
+                }
+            }
+            ItemKey::Comment => {
+                if let Some(text) = item.value().text() {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    match item.description().to_ascii_lowercase().as_str() {
+                        "translation" | "tlyric" => info.tlyric = Some(text.to_string()),
+                        "roma" | "rlyric" => info.rlyric = Some(text.to_string()),
+                        "lxlyric" => info.lxlyric = Some(text.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (!info.lyric.is_empty()).then_some(info)
 }
 
 fn read_local_lyric(path: &std::path::Path) -> anyhow::Result<String> {

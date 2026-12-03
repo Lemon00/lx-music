@@ -187,6 +187,14 @@ pub fn next_theme_id(current: &str) -> &'static TuiTheme {
     &TUI_THEMES[(idx + 1) % TUI_THEMES.len()]
 }
 
+pub fn prev_theme_id(current: &str) -> &'static TuiTheme {
+    let idx = TUI_THEMES
+        .iter()
+        .position(|t| t.id == current)
+        .unwrap_or(0);
+    &TUI_THEMES[(idx + TUI_THEMES.len() - 1) % TUI_THEMES.len()]
+}
+
 impl TuiTheme {
     pub fn panel_block<'a>(&self, title: impl Into<String>, focused: bool) -> Block<'a> {
         let border_color = if focused { self.accent } else { self.border };
@@ -256,5 +264,37 @@ impl TuiTheme {
         } else {
             self.subtle
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn theme_ids_are_unique_and_cycle_round_trip() {
+        let ids: HashSet<&str> = TUI_THEMES.iter().map(|t| t.id).collect();
+        assert_eq!(ids.len(), TUI_THEMES.len());
+        assert_eq!(TUI_THEMES.len(), 7);
+
+        // Fallback on unknown id
+        assert_eq!(by_id("nonexistent").id, TUI_THEMES[0].id);
+
+        // Next and prev round-trip across all themes
+        let mut cur = TUI_THEMES[0].id;
+        for _ in 0..TUI_THEMES.len() {
+            cur = next_theme_id(cur).id;
+        }
+        assert_eq!(cur, TUI_THEMES[0].id);
+
+        for _ in 0..TUI_THEMES.len() {
+            cur = prev_theme_id(cur).id;
+        }
+        assert_eq!(cur, TUI_THEMES[0].id);
+        assert_eq!(
+            prev_theme_id(next_theme_id("midnight_blue").id).id,
+            "midnight_blue"
+        );
     }
 }

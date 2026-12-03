@@ -2274,6 +2274,7 @@ dependencies = [
  "lx-music-core",
  "parking_lot",
  "ratatui",
+ "unicode-width",
 ]
 
 [[package]]

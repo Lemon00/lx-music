@@ -305,6 +305,10 @@ impl Player {
         self.loaded.load(Ordering::Relaxed)
     }
 
+    pub fn is_loading(&self) -> bool {
+        self.loading.load(Ordering::Relaxed)
+    }
+
     pub fn mode(&self) -> PlayMode {
         *self.mode.lock()
     }

@@ -87,10 +87,14 @@ fn main() -> anyhow::Result<()> {
 
         select! {
             recv(term_rx) -> ev => {
-                if let Ok(Event::Key(key)) = ev {
-                    if key.kind == crossterm::event::KeyEventKind::Press {
+                match ev {
+                    Ok(Event::Key(key)) if key.kind == crossterm::event::KeyEventKind::Press => {
                         app.handle_key(key);
                     }
+                    Ok(Event::Resize(_, _)) => {
+                        let _ = terminal.autoresize();
+                    }
+                    _ => {}
                 }
             }
             recv(player_rx) -> ev => {
