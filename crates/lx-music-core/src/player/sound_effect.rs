@@ -39,8 +39,10 @@ pub struct SharedFx {
     pub reverb_enable: AtomicBool,
     wet_bits: AtomicU32,
     pub ir: Mutex<Vec<f32>>,
-    /// Desktop-lyric spectrum bars; when false the EQ tap skips per-sample work.
+    /// Persisted desktop visualization preference.
     pub viz_enable: AtomicBool,
+    /// Runtime demand from a frontend, independent of the desktop preference.
+    pub(crate) frontend_viz_enable: AtomicBool,
 }
 
 impl Default for SharedFx {
@@ -53,6 +55,7 @@ impl Default for SharedFx {
             wet_bits: AtomicU32::new(0.35f32.to_bits()),
             ir: Mutex::new(Vec::new()),
             viz_enable: AtomicBool::new(false),
+            frontend_viz_enable: AtomicBool::new(false),
         }
     }
 }
@@ -82,11 +85,14 @@ impl SharedFx {
             .store(s.audio_visualization, Ordering::Relaxed);
     }
 
-    /// True when the decoder needs the EQ/reverb/spectrum wrapper.
+    /// True when the decoder needs the EQ/reverb wrapper.
+    /// Spectrum sampling is attached separately so toggling it never seeks.
     pub fn needs_chain(&self) -> bool {
-        self.eq_enable.load(Ordering::Relaxed)
-            || self.reverb_enable.load(Ordering::Relaxed)
-            || self.viz_enable.load(Ordering::Relaxed)
+        self.eq_enable.load(Ordering::Relaxed) || self.reverb_enable.load(Ordering::Relaxed)
+    }
+
+    fn visualization_enabled(&self) -> bool {
+        self.viz_enable.load(Ordering::Relaxed) || self.frontend_viz_enable.load(Ordering::Relaxed)
     }
 }
 
@@ -115,6 +121,79 @@ pub fn apply_pitch_to_player(player: &crate::player::Player, settings: &Settings
 
 pub fn bands_for_preset(name: &str) -> Option<[f32; 10]> {
     PRESETS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
+}
+
+/// A pass-through audio tap that can be enabled without rebuilding the decoder.
+/// Keep it attached even when disabled, including for non-seekable sources.
+pub struct SpectrumSource<S> {
+    input: S,
+    fx: Arc<SharedFx>,
+    spectrum: Arc<Mutex<[f32; 16]>>,
+    spec_acc: [f32; 16],
+    spec_n: u32,
+}
+
+impl<S> SpectrumSource<S> {
+    pub fn new(input: S, fx: Arc<SharedFx>, spectrum: Arc<Mutex<[f32; 16]>>) -> Self {
+        Self {
+            input,
+            fx,
+            spectrum,
+            spec_acc: [0.0; 16],
+            spec_n: 0,
+        }
+    }
+}
+
+impl<S: Iterator<Item = f32>> Iterator for SpectrumSource<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let sample = self.input.next()?;
+        if self.fx.visualization_enabled() {
+            // Fold absolute samples into 16 rotating bins.
+            let bin = (self.spec_n as usize) % 16;
+            self.spec_acc[bin] = self.spec_acc[bin] * 0.92 + sample.abs() * 0.08;
+            self.spec_n = self.spec_n.wrapping_add(1);
+            if self.spec_n % 512 == 0 {
+                let mut bars = [0.0f32; 16];
+                for (i, v) in self.spec_acc.iter().enumerate() {
+                    bars[i] = (*v * 4.0).clamp(0.0, 1.0);
+                }
+                *self.spectrum.lock() = bars;
+            }
+        } else if self.spec_n != 0 {
+            self.spec_acc = [0.0; 16];
+            self.spec_n = 0;
+        }
+        Some(sample)
+    }
+}
+
+impl<S: RodioSource<Item = f32>> RodioSource for SpectrumSource<S> {
+    fn current_frame_len(&self) -> Option<usize> {
+        self.input.current_frame_len()
+    }
+
+    fn channels(&self) -> u16 {
+        self.input.channels()
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.input.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.input.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.input.try_seek(pos)?;
+        self.spec_acc = [0.0; 16];
+        self.spec_n = 0;
+        *self.spectrum.lock() = [0.0; 16];
+        Ok(())
+    }
 }
 
 // --- Peaking biquad (Audio EQ Cookbook) ------------------------------------
@@ -178,16 +257,13 @@ pub struct EqSource<S> {
     channel: usize,
     sample_rate: u32,
     last_gen: u64,
-    spectrum: Arc<Mutex<[f32; 16]>>,
-    spec_acc: [f32; 16],
-    spec_n: u32,
 }
 
 impl<S> EqSource<S>
 where
     S: RodioSource<Item = f32>,
 {
-    pub fn new(input: S, fx: Arc<SharedFx>, spectrum: Arc<Mutex<[f32; 16]>>) -> Self {
+    pub fn new(input: S, fx: Arc<SharedFx>) -> Self {
         let sample_rate = input.sample_rate();
         let bands_guard = fx.bands.lock();
         let bands = *bands_guard;
@@ -201,9 +277,6 @@ where
             filters,
             channel: 0,
             sample_rate,
-            spectrum,
-            spec_acc: [0.0; 16],
-            spec_n: 0,
         }
     }
 
@@ -255,19 +328,6 @@ where
         } else {
             x
         };
-        if self.fx.viz_enable.load(Ordering::Relaxed) {
-            // Spectrum: fold absolute sample into 16 rotating bins.
-            let bin = (self.spec_n as usize) % 16;
-            self.spec_acc[bin] = self.spec_acc[bin] * 0.92 + y.abs() * 0.08;
-            self.spec_n = self.spec_n.wrapping_add(1);
-            if self.spec_n % 512 == 0 {
-                let mut bars = [0.0f32; 16];
-                for (i, v) in self.spec_acc.iter().enumerate() {
-                    bars[i] = (*v * 4.0).clamp(0.0, 1.0);
-                }
-                *self.spectrum.lock() = bars;
-            }
-        }
         self.channel = (self.channel + 1) % self.filters.len();
         Some(y)
     }
@@ -473,18 +533,94 @@ pub fn apply_fx<S>(
     input: S,
     fx: Arc<SharedFx>,
     spectrum: Arc<Mutex<[f32; 16]>>,
-) -> ReverbSource<EqSource<S>>
+) -> ReverbSource<SpectrumSource<EqSource<S>>>
 where
     S: RodioSource<Item = f32>,
 {
-    let eq = EqSource::new(input, fx.clone(), spectrum);
-    ReverbSource::new(eq, fx)
+    let eq = EqSource::new(input, fx.clone());
+    let tap = SpectrumSource::new(eq, fx.clone(), spectrum);
+    ReverbSource::new(tap, fx)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rodio::buffer::SamplesBuffer;
+
+    #[test]
+    fn spectrum_can_be_enabled_on_an_existing_non_seekable_source() {
+        struct NonSeekable;
+        impl Iterator for NonSeekable {
+            type Item = f32;
+            fn next(&mut self) -> Option<f32> {
+                Some(0.125)
+            }
+        }
+        impl RodioSource for NonSeekable {
+            fn current_frame_len(&self) -> Option<usize> {
+                None
+            }
+            fn channels(&self) -> u16 {
+                2
+            }
+            fn sample_rate(&self) -> u32 {
+                8000
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+            // Use Source's default unsupported seek, as the FLAC decoder does.
+        }
+        let fx = Arc::new(SharedFx::default());
+        let spectrum = Arc::new(Mutex::new([0.0; 16]));
+        let mut source = SpectrumSource::new(NonSeekable, fx.clone(), spectrum.clone());
+        assert!(source.try_seek(Duration::ZERO).is_err());
+        for _ in 0..2048 {
+            source.next().unwrap();
+        }
+        assert_eq!(*spectrum.lock(), [0.0; 16]);
+        fx.frontend_viz_enable.store(true, Ordering::Relaxed);
+        for _ in 0..2048 {
+            source.next().unwrap();
+        }
+        assert!(spectrum.lock().iter().all(|bar| *bar > 0.0));
+        fx.frontend_viz_enable.store(false, Ordering::Relaxed);
+        *spectrum.lock() = [0.0; 16];
+        for _ in 0..2048 {
+            source.next().unwrap();
+        }
+        assert_eq!(*spectrum.lock(), [0.0; 16]);
+    }
+
+    #[test]
+    fn spectrum_tap_resets_on_seek_and_samples_with_eq_enabled() {
+        let fx = Arc::new(SharedFx::default());
+        fx.apply_settings(&Settings {
+            audio_visualization: true,
+            sound_effect_eq_enable: true,
+            ..Settings::default()
+        });
+        let spectrum = Arc::new(Mutex::new([0.0; 16]));
+        let make = || {
+            apply_fx(
+                SamplesBuffer::new(2, 8000, vec![0.125f32; 8000]),
+                fx.clone(),
+                spectrum.clone(),
+            )
+        };
+        let mut source = make();
+        for _ in 0..2048 {
+            assert!((source.next().unwrap() - 0.125).abs() < 1e-6);
+        }
+        assert!(spectrum.lock().iter().all(|bar| *bar > 0.0));
+        source.try_seek(Duration::ZERO).unwrap();
+        assert_eq!(*spectrum.lock(), [0.0; 16]);
+        assert_eq!(source.total_duration(), Some(Duration::from_millis(500)));
+        source.by_ref().take(512).for_each(drop);
+        let after_seek = *spectrum.lock();
+        make().take(512).for_each(drop);
+        assert_eq!(*spectrum.lock(), after_seek);
+    }
 
     #[test]
     fn invalid_effect_parameters_never_produce_nonfinite_samples() {

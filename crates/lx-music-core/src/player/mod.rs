@@ -367,7 +367,14 @@ impl Player {
         crate::player::sound_effect::apply_pitch_to_player(self, settings);
     }
 
-    /// Returns 16 normalized bars (0..1) for the desktop lyric visualizer.
+    /// Enable spectrum sampling for the current frontend without changing settings.
+    pub fn set_visualization_enabled(&self, enabled: bool) {
+        self.fx
+            .frontend_viz_enable
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns 16 normalized bars (0..1) for frontend visualizers.
     pub fn spectrum(&self) -> [f32; 16] {
         *self.spectrum.lock()
     }
@@ -1270,6 +1277,69 @@ mod tests {
             duration_ms: 120_000,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn frontend_visualization_toggles_live_without_restarting_or_changing_desktop_settings() {
+        let db = TestDb::new();
+        let player = player(&db);
+        let (tx, rx) = std::sync::mpsc::channel();
+        *player.audio.lock() = Some(tx);
+        assert!(!player.fx.needs_chain());
+        let input = rodio::buffer::SamplesBuffer::new(2, 8000, vec![0.125f32; 12_288]);
+        let mut output =
+            sound_effect::SpectrumSource::new(input, player.fx.clone(), player.spectrum.clone());
+        let mut consume = || {
+            for _ in 0..2048 {
+                assert_eq!(output.next(), Some(0.125), "sampling must preserve PCM");
+            }
+        };
+        consume();
+        assert_eq!(player.spectrum(), [0.0; 16]);
+
+        player.set_visualization_enabled(true);
+        player.set_visualization_enabled(true);
+        assert!(
+            rx.try_recv().is_err(),
+            "visualization toggles must not restart playback"
+        );
+        assert!(!player.fx.needs_chain());
+        assert!(!player.settings.read().audio_visualization);
+        // Applying ordinary settings must not turn off TUI sampling.
+        player.fx.apply_settings(&Settings::default());
+        consume();
+        assert!(player.spectrum().iter().all(|bar| *bar > 0.0));
+        let before = player.spectrum();
+        player.tick_spectrum();
+        assert!(player
+            .spectrum()
+            .iter()
+            .zip(before)
+            .all(|(bar, old)| *bar < old));
+
+        player.set_visualization_enabled(false);
+        assert!(rx.try_recv().is_err());
+        assert!(!player.fx.needs_chain());
+        *player.spectrum.lock() = [0.0; 16];
+        consume();
+        assert_eq!(player.spectrum(), [0.0; 16]);
+
+        player.set_visualization_enabled(true);
+        consume();
+        assert!(player.spectrum().iter().all(|bar| *bar > 0.0));
+        *player.spectrum.lock() = [0.0; 16];
+        player.fx.apply_settings(&Settings {
+            audio_visualization: true,
+            ..Settings::default()
+        });
+        player.set_visualization_enabled(false);
+        consume();
+        assert!(
+            player.spectrum().iter().all(|bar| *bar > 0.0),
+            "desktop visualization must keep sampling"
+        );
+        assert!(rx.try_recv().is_err());
+        player.shutdown();
     }
 
     #[test]

@@ -1,4 +1,8 @@
 //! Headless backend core: application services, playback, sources, storage, and background services.
+
+/// Shared application version, resolved from the release tag at build time.
+pub const VERSION: &str = env!("LX_MUSIC_VERSION");
+
 pub mod application;
 pub mod core;
 pub mod player;

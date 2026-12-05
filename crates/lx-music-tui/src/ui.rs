@@ -1,5 +1,5 @@
 use crate::app::{App, InputMode, Popup, Tab, SEARCH_SOURCES};
-use crate::widgets::{self, SpectrumWidget, StarfieldWidget, VinylWidget};
+use crate::widgets::{self, LyricEffectsWidget, SpectrumWidget, VinylWidget};
 use lx_music_core::{
     core::models::{
         format_interval, DownloadStatus, LyricLine, MusicInfo, OnlineSongList, LIST_LOVE,
@@ -583,8 +583,11 @@ fn draw_downloads<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
             Constraint::Min(14),
         ])
         .header(
-            Row::new(vec!["#", "歌曲", "歌手", "音质", "进度", "状态"])
-                .style(Style::default().fg(th.accent_ink).add_modifier(Modifier::BOLD)),
+            Row::new(vec!["#", "歌曲", "歌手", "音质", "进度", "状态"]).style(
+                Style::default()
+                    .fg(th.accent_ink)
+                    .add_modifier(Modifier::BOLD),
+            ),
         )
         .block(block)
         .highlight_style(th.selected_row_style(true))
@@ -611,22 +614,7 @@ fn draw_lyrics<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         (rows[0], rows[1])
     };
 
-    let (card_area, spec_area) = if left_area.height >= 18 {
-        let left_rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(12), Constraint::Min(5)])
-            .split(left_area);
-        (left_rows[0], Some(left_rows[1]))
-    } else if left_area.height >= 12 {
-        let left_rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(6), Constraint::Min(4)])
-            .split(left_area);
-        (left_rows[0], Some(left_rows[1]))
-    } else {
-        (left_area, None)
-    };
-
+    let card_area = left_area;
     let card_block = th.panel_block("正在播放", false);
     let card_inner = card_block.inner(card_area);
     frame.render_widget(card_block, card_area);
@@ -694,38 +682,33 @@ fn draw_lyrics<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         );
     }
 
-    if let Some(spec_area) = spec_area {
-        let spec_title = format!(
-            "音频频谱 · v {} · e 特效{}",
-            app.fx.viz_mode.label(),
-            if app.fx.fx_enabled { "开" } else { "关" }
-        );
-        let spec_block = th.panel_block(spec_title, false);
-        let spec_inner = spec_block.inner(spec_area);
-        frame.render_widget(spec_block, spec_area);
-        frame.render_widget(
-            SpectrumWidget {
-                bands: &app.spectrum,
-                peaks: &app.spectrum_peaks,
-                fx: &app.fx,
-                playing: app.state.player.is_playing(),
-                tick: app.tick,
-                theme: th,
-            },
-            spec_inner,
-        );
-    }
-
     let offset = app.state.player.lyric_offset_ms();
     let trans_label = if app.show_translation { "开" } else { "关" };
-    let lyric_title = if right_area.width >= 56 {
-        format!("同步歌词 (微调 {offset:+} ms · [ ] 微调 · 0 归零 · T 翻译:{trans_label})")
+    let effect_label = if app.fx.fx_enabled {
+        app.fx.viz_mode.label()
     } else {
-        format!("同步歌词 ({offset:+} ms)")
+        "特效关闭"
     };
+    let lyric_title = format!("同步歌词 · v {effect_label} · e 开关");
     let lyric_block = th.panel_block(lyric_title, true);
-    let lyric_inner = lyric_block.inner(right_area);
+    let lyric_panel = lyric_block.inner(right_area);
     frame.render_widget(lyric_block, right_area);
+    let lyric_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(lyric_panel);
+    let lyric_inner = lyric_rows[0];
+    let hints = if lyric_panel.width >= 50 {
+        format!("[ ] 微调 {offset:+} ms · 0 归零 · T 翻译:{trans_label}")
+    } else {
+        format!("偏移 {offset:+} ms · T 翻译:{trans_label}")
+    };
+    frame.render_widget(
+        Paragraph::new(hints)
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(th.subtle)),
+        lyric_rows[1],
+    );
 
     let prefer_lx = app.state.settings.read().is_play_lxlrc;
     let lines = app.state.player.lyric_lines(prefer_lx);
@@ -755,14 +738,7 @@ fn draw_lyrics<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
                 lyric_inner,
             );
         }
-        frame.render_widget(
-            StarfieldWidget {
-                fx: &app.fx,
-                playing: app.state.player.is_playing(),
-                theme: th,
-            },
-            lyric_inner,
-        );
+        draw_lyric_effects(frame, app, lyric_inner);
         return;
     }
 
@@ -781,8 +757,13 @@ fn draw_lyrics<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
 
     let visible_rows = lyric_inner.height as usize;
     let inner_cols = (lyric_inner.width as usize).max(1);
-    let active_rows = (lines[active_idx].text.width() + 4).div_ceil(inner_cols).max(1)
-        + usize::from(find_translation(&tlines, lines[active_idx].time_ms, offset).is_some_and(|t| !t.is_empty()));
+    let active_rows = (lines[active_idx].text.width() + 4)
+        .div_ceil(inner_cols)
+        .max(1)
+        + usize::from(
+            find_translation(&tlines, lines[active_idx].time_ms, offset)
+                .is_some_and(|t| !t.is_empty()),
+        );
     let before_budget = visible_rows.saturating_sub(active_rows) / 2;
     let mut start = active_idx;
     let mut used_before = 0;
@@ -832,13 +813,20 @@ fn draw_lyrics<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
             .wrap(Wrap { trim: false }),
         lyric_inner,
     );
+    draw_lyric_effects(frame, app, lyric_inner);
+}
+
+fn draw_lyric_effects<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     frame.render_widget(
-        StarfieldWidget {
+        LyricEffectsWidget(SpectrumWidget {
+            bands: &app.spectrum,
+            peaks: &app.spectrum_peaks,
             fx: &app.fx,
             playing: app.state.player.is_playing(),
-            theme: th,
-        },
-        lyric_inner,
+            tick: app.tick,
+            theme: app.theme(),
+        }),
+        area,
     );
 }
 
@@ -952,22 +940,28 @@ fn draw_settings<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
                     .fg(th.accent_ink)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  (同步桌面端主题，快捷键 C)", Style::default().fg(th.subtle)),
+            Span::styled(
+                "  (同步桌面端主题，快捷键 C)",
+                Style::default().fg(th.subtle),
+            ),
         ])),
         ListItem::new(Line::from(vec![
             Span::styled("  界面特效     ", Style::default().fg(th.muted)),
             toggle_span(app.fx.fx_enabled, th),
-            Span::styled("  (频谱/粒子/动画，快捷键 e)", Style::default().fg(th.subtle)),
+            Span::styled(
+                "  (频谱/粒子/动画，快捷键 e)",
+                Style::default().fg(th.subtle),
+            ),
         ])),
         ListItem::new(Line::from(vec![
-            Span::styled("  频谱模式     ", Style::default().fg(th.muted)),
+            Span::styled("  歌词特效     ", Style::default().fg(th.muted)),
             Span::styled(
                 format!("◀ {} ▶", app.fx.viz_mode.label()),
                 Style::default()
                     .fg(th.accent_ink)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  (快捷键 v)", Style::default().fg(th.subtle)),
+            Span::styled("  (覆盖歌词面板，快捷键 v)", Style::default().fg(th.subtle)),
         ])),
         ListItem::new(Line::from(vec![
             Span::styled("  默认音质     ", Style::default().fg(th.muted)),
@@ -1174,8 +1168,11 @@ fn draw_song_table<B: Backend>(
     let table = Table::new(rows)
         .widths(&widths)
         .header(
-            Row::new(header_cells)
-                .style(Style::default().fg(th.accent_ink).add_modifier(Modifier::BOLD)),
+            Row::new(header_cells).style(
+                Style::default()
+                    .fg(th.accent_ink)
+                    .add_modifier(Modifier::BOLD),
+            ),
         )
         .block(block)
         .highlight_style(th.selected_row_style(focused))
@@ -1405,7 +1402,7 @@ fn draw_popup<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
                 Line::from("  m / M          播放模式 / 静音"),
                 Line::from("  C              切换主题配色"),
                 Line::from("  L              稍后播放队列"),
-                Line::from("  v / e          频谱模式 / 开关特效"),
+                Line::from("  v / e          歌词背景模式 / 开关特效"),
                 Line::from("  /              快速搜索"),
                 Line::from("  q / Ctrl+C     退出程序"),
             ];
@@ -1491,4 +1488,93 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     Rect::new(x, y, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lx_music_core::{
+        application::state::AppState,
+        core::{
+            db::Db,
+            runtime_settings::RuntimeSettings,
+            settings::{Settings, SettingsFile},
+        },
+        player::Player,
+        source::SourceHub,
+    };
+    use ratatui::{backend::TestBackend, Terminal};
+    use std::sync::Arc;
+
+    #[test]
+    fn lyric_modes_render_in_the_lyric_panel_even_in_narrow_terminals() {
+        let dir = std::env::temp_dir().join(format!(
+            "lx-tui-lyrics-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Db::open(dir.join("test.sqlite")).unwrap());
+        let settings = Arc::new(RuntimeSettings::new(Settings::default()));
+        let sources = Arc::new(SourceHub::new(db.clone(), settings.clone()));
+        let player = Player::new(db.clone(), sources.clone(), settings.clone()).unwrap();
+        let state = AppState::from_components(
+            db,
+            settings,
+            sources,
+            player,
+            SettingsFile::new(dir.join("config.json")),
+        );
+        let (tx, _) = crossbeam_channel::unbounded();
+        let mut app = App::new(state.clone(), tx, false);
+        app.spectrum = [1.0; 16];
+        app.spectrum_peaks = [1.0; 16];
+        for _ in 0..12 {
+            app.fx.update(&app.spectrum, true);
+        }
+
+        for (width, height) in [(50, 20), (80, 24), (120, 40)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            for mode in [
+                widgets::VizMode::Aurora,
+                widgets::VizMode::Mirror,
+                widgets::VizMode::Wave,
+                widgets::VizMode::Matrix,
+                widgets::VizMode::Pulse,
+            ] {
+                app.fx.viz_mode = mode;
+                terminal
+                    .draw(|frame| draw_lyrics(frame, &app, frame.size()))
+                    .unwrap();
+                let buf = terminal.backend().buffer();
+                let area = buf.area;
+                // The narrow layout has its song card on top; the wide layout
+                // has it on the left. The actual lyric panel must contain effects.
+                let region = if width < 76 {
+                    Rect::new(1, 9, width - 2, height - 11)
+                } else {
+                    Rect::new(width / 2, 1, width / 2 - 1, height - 3)
+                };
+                let has_effect = (region.y..region.bottom()).any(|y| {
+                    (region.x..region.right()).any(|x| {
+                        let symbol = buf.get(x, y).symbol.as_str();
+                        !symbol.trim().is_empty()
+                            && buf.get(x, y).fg != app.theme().subtle
+                            && buf.get(x, y).fg != app.theme().text
+                    })
+                });
+                assert!(
+                    has_effect,
+                    "missing {mode:?} in lyric panel at {width}x{height}: {area:?}"
+                );
+            }
+        }
+        state.player.shutdown();
+        drop(app);
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -15,6 +15,24 @@ struct UiControllers {
 }
 
 fn main() -> anyhow::Result<()> {
+    if application::scheme::has_version_flag(std::env::args_os().skip(1)) {
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::System::Console::{
+                AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+            };
+
+            // GUI executables have no console by default. Keep redirected stdout
+            // intact; attach to the launching terminal only when stdout is absent.
+            if unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.map_or(true, |handle| handle.is_invalid())
+            {
+                let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+            }
+        }
+        println!("{} {}", env!("CARGO_BIN_NAME"), lx_music_core::VERSION);
+        return Ok(());
+    }
+
     // Must happen before any GTK/GIO init so portable schemas and loaders resolve.
     runtime_env::prepare_runtime_env();
 

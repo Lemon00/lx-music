@@ -24,6 +24,11 @@ fn restore_terminal() {
 }
 
 fn main() -> anyhow::Result<()> {
+    if scheme::has_version_flag(std::env::args_os().skip(1)) {
+        println!("{} {}", env!("CARGO_BIN_NAME"), lx_music_core::VERSION);
+        return Ok(());
+    }
+
     mem::configure_allocator();
 
     let no_fx = std::env::args().any(|arg| arg == "--no-fx");

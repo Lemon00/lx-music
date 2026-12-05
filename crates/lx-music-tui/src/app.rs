@@ -182,6 +182,7 @@ impl App {
             let s = state.settings.read();
             (!no_fx && s.is_show_animation, s.is_show_lyric_translation)
         };
+        state.player.set_visualization_enabled(fx_on);
         let mut app = Self {
             state,
             async_tx,
@@ -291,6 +292,7 @@ impl App {
     pub fn toggle_fx(&mut self) {
         let next = !self.fx.fx_enabled;
         self.fx.fx_enabled = next;
+        self.state.player.set_visualization_enabled(next);
         self.state.update_settings(|s| s.is_show_animation = next);
         self.show_toast(if next {
             "已开启界面特效"
@@ -309,10 +311,8 @@ impl App {
     pub fn on_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
         let playing = self.state.player.is_playing();
-        if playing && self.fx.fx_enabled {
-            self.state.player.tick_spectrum();
-        }
         if self.fx.fx_enabled {
+            self.state.player.tick_spectrum();
             let raw = self.state.player.spectrum();
             for i in 0..16 {
                 self.spectrum[i] = self.spectrum[i] * 0.45 + raw[i] * 0.55;

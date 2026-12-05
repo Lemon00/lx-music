@@ -24,11 +24,28 @@ resources/icons/          应用图标（window / tray / .desktop）
 cargo run -p lx-music-tui --release
 ```
 
+歌词页（按 `6`）的特效覆盖整个歌词面板，并在歌词、翻译及文字间空格周围留白。按 `v` 切换柱状频谱、对称蝶翼、双轨波纹、音符矩阵、星环脉冲，按 `e` 开关特效。柱状和蝶翼随实际音频变化，暂停时逐渐回落；TUI 会按需开启采样，无需打开桌面版的音频可视化设置。启动时传入 `--no-fx` 可关闭特效。
+
 ### GTK4 桌面版 (`lx-music`)，需要 Rust 1.89+ 与 GTK4 4.12+ 开发环境（`pkg-config gtk4`）：
 
 ```
 cargo run --release --bin lx-music
 ```
+
+两个前端均支持 `-v`（或 `--version`）输出版本后退出，不启动界面或播放器：
+
+```text
+lx-music -v
+lx-music-tui -v
+```
+
+输出格式分别为 `lx-music <版本号>` 和 `lx-music-tui <版本号>`，两个前端共用编译时确定的版本：
+
+- GitHub Actions 通过 tag 发布时，使用本次构建的 tag，去掉开头的 `v`（例如 `v0.0.5` → `0.0.5`）。
+- 本地构建或通过分支手动构建时，使用 `git describe --tags --match 'v[0-9]*'`；在 tag 之后有新提交时显示为 `0.0.5-2-gabcdef0`，便于区分开发构建。
+- 没有可用 tag、Git 或 Git 元数据时，回退到 `lx-music-core/Cargo.toml` 中的版本号。
+
+发布新版本只需给对应提交打上新的 `v*` tag 并推送，无需同步修改两个前端的 Cargo 版本。版本不包含未提交修改标记，程序运行时不访问 GitHub。
 
 Windows: install GTK4 via MSYS2 / gvsbuild, then run from a shell that can see `gtk4`.
 

@@ -2,7 +2,7 @@ use crate::theme::TuiTheme;
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
@@ -141,8 +141,9 @@ impl FxState {
             p.y += p.vy;
             p.life += 1;
         }
-        self.particles
-            .retain(|p| p.life < p.max_life && p.y >= 0.0 && p.y <= 1.0 && p.x >= 0.0 && p.x <= 1.0);
+        self.particles.retain(|p| {
+            p.life < p.max_life && p.y >= 0.0 && p.y <= 1.0 && p.x >= 0.0 && p.x <= 1.0
+        });
 
         let target = if playing {
             (14 + (self.bass_energy * 22.0) as usize).min(38)
@@ -428,6 +429,62 @@ impl<'a> Widget for SpectrumWidget<'a> {
     }
 }
 
+/// Draw the selected effect across the lyric panel, with a quiet gap around text.
+pub struct LyricEffectsWidget<'a>(pub SpectrumWidget<'a>);
+
+impl Widget for LyricEffectsWidget<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        if !self.0.fx.fx_enabled || area.width == 0 || area.height == 0 {
+            return;
+        }
+        let theme = self.0.theme;
+        let mut effects = Buffer::empty(area);
+        StarfieldWidget {
+            fx: self.0.fx,
+            playing: self.0.playing,
+            theme,
+        }
+        .render(area, &mut effects);
+        self.0.render(area, &mut effects);
+
+        for y in area.y..area.bottom() {
+            // Keep whole lyric lines clear, including spaces between words and
+            // the trailing cells of wide CJK characters, with two cells of padding.
+            let mut text_range = None;
+            for x in area.x..area.right() {
+                let symbol = &buf.get(x, y).symbol;
+                if !symbol.trim().is_empty() {
+                    let left = x.saturating_sub(2).max(area.x);
+                    let right = x
+                        .saturating_add(symbol.width() as u16 + 2)
+                        .min(area.right());
+                    text_range = Some(match text_range {
+                        Some((start, _)) => (start, right),
+                        None => (left, right),
+                    });
+                }
+            }
+            for x in area.x..area.right() {
+                if text_range.is_some_and(|(start, end)| x >= start && x < end) {
+                    continue;
+                }
+                let effect = effects.get(x, y);
+                if effect.symbol == " " || effect.symbol.width() != 1 {
+                    continue;
+                }
+                let color = match (effect.fg, theme.surface) {
+                    (Color::Rgb(r, g, b), Color::Rgb(br, bg, bb)) => {
+                        let dim = |fg: u8, bg: u8| ((fg as u16 + bg as u16 * 2) / 3) as u8;
+                        Color::Rgb(dim(r, br), dim(g, bg), dim(b, bb))
+                    }
+                    _ => theme.subtle,
+                };
+                buf.get_mut(x, y).set_symbol(&effect.symbol).set_fg(color);
+            }
+        }
+    }
+}
+
 fn sample_band(
     bands: &[f32; 16],
     peaks: &[f32; 16],
@@ -499,7 +556,12 @@ impl<'a> Widget for VinylWidget<'a> {
         let vu_r = vu_char(self.treble_energy, self.playing && self.fx_enabled);
 
         let max_w = area.width.saturating_sub(2) as usize;
-        let title_str = marquee_text(self.title, max_w, self.tick, self.playing && self.fx_enabled);
+        let title_str = marquee_text(
+            self.title,
+            max_w,
+            self.tick,
+            self.playing && self.fx_enabled,
+        );
         let artist_str = truncate_chars(self.artist, max_w);
 
         let mut lines = vec![
@@ -556,7 +618,10 @@ impl<'a> Widget for VinylWidget<'a> {
                     .fg(self.theme.text)
                     .add_modifier(Modifier::BOLD),
             )),
-            Line::from(Span::styled(artist_str, Style::default().fg(self.theme.accent_ink))),
+            Line::from(Span::styled(
+                artist_str,
+                Style::default().fg(self.theme.accent_ink),
+            )),
         ];
         if !self.album.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -810,6 +875,121 @@ mod tests {
     }
 
     #[test]
+    fn lyric_effects_cover_panel_without_overwriting_text_or_word_spaces() {
+        let theme = &TUI_THEMES[0];
+        let area = Rect::new(3, 2, 48, 14);
+        let bands = [1.0; 16];
+        let mut fx = FxState::with_enabled(true);
+        for _ in 0..12 {
+            fx.update(&bands, true);
+        }
+        for mode in [
+            VizMode::Aurora,
+            VizMode::Mirror,
+            VizMode::Wave,
+            VizMode::Matrix,
+            VizMode::Pulse,
+        ] {
+            fx.viz_mode = mode;
+            let mut buf = Buffer::empty(area);
+            Paragraph::new("\n\n\n晴天 hello world\n这是翻译 lyrics")
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(theme.text).bg(theme.surface))
+                .render(area, &mut buf);
+            let before = buf.clone();
+            LyricEffectsWidget(SpectrumWidget {
+                bands: &bands,
+                peaks: &bands,
+                fx: &fx,
+                playing: true,
+                tick: 12,
+                theme,
+            })
+            .render(area, &mut buf);
+
+            for y in [area.y + 3, area.y + 4] {
+                // Both centered lyric lines (including CJK trailing cells and
+                // spaces between words) fit inside this protected center region.
+                for x in area.x + 16..area.x + 32 {
+                    assert_eq!(buf.get(x, y), before.get(x, y), "{mode:?} at {x},{y}");
+                }
+            }
+            assert_ne!(buf, before, "{mode:?} must render an effect");
+            if matches!(mode, VizMode::Aurora | VizMode::Mirror) {
+                for y in area.y..area.bottom() {
+                    for x in [area.x, area.right() - 1] {
+                        assert_ne!(
+                            buf.get(x, y).symbol,
+                            " ",
+                            "{mode:?} must fill the panel edges"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lyric_bars_and_mirror_respond_to_audio_without_particles() {
+        let area = Rect::new(3, 2, 48, 15);
+        let theme = &TUI_THEMES[0];
+        // Do not update FxState: keep particles absent so they cannot make a
+        // broken audio-driven effect pass this test.
+        let mut fx = FxState::with_enabled(true);
+        for mode in [VizMode::Aurora, VizMode::Mirror] {
+            fx.viz_mode = mode;
+            let render = |level| {
+                let mut buf = Buffer::empty(area);
+                Paragraph::new("\n\n晴天 hello world")
+                    .alignment(Alignment::Center)
+                    .render(area, &mut buf);
+                LyricEffectsWidget(SpectrumWidget {
+                    bands: &[level; 16],
+                    peaks: &[level; 16],
+                    fx: &fx,
+                    playing: true,
+                    tick: 12,
+                    theme,
+                })
+                .render(area, &mut buf);
+                buf
+            };
+            let silent = render(0.0);
+            let quiet = render(0.25);
+            let loud = render(0.85);
+            assert_ne!(silent, quiet, "{mode:?} must respond to audio");
+            let effect_rows = |buf: &Buffer| {
+                (area.y..area.bottom())
+                    .filter(|y| buf.get(area.x, *y).symbol != " ")
+                    .count()
+            };
+            assert!(
+                effect_rows(&loud) > effect_rows(&quiet),
+                "{mode:?} must grow with audio amplitude"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_lyric_effects_leave_the_buffer_unchanged() {
+        let theme = &TUI_THEMES[0];
+        let area = Rect::new(0, 0, 50, 15);
+        let mut buf = Buffer::empty(area);
+        Paragraph::new("晴天 hello world").render(area, &mut buf);
+        let before = buf.clone();
+        LyricEffectsWidget(SpectrumWidget {
+            bands: &[1.0; 16],
+            peaks: &[1.0; 16],
+            fx: &FxState::with_enabled(false),
+            playing: true,
+            tick: 12,
+            theme,
+        })
+        .render(area, &mut buf);
+        assert_eq!(buf, before);
+    }
+
+    #[test]
     fn spectrum_and_vinyl_render_safely_across_sizes() {
         let theme = &TUI_THEMES[1];
         let mut fx = FxState::with_enabled(true);
@@ -825,8 +1005,13 @@ mod tests {
             VizMode::Pulse,
         ];
         for area in [
+            Rect::new(0, 0, 0, 0),
+            Rect::new(2, 3, 0, 4),
+            Rect::new(2, 3, 4, 0),
+            Rect::new(2, 3, 1, 1),
             Rect::new(0, 0, 3, 1),
             Rect::new(0, 0, 6, 2),
+            Rect::new(2, 3, 41, 13),
             Rect::new(0, 0, 40, 12),
         ] {
             for mode in modes {
@@ -841,6 +1026,15 @@ mod tests {
                     theme,
                 }
                 .render(area, &mut buf);
+                LyricEffectsWidget(SpectrumWidget {
+                    bands: &bands,
+                    peaks: &peaks,
+                    fx: &fx,
+                    playing: true,
+                    tick: 12,
+                    theme,
+                })
+                .render(area, &mut Buffer::empty(area));
             }
 
             let mut vbuf = Buffer::empty(area);

@@ -1,5 +1,30 @@
 use crate::application::state::AppState;
+use std::ffi::{OsStr, OsString};
 use std::sync::Arc;
+
+/// Check version flags without treating a search keyword as an option.
+/// The iterator contains arguments after the executable name.
+pub fn has_version_flag(args: impl IntoIterator<Item = OsString>) -> bool {
+    let mut args = args.into_iter().peekable();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--search" {
+            if args.peek().is_some_and(|arg| search_keyword(arg).is_some()) {
+                args.next();
+            }
+        } else if arg == "-v" || arg == "--version" {
+            return true;
+        }
+    }
+    false
+}
+
+fn search_keyword(arg: &OsStr) -> Option<&str> {
+    arg.to_str()
+        .filter(|s| !s.starts_with("--") && !s.trim().is_empty())
+}
 
 /// Applies LX Music scheme URLs passed by the operating system or command line.
 ///
@@ -16,11 +41,7 @@ pub fn apply_startup_args(state: &Arc<AppState>) {
             continue;
         };
         if arg == "--search" {
-            if let Some(keyword) = args
-                .get(index + 1)
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.starts_with("--") && !s.trim().is_empty())
-            {
+            if let Some(keyword) = args.get(index + 1).and_then(|arg| search_keyword(arg)) {
                 apply_search(state, keyword, None, Some("music"));
                 index += 1;
             }
@@ -133,6 +154,30 @@ fn apply_search(state: &Arc<AppState>, keyword: &str, source: Option<&str>, kind
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_flags_respect_search_values_and_option_terminator() {
+        for (args, expected) in [
+            (vec!["-v"], true),
+            (vec!["--version"], true),
+            (vec!["--no-fx", "-v"], true),
+            (vec!["--search", "-v"], false),
+            (vec!["--search", "-v", "--version"], true),
+            (vec!["--search", "song", "-v"], true),
+            (vec!["--search", "--version"], true),
+            (vec!["--search"], false),
+            (vec!["--", "-v"], false),
+            (vec!["--search", "song", "--", "--version"], false),
+            (vec!["lxmusic://search?keyword=-v"], false),
+            (vec![], false),
+        ] {
+            assert_eq!(
+                has_version_flag(args.iter().map(OsString::from)),
+                expected,
+                "{args:?}"
+            );
+        }
+    }
 
     #[test]
     fn scheme_decodes_query_path_and_excludes_fragment() {

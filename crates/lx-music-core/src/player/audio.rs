@@ -1,7 +1,7 @@
 //! Rodio/CPAL adapter and audio command loop.
 use super::{
     audio_mixer::{mixer, MixerInput},
-    sound_effect::{apply_fx, SharedFx},
+    sound_effect::{apply_fx, SharedFx, SpectrumSource},
     Player,
 };
 use parking_lot::Mutex;
@@ -346,13 +346,16 @@ pub(super) fn spawn_audio_thread(
                             next.set_speed(speed);
                             next.pause();
                             let samples = decoder.convert_samples::<f32>();
-                            // Skip EQ/reverb/spectrum wrappers when every
-                            // effect is off — they still cost per-sample work
-                            // and allocate reverb buffers in passthrough mode.
+                            // Keep the lightweight spectrum tap attached for
+                            // live toggles, while bypassing disabled EQ/reverb.
                             if fx.needs_chain() {
                                 next.append(apply_fx(samples, fx.clone(), spectrum.clone()));
                             } else {
-                                next.append(samples);
+                                next.append(SpectrumSource::new(
+                                    samples,
+                                    fx.clone(),
+                                    spectrum.clone(),
+                                ));
                             }
                             let start_ms = if duration
                                 .is_some_and(|d| u128::from(start_ms) >= d.as_millis())
@@ -431,7 +434,11 @@ pub(super) fn spawn_audio_thread(
                             if fx.needs_chain() {
                                 next.append(apply_fx(samples, fx.clone(), spectrum.clone()));
                             } else {
-                                next.append(samples);
+                                next.append(SpectrumSource::new(
+                                    samples,
+                                    fx.clone(),
+                                    spectrum.clone(),
+                                ));
                             }
                             if next.try_seek(previous.get_pos()).is_err() {
                                 next.stop();
