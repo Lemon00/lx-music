@@ -3,6 +3,7 @@ mod builtin_lyric;
 mod builtin_search;
 mod builtin_songlist;
 mod custom;
+pub mod health;
 mod js_crypto;
 mod js_engine;
 mod js_source;
@@ -31,7 +32,9 @@ pub struct SourceHub {
     js: JsSource,
     registry: UserApiRegistry,
     boards: builtin_board::BoardCatalog,
+    embedded_cover: crate::plugin::metadata::EmbeddedCoverProvider,
     selection: parking_lot::Mutex<()>,
+    health: health::HealthMonitor,
 }
 
 impl SourceHub {
@@ -57,7 +60,9 @@ impl SourceHub {
             db,
             registry,
             boards: builtin_board::BoardCatalog::default(),
+            embedded_cover: crate::plugin::metadata::EmbeddedCoverProvider::new(),
             selection: parking_lot::Mutex::new(()),
+            health: health::HealthMonitor::default(),
         }
     }
 
@@ -304,11 +309,44 @@ impl SourceHub {
         music: &MusicInfo,
         quality: crate::core::models::Quality,
     ) -> anyhow::Result<String> {
-        self.ensure_js_loaded()?;
-        self.js.music_url(music, quality)
+        let key = format!("{} / {}", self.active_api_id(), music.source.alias());
+        let started = std::time::Instant::now();
+        self.health.check(&key, started)?;
+        let result = self
+            .ensure_js_loaded()
+            .and_then(|_| self.js.music_url(music, quality));
+        self.health.record(
+            &key,
+            started,
+            result.as_ref().err(),
+            std::time::Instant::now(),
+        );
+        result
+    }
+
+    pub fn source_health(&self) -> Vec<health::SourceHealth> {
+        self.health.snapshot()
+    }
+    pub fn reset_source_cooldown(&self) {
+        self.health.reset();
+    }
+    pub fn find_music_cancellable(
+        &self,
+        music: &MusicInfo,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Vec<MusicInfo> {
+        builtin_search::find_music_cancellable(&self.http, music, cancelled)
+            .into_iter()
+            .filter(|m| !self.db.is_disliked(m))
+            .collect()
     }
 
     pub fn lyric(&self, music: &MusicInfo) -> anyhow::Result<LyricInfo> {
+        if let Some(manual) =
+            crate::plugin::metadata::ManualLyricProvider::load(&self.db, &music.id)
+        {
+            return Ok(manual);
+        }
         if let Some(cached) = self.db.get_lyric(&music.id) {
             if !cached.lyric.is_empty()
                 && cached.lyric.chars().filter(|&c| c == '\u{FFFD}').count() < 3
@@ -355,6 +393,11 @@ impl SourceHub {
             }
         }
         Ok(LyricInfo::default())
+    }
+
+    pub fn embedded_cover(&self, music: &MusicInfo) -> Option<Vec<u8>> {
+        use crate::plugin::metadata::CoverProvider;
+        self.embedded_cover.cover_bytes(music)
     }
 
     pub fn pic(&self, music: &MusicInfo) -> Option<String> {
@@ -485,7 +528,7 @@ fn read_embedded_lyric(path: &std::path::Path) -> Option<LyricInfo> {
     (!info.lyric.is_empty()).then_some(info)
 }
 
-fn read_local_lyric(path: &std::path::Path) -> anyhow::Result<String> {
+pub(crate) fn read_local_lyric(path: &std::path::Path) -> anyhow::Result<String> {
     use std::io::Read;
     const LIMIT: u64 = 2 * 1024 * 1024;
     let file = fs::File::open(path)?;

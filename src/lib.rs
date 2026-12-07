@@ -1,5 +1,5 @@
 //! GTK4 desktop frontend; backend core lives in `lx-music-core`.
-pub use lx_music_core::{application, core, player, services, source};
+pub use lx_music_core::{application, core, player, plugin, services, source};
 
 #[cfg(feature = "desktop")]
 pub mod runtime_env;

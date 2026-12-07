@@ -213,6 +213,85 @@ fn cache_remote_in(
 /// Keep the on-disk audio cache from growing without bound on low-RAM machines.
 const MAX_AUDIO_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    pub file_count: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheCleanReport {
+    pub removed_files: usize,
+    pub freed_bytes: u64,
+    pub skipped_active: usize,
+    pub failed_files: usize,
+}
+
+pub fn cache_stats() -> CacheStats {
+    cache_stats_in(&cache_dir())
+}
+
+pub fn cache_stats_in(dir: &Path) -> CacheStats {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return CacheStats::default();
+    };
+    let mut stats = CacheStats::default();
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        if entry.path().extension().and_then(|s| s.to_str()) != Some("audio") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            stats.file_count += 1;
+            stats.total_bytes = stats.total_bytes.saturating_add(meta.len());
+        }
+    }
+    stats
+}
+
+pub fn clear_cache(active_path: Option<&Path>) -> CacheCleanReport {
+    clear_cache_in(&cache_dir(), active_path)
+}
+
+pub fn clear_cache_in(dir: &Path, active_path: Option<&Path>) -> CacheCleanReport {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return CacheCleanReport::default();
+    };
+    let active_norm =
+        active_path.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let mut report = CacheCleanReport::default();
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("audio") {
+            continue;
+        }
+        let is_active = active_norm.as_ref().is_some_and(|active| {
+            let candidate = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            &candidate == active
+        });
+        if is_active {
+            report.skipped_active += 1;
+            continue;
+        }
+        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                report.removed_files += 1;
+                report.freed_bytes = report.freed_bytes.saturating_add(len);
+            }
+            Err(_) => {
+                report.failed_files += 1;
+            }
+        }
+    }
+    report
+}
+
 fn prune_audio_cache(dir: &Path, keep: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -410,5 +489,39 @@ mod tests {
         server.join().unwrap();
         assert_eq!(std::fs::read(old).unwrap(), first);
         assert_eq!(std::fs::read(new).unwrap(), second);
+    }
+
+    #[test]
+    fn cache_stats_and_clear_protect_active_and_part_files() {
+        let fixture = TestDb::new();
+        let active = fixture.dir.join("active.audio");
+        let stale = fixture.dir.join("stale.audio");
+        let partial = fixture.dir.join("downloading.audio.part");
+        std::fs::write(&active, vec![1u8; 100]).unwrap();
+        std::fs::write(&stale, vec![2u8; 250]).unwrap();
+        std::fs::write(&partial, vec![3u8; 50]).unwrap();
+
+        let stats = cache_stats_in(&fixture.dir);
+        assert_eq!(
+            stats,
+            CacheStats {
+                file_count: 2,
+                total_bytes: 350,
+            }
+        );
+
+        let report = clear_cache_in(&fixture.dir, Some(&active));
+        assert_eq!(
+            report,
+            CacheCleanReport {
+                removed_files: 1,
+                freed_bytes: 250,
+                skipped_active: 1,
+                failed_files: 0,
+            }
+        );
+        assert!(active.exists());
+        assert!(!stale.exists());
+        assert!(partial.exists());
     }
 }

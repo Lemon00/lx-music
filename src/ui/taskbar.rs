@@ -1,12 +1,15 @@
 //! Windows taskbar progress via `ITaskbarList3`.
 //!
-//! Driven by a short GTK timer so the button glow tracks playback even when
-//! no `PlayerEvent` fires (steady progress between seeks).
+//! Event-driven: runs a GTK timer only while playback is active and taskbar
+//! progress is enabled by `EffectivePolicy`. Paused, stopped, or disabled
+//! states perform a single state sync and keep zero active timers.
 
 #![cfg(target_os = "windows")]
 
 use crate::application::state::AppState;
 use gtk::glib;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
@@ -15,48 +18,132 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
+thread_local! {
+    static TASKBAR_SYNC: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+struct TaskbarInner {
+    hwnd: Option<HWND>,
+    taskbar: Option<ITaskbarList3>,
+    last_sent: Option<(isize, ProgressKind)>,
+    timer: Option<(u64, glib::SourceId)>,
+}
+
 pub struct TaskbarProgress {
-    source: Option<glib::SourceId>,
+    inner: Rc<RefCell<TaskbarInner>>,
 }
 
 impl Drop for TaskbarProgress {
     fn drop(&mut self) {
-        if let Some(source) = self.source.take() {
+        if let Some((_, source)) = self.inner.borrow_mut().timer.take() {
             source.remove();
         }
+        TASKBAR_SYNC.with(|slot| slot.borrow_mut().take());
     }
+}
+
+pub fn sync() {
+    TASKBAR_SYNC.with(|slot| {
+        if let Some(cb) = slot.borrow().clone() {
+            cb();
+        }
+    });
 }
 
 impl TaskbarProgress {
     pub fn spawn(state: Arc<AppState>) -> Self {
-        let state_ui = state;
-        let mut hwnd = None;
-        let mut taskbar = None::<ITaskbarList3>;
-        let source = glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
-            if !state_ui.settings.read().show_task_progress {
-                set_state(&mut taskbar, hwnd, ProgressKind::None);
-                return glib::ControlFlow::Continue;
-            }
-            let hwnd_now = find_main_hwnd(&mut hwnd);
-            if state_ui.player.is_playing() {
-                let dur = state_ui.player.duration_ms().max(1);
-                let pos = state_ui.player.position_ms().min(dur);
-                set_state(&mut taskbar, hwnd_now, ProgressKind::Playing { pos, dur });
-            } else if state_ui.player.is_loaded() {
-                set_state(&mut taskbar, hwnd_now, ProgressKind::Paused);
-            } else {
-                set_state(&mut taskbar, hwnd_now, ProgressKind::None);
-            }
-            glib::ControlFlow::Continue
-        });
+        let inner = Rc::new(RefCell::new(TaskbarInner {
+            hwnd: None,
+            taskbar: None,
+            last_sent: None,
+            timer: None,
+        }));
 
-        Self {
-            source: Some(source),
-        }
+        let apply_once = {
+            let state = state.clone();
+            let inner = inner.clone();
+            Rc::new(move || -> (bool, u64) {
+                let policy = state.policy();
+                let playing = state.player.is_playing();
+                let kind = if !policy.taskbar_progress {
+                    ProgressKind::None
+                } else if playing {
+                    let dur = state.player.duration_ms().max(1);
+                    let pos = state.player.position_ms().min(dur);
+                    ProgressKind::Playing { pos, dur }
+                } else if state.player.is_loaded() {
+                    ProgressKind::Paused
+                } else {
+                    ProgressKind::None
+                };
+
+                let mut guard = inner.borrow_mut();
+                let hwnd_now = find_main_hwnd(&mut guard.hwnd);
+                if let Some(hwnd) = hwnd_now {
+                    let key = (hwnd.0 as isize, kind);
+                    if guard.last_sent != Some(key) {
+                        set_state(&mut guard.taskbar, Some(hwnd), kind);
+                        guard.last_sent = Some(key);
+                    }
+                }
+                (policy.taskbar_progress && playing, policy.ui_tick_ms)
+            })
+        };
+
+        let sync_fn = {
+            let apply_once = apply_once.clone();
+            let inner = inner.clone();
+            Rc::new(move || {
+                let (want_timer, tick_ms) = apply_once();
+                if !want_timer {
+                    if let Some((_, id)) = inner.borrow_mut().timer.take() {
+                        id.remove();
+                    }
+                    return;
+                }
+                let needs_new = {
+                    let mut guard = inner.borrow_mut();
+                    match &guard.timer {
+                        Some((ms, _)) if *ms == tick_ms => false,
+                        Some(_) => {
+                            if let Some((_, id)) = guard.timer.take() {
+                                id.remove();
+                            }
+                            true
+                        }
+                        None => true,
+                    }
+                };
+                if needs_new {
+                    let apply_tick = apply_once.clone();
+                    let inner_tick = Rc::downgrade(&inner);
+                    let id = glib::timeout_add_local(
+                        std::time::Duration::from_millis(tick_ms),
+                        move || {
+                            let Some(inner_strong) = inner_tick.upgrade() else {
+                                return glib::ControlFlow::Break;
+                            };
+                            let (keep, _) = apply_tick();
+                            if !keep {
+                                inner_strong.borrow_mut().timer = None;
+                                return glib::ControlFlow::Break;
+                            }
+                            glib::ControlFlow::Continue
+                        },
+                    );
+                    inner.borrow_mut().timer = Some((tick_ms, id));
+                }
+            }) as Rc<dyn Fn()>
+        };
+
+        TASKBAR_SYNC.with(|slot| *slot.borrow_mut() = Some(sync_fn.clone()));
+        sync_fn();
+
+        Self { inner }
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ProgressKind {
     None,
     Paused,

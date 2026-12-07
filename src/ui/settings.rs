@@ -274,7 +274,7 @@ fn fill_settings(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindo
             let card = setting_card(box_, "开放 API");
             setting_hint(
                 &card,
-                "启用与端口在重启后生效。所有请求需携带令牌；播放控制仅接受 POST。",
+                "启用、端口与令牌修改后自动生效。所有请求需携带令牌；播放控制仅接受 POST。",
             );
             setting_hint(
                 &card,
@@ -334,8 +334,16 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
         }
         let state = state.clone();
         let id = t.id.to_string();
+        let is_dark = t.is_dark;
         btn.connect_clicked(move |_| {
-            state.update_settings(|s| s.theme_id = id.clone());
+            state.update_settings(|s| {
+                s.theme_id = id.clone();
+                if is_dark {
+                    s.theme_dark_id = id.clone();
+                } else {
+                    s.theme_light_id = id.clone();
+                }
+            });
             state.persist();
             state.bump_settings_ui();
         });
@@ -356,9 +364,10 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
         } else {
             state_auto.settings.read().theme_light_id.clone()
         };
+        let resolved_name = theme::Theme::by_id(&id).name;
         state_auto.update_settings(|s| s.theme_id = "auto".into());
         state_auto.persist();
-        state_auto.toast(format!("已跟随系统主题 → {id}"));
+        state_auto.toast(format!("已跟随系统主题 → {resolved_name}"));
         state_auto.bump_settings_ui();
     });
     themes.append(&auto);
@@ -378,7 +387,10 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
         |s| s.font_size.to_string(),
         |s, v| s.font_size = v.parse().unwrap_or(20).clamp(14, 32),
     );
-    setting_hint(&appear, "建议 18–24，默认 20。行高与间距会随字号一起缩放。");
+    setting_hint(
+        &appear,
+        "建议 20–24，默认 20；支持 14–32。数值越大，界面文字越大。",
+    );
     setting_choice(
         &appear,
         state,
@@ -424,6 +436,50 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
         &[("mini", "迷你"), ("middle", "适中"), ("full", "完整")],
         |s| s.play_bar_progress_style.clone(),
         |s, v| s.play_bar_progress_style = v,
+    );
+
+    let lw_card = setting_card(box_, "轻量模式");
+    setting_choice(
+        &lw_card,
+        state,
+        "触发方式",
+        &[
+            ("off", "关闭"),
+            ("on", "始终开启"),
+            ("auto_tray", "进托盘自动"),
+        ],
+        |s| match s.lightweight_mode {
+            crate::core::settings::LightweightMode::Off => "off".into(),
+            crate::core::settings::LightweightMode::On => "on".into(),
+            crate::core::settings::LightweightMode::AutoTray => "auto_tray".into(),
+        },
+        |s, v| {
+            use crate::core::settings::LightweightMode;
+            s.lightweight_mode = match v.as_str() {
+                "on" => LightweightMode::On,
+                "auto_tray" => LightweightMode::AutoTray,
+                _ => LightweightMode::Off,
+            };
+        },
+    );
+    setting_toggle(
+        &lw_card,
+        state,
+        "轻量时旁路音效（EQ / 混响 / 音调）",
+        |s| &mut s.lightweight_bypass_dsp,
+    );
+    setting_toggle(&lw_card, state, "轻量时保留桌面歌词", |s| {
+        &mut s.lightweight_keep_desktop_lyric
+    });
+    setting_toggle(
+        &lw_card,
+        state,
+        "轻量时回收闲置页面（30 秒）",
+        |s| &mut s.lightweight_evict_idle_pages,
+    );
+    setting_hint(
+        &lw_card,
+        "开启后将临时关闭动效、频谱、任务栏进度并降低进度刷新频率，不修改原有设置；关闭后自动恢复。透明主窗口仍需重启生效。",
     );
 
     let source = setting_card(box_, "音源");
@@ -983,7 +1039,7 @@ fn fill_other(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     setting_toggle(&card, state, "播放时阻止休眠", |s| {
         &mut s.power_save_blocker
     });
-    setting_hint(&card, "阻止休眠在重启后生效。");
+    setting_hint(&card, "阻止休眠开关立即生效。");
     setting_toggle(&card, state, "尝试检查更新", |s| {
         &mut s.try_auto_update
     });
@@ -998,13 +1054,80 @@ fn fill_other(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     let actions = setting_actions(&card);
     actions.append(&dislike);
     setting_hint(&card, "不喜欢规则会影响搜索与播放列表过滤。");
+
+    let svc_card = setting_card(box_, "后台服务状态");
+    let statuses = state.plugin_statuses();
+    if statuses.is_empty() {
+        setting_hint(&svc_card, "后台服务尚未初始化。");
+    } else {
+        for snap in statuses {
+            let row = setting_row(&svc_card, snap.meta.name);
+            let status_text = match snap.status {
+                crate::plugin::PluginStatus::Running => String::from("运行中"),
+                crate::plugin::PluginStatus::Stopped => String::from("已停止"),
+                crate::plugin::PluginStatus::Failed(err) => format!("失败: {err}"),
+            };
+            let lbl = Label::new(Some(&status_text));
+            lbl.add_css_class("lx-setting-hint");
+            lbl.set_ellipsize(EllipsizeMode::End);
+            lbl.set_max_width_chars(36);
+            lbl.set_tooltip_text(Some(&status_text));
+            row.controls.append(&lbl);
+        }
+    }
+
+    let cache_card = setting_card(box_, "音频缓存");
+    let stats = state.cache_stats();
+    setting_hint(
+        &cache_card,
+        &format!(
+            "已占用 {}（{} 个音频缓存文件，上限 128 MiB）",
+            crate::ui::format_bytes(stats.total_bytes),
+            stats.file_count
+        ),
+    );
+    let clean_btn = Button::with_label("清理播放缓存");
+    style_capsule(&clean_btn, false);
+    let state_cache = state.clone();
+    clean_btn.connect_clicked(move |btn| {
+        btn.set_sensitive(false);
+        let state = state_cache.clone();
+        crate::core::worker::spawn_work(move || {
+            let report = match state.clear_audio_cache() {
+                Ok(report) => report,
+                Err(error) => {
+                    state.toast(format!("清理缓存失败: {error}"));
+                    state.bump_settings_ui();
+                    return;
+                }
+            };
+            let mut msg = format!(
+                "已清理 {} 个缓存文件（释放 {}）",
+                report.removed_files,
+                crate::ui::format_bytes(report.freed_bytes)
+            );
+            if report.skipped_active > 0 {
+                msg.push_str(&format!(
+                    "，保留 {} 个正在使用的文件",
+                    report.skipped_active
+                ));
+            }
+            if report.failed_files > 0 {
+                msg.push_str(&format!("，{} 个删除失败", report.failed_files));
+            }
+            state.toast(msg);
+            state.bump_settings_ui();
+        });
+    });
+    let cache_actions = setting_actions(&cache_card);
+    cache_actions.append(&clean_btn);
 }
 
 fn fill_sync(box_: &GtkBox, state: &Arc<AppState>) {
     let card = setting_card(box_, "数据同步");
     setting_hint(
         &card,
-        "填写服务基础地址，例如 http://主机:端口。启用服务后需重启；本机服务端仅允许本机连接。",
+        "填写服务基础地址，例如 http://主机:端口。本机服务端开启后立即生效，仅允许本机连接。",
     );
     setting_toggle(&card, state, "启用数据同步", |s| &mut s.sync_enable);
     setting_choice(
@@ -1285,8 +1408,7 @@ fn fill_sound(box_: &GtkBox, state: &Arc<AppState>) {
     style_capsule(&apply_fx, true);
     let state_fx = state.clone();
     apply_fx.connect_clicked(move |_| {
-        let s = state_fx.settings.read().clone();
-        state_fx.player.apply_fx_settings(&s);
+        state_fx.apply_effective_fx();
         state_fx.persist();
         state_fx.toast("EQ / 混响 / 音调已更新");
     });

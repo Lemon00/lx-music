@@ -16,7 +16,9 @@ pub fn import_local_file(path: &Path) -> anyhow::Result<MusicInfo> {
         anyhow::bail!("不是音频文件: {}", path.display());
     }
 
-    let tagged = lofty::read_from_path(path)?;
+    let tagged = lofty::probe::Probe::open(path)?
+        .options(lofty::config::ParseOptions::new().read_cover_art(false))
+        .read()?;
     let (name, singer, album, duration_ms) = {
         let tag = tagged.primary_tag();
         let name = tag

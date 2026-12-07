@@ -1,0 +1,752 @@
+use crate::application::state::AppState;
+use crate::core::models::{LyricInfo, LyricLine, Page};
+use crate::source::lyric::{adjusted_lines, current_line};
+use crate::ui::bus::{self, UiWake};
+use crate::ui::{
+    decode_cover_pixbuf, fetch_track_cover_bytes, playback_tools, set_fav, toggle_favorite,
+    CoverView, UI_GENERATION,
+};
+use gtk::prelude::*;
+use gtk::{
+    gio, Align, Box as GtkBox, Button, FileDialog, Label, MenuButton, Orientation, PolicyType,
+    ScrolledWindow, Window,
+};
+use pango::EllipsizeMode;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+// Page eviction can rebuild this view without rebuilding the main window.
+static DETAIL_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static PLAY_DETAIL_SYNC: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    static DETAIL_COVER_APPLY: RefCell<Option<Rc<dyn Fn(u64, Option<Vec<u8>>)>>> =
+        const { RefCell::new(None) };
+}
+
+fn is_dark_theme(s: &crate::core::settings::Settings) -> bool {
+    let id = if s.theme_id == "auto" {
+        let prefer_dark = gtk::Settings::default()
+            .map(|gs| gs.is_gtk_application_prefer_dark_theme())
+            .unwrap_or(false);
+        if prefer_dark {
+            &s.theme_dark_id
+        } else {
+            &s.theme_light_id
+        }
+    } else {
+        &s.theme_id
+    };
+    crate::ui::theme::Theme::by_id(id).is_dark
+}
+
+/// Fast 2-pass box blur on a 28×28 downscaled copy of the album artwork (~0.1ms, ~3 KB).
+fn blur_cover_pixbuf(pixbuf: &gtk::gdk_pixbuf::Pixbuf) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+    const TARGET: i32 = 28;
+    const RADIUS: isize = 3;
+    let small = pixbuf.scale_simple(TARGET, TARGET, gtk::gdk_pixbuf::InterpType::Bilinear)?;
+    let w = usize::try_from(small.width()).ok()?;
+    let h = usize::try_from(small.height()).ok()?;
+    let rowstride = usize::try_from(small.rowstride()).ok()?;
+    let channels = usize::try_from(small.n_channels()).ok()?;
+    if w == 0 || h == 0 || channels < 3 {
+        return None;
+    }
+    let bytes = small.read_pixel_bytes();
+    let src = bytes.as_ref();
+    let mut cur = vec![[0_u8; 3]; w * h];
+    for y in 0..h {
+        let row = y * rowstride;
+        for x in 0..w {
+            let idx = row + x * channels;
+            if idx + 2 < src.len() {
+                cur[y * w + x] = [src[idx], src[idx + 1], src[idx + 2]];
+            }
+        }
+    }
+    let mut next = vec![[0_u8; 3]; w * h];
+    for _pass in 0..2 {
+        for y in 0..h {
+            for x in 0..w {
+                let (mut sr, mut sg, mut sb, mut n) = (0_u32, 0_u32, 0_u32, 0_u32);
+                for dy in -RADIUS..=RADIUS {
+                    let ny = (y as isize + dy).clamp(0, h as isize - 1) as usize;
+                    for dx in -RADIUS..=RADIUS {
+                        let nx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
+                        let px = cur[ny * w + nx];
+                        sr += u32::from(px[0]);
+                        sg += u32::from(px[1]);
+                        sb += u32::from(px[2]);
+                        n += 1;
+                    }
+                }
+                next[y * w + x] = [(sr / n) as u8, (sg / n) as u8, (sb / n) as u8];
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    let mut flat = Vec::with_capacity(w * h * 3);
+    for px in cur {
+        flat.extend_from_slice(&px);
+    }
+    Some(gtk::gdk_pixbuf::Pixbuf::from_bytes(
+        &glib::Bytes::from_owned(flat),
+        gtk::gdk_pixbuf::Colorspace::Rgb,
+        false,
+        8,
+        w as i32,
+        h as i32,
+        (w * 3) as i32,
+    ))
+}
+
+pub(in crate::ui) fn sync_if_visible() {
+    PLAY_DETAIL_SYNC.with(|slot| {
+        if let Some(cb) = slot.borrow().clone() {
+            cb();
+        }
+    });
+}
+
+pub(in crate::ui) fn clear() {
+    DETAIL_GENERATION.fetch_add(1, Ordering::Relaxed);
+    PLAY_DETAIL_SYNC.with(|slot| slot.borrow_mut().take());
+    DETAIL_COVER_APPLY.with(|slot| slot.borrow_mut().take());
+}
+
+fn paired_lines(raw: Option<&str>, offset: i64) -> Vec<LyricLine> {
+    raw.map(|raw| {
+        adjusted_lines(
+            &LyricInfo {
+                lyric: raw.to_string(),
+                ..Default::default()
+            },
+            false,
+            offset,
+        )
+    })
+    .unwrap_or_default()
+}
+
+fn find_paired_line(lines: &[LyricLine], target_ms: u64) -> Option<&str> {
+    if lines.is_empty() {
+        return None;
+    }
+    let pos = lines.partition_point(|line| line.time_ms <= target_ms);
+    let mut best: Option<(u64, &str)> = None;
+    for candidate in [pos.checked_sub(1), Some(pos)].into_iter().flatten() {
+        if let Some(line) = lines.get(candidate) {
+            let diff = line.time_ms.abs_diff(target_ms);
+            if diff <= 500 && best.is_none_or(|(best_diff, _)| diff < best_diff) {
+                best = Some((diff, line.text.as_str()));
+            }
+        }
+    }
+    best.map(|(_, text)| text.trim())
+        .filter(|text| !text.is_empty())
+}
+
+pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
+    clear();
+    let detail_generation = DETAIL_GENERATION.load(Ordering::Relaxed);
+    let ui_generation = UI_GENERATION.load(Ordering::Relaxed);
+    let outer = GtkBox::new(Orientation::Vertical, 0);
+    outer.set_hexpand(true);
+    outer.set_vexpand(true);
+
+    let blurred_bg: Rc<RefCell<Option<gtk::gdk_pixbuf::Pixbuf>>> = Rc::new(RefCell::new(None));
+    let ambient_bg = gtk::DrawingArea::new();
+    ambient_bg.set_hexpand(true);
+    ambient_bg.set_vexpand(true);
+    {
+        let state_bg = state.clone();
+        let blurred_bg_c = blurred_bg.clone();
+        ambient_bg.set_draw_func(move |_, cr, w, h| {
+            if state_bg.policy().lightweight {
+                return;
+            }
+            let guard = blurred_bg_c.borrow();
+            let Some(pb) = guard.as_ref() else {
+                return;
+            };
+            let pw = pb.width().max(1) as f64;
+            let ph = pb.height().max(1) as f64;
+            let scale = (w as f64 / pw).max(h as f64 / ph);
+            let _ = cr.save();
+            cr.translate((w as f64 - pw * scale) / 2.0, (h as f64 - ph * scale) / 2.0);
+            cr.scale(scale, scale);
+            cr.set_source_pixbuf(pb, 0.0, 0.0);
+            let _ = cr.paint();
+            let _ = cr.restore();
+
+            let dark = is_dark_theme(&state_bg.settings.read());
+            if dark {
+                cr.set_source_rgba(0.157, 0.196, 0.267, 0.78);
+            } else {
+                cr.set_source_rgba(0.984, 0.992, 0.988, 0.85);
+            }
+            let _ = cr.paint();
+        });
+    }
+
+    let overlay = gtk::Overlay::new();
+    overlay.set_hexpand(true);
+    overlay.set_vexpand(true);
+    overlay.set_child(Some(&ambient_bg));
+
+    let page = GtkBox::new(Orientation::Vertical, 14);
+    page.add_css_class("lx-play-detail");
+    page.set_hexpand(true);
+    page.set_vexpand(true);
+    overlay.add_overlay(&page);
+    // The artwork is decorative. The actual page must contribute its minimum
+    // size, including after a font or lightweight-mode change.
+    overlay.set_measure_overlay(&page, true);
+    outer.append(&overlay);
+
+    // Top bar: return, source/quality tag, lyric micro-offset, desktop lyric toggle.
+    let top = GtkBox::new(Orientation::Horizontal, 10);
+    top.set_valign(Align::Center);
+    let back = Button::with_label("← 返回");
+    back.add_css_class("lx-secondary");
+    {
+        let state = state.clone();
+        back.connect_clicked(move |_| state.toggle_play_detail());
+    }
+    top.append(&back);
+
+    let meta_badge = Label::new(Some("播放详情"));
+    meta_badge.add_css_class("lx-badge");
+    meta_badge.set_halign(Align::Start);
+    top.append(&meta_badge);
+
+    let spacer = GtkBox::new(Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    top.append(&spacer);
+
+    let offset_btn = MenuButton::new();
+    offset_btn.set_label("歌词微调");
+    offset_btn.add_css_class("lx-secondary");
+    offset_btn.add_css_class("lx-lyric-menu");
+    let offset_pop = gtk::Popover::new();
+    offset_pop.add_css_class("lx-lyric-popover");
+    offset_pop.set_has_arrow(false);
+    let offset_box = playback_tools::lyric_offset_controls(state);
+    offset_box.set_margin_top(8);
+    offset_box.set_margin_bottom(8);
+    offset_box.set_margin_start(8);
+    offset_box.set_margin_end(8);
+    {
+        offset_box.append(&gtk::Separator::new(Orientation::Horizontal));
+        let bind_btn = Button::with_label("绑定本地 .lrc 歌词…");
+        bind_btn.add_css_class("lx-menu-item");
+        let state_b = state.clone();
+        let pop_b = offset_pop.downgrade();
+        bind_btn.connect_clicked(move |btn| {
+            let Some(music) = state_b.player.current() else {
+                state_b.toast("请先选择歌曲");
+                return;
+            };
+            if let Some(pop) = pop_b.upgrade() {
+                pop.popdown();
+            }
+            let dialog = FileDialog::new();
+            dialog.set_title("选择本地歌词文件 (.lrc)");
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("LRC 歌词 (*.lrc)"));
+            filter.add_pattern("*.lrc");
+            let filters = gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&filter);
+            dialog.set_filters(Some(&filters));
+            let parent = btn.root().and_downcast::<Window>();
+            let state_w = state_b.clone();
+            let music_id = music.id.clone();
+            dialog.open(parent.as_ref(), None::<&gio::Cancellable>, move |res| {
+                if let Ok(file) = res {
+                    if let Some(path) = file.path() {
+                        crate::core::worker::spawn_work(move || {
+                            match state_w.bind_manual_lyric_file(&music_id, &path) {
+                                Ok(()) => state_w.toast("已绑定本地歌词"),
+                                Err(error) => state_w.toast(format!("绑定歌词失败: {error}")),
+                            }
+                        });
+                    }
+                }
+            });
+        });
+        let clear_btn = Button::with_label("恢复自动歌词");
+        clear_btn.add_css_class("lx-menu-item");
+        let state_c = state.clone();
+        let pop_c = offset_pop.downgrade();
+        clear_btn.connect_clicked(move |_| {
+            let Some(music) = state_c.player.current() else {
+                state_c.toast("请先选择歌曲");
+                return;
+            };
+            if let Some(pop) = pop_c.upgrade() {
+                pop.popdown();
+            }
+            let state_w = state_c.clone();
+            let music_id = music.id.clone();
+            crate::core::worker::spawn_work(move || match state_w.clear_manual_lyric(&music_id) {
+                Ok(()) => state_w.toast("已恢复自动匹配歌词"),
+                Err(error) => state_w.toast(format!("清除手动歌词失败: {error}")),
+            });
+        });
+        offset_box.append(&bind_btn);
+        offset_box.append(&clear_btn);
+    }
+    offset_pop.set_child(Some(&offset_box));
+    offset_btn.set_popover(Some(&offset_pop));
+    top.append(&offset_btn);
+
+    let desk_btn = Button::with_label("桌面歌词");
+    desk_btn.add_css_class("lx-secondary");
+    {
+        let state = state.clone();
+        desk_btn.connect_clicked(move |_| {
+            let enabled = state.update_settings(|s| {
+                s.desktop_lyric_enable = !s.desktop_lyric_enable;
+                s.desktop_lyric_enable
+            });
+            state.persist();
+            bus::emit(UiWake::Lyric);
+            state.toast(if enabled {
+                "已开启桌面歌词"
+            } else {
+                "已关闭桌面歌词"
+            });
+        });
+    }
+    top.append(&desk_btn);
+    page.append(&top);
+
+    // 2-column body: cover + metadata/actions on left, scrollable lyrics on right.
+    let body = GtkBox::new(Orientation::Horizontal, 28);
+    body.set_hexpand(true);
+    body.set_vexpand(true);
+
+    let left = GtkBox::new(Orientation::Vertical, 12);
+    left.set_size_request(320, -1);
+    left.set_valign(Align::Center);
+    left.set_halign(Align::Center);
+
+    let cover_wrap = GtkBox::new(Orientation::Vertical, 0);
+    cover_wrap.add_css_class("lx-detail-cover-wrap");
+    cover_wrap.set_halign(Align::Center);
+    let cover = CoverView::new(260, 18);
+    cover_wrap.append(cover.widget());
+    left.append(&cover_wrap);
+
+    let title = Label::new(Some("未在播放"));
+    title.add_css_class("lx-detail-title");
+    title.set_wrap(true);
+    title.set_max_width_chars(24);
+    title.set_justify(gtk::Justification::Center);
+    title.set_halign(Align::Center);
+    title.set_margin_top(6);
+    left.append(&title);
+
+    let subtitle = Label::new(Some("选择一首歌曲开始播放"));
+    subtitle.add_css_class("lx-detail-sub");
+    subtitle.set_ellipsize(EllipsizeMode::End);
+    subtitle.set_max_width_chars(28);
+    subtitle.set_halign(Align::Center);
+    left.append(&subtitle);
+
+    let controls = GtkBox::new(Orientation::Horizontal, 14);
+    controls.set_halign(Align::Center);
+    controls.set_margin_top(6);
+    let prev_btn = Button::from_icon_name("media-skip-backward-symbolic");
+    prev_btn.add_css_class("lx-dock-ctrl");
+    prev_btn.set_tooltip_text(Some("上一首"));
+    {
+        let state = state.clone();
+        prev_btn.connect_clicked(move |_| state.player.prev());
+    }
+    let play_btn = Button::from_icon_name("media-playback-start-symbolic");
+    play_btn.add_css_class("lx-dock-play");
+    play_btn.set_tooltip_text(Some("播放 / 暂停"));
+    {
+        let state = state.clone();
+        play_btn.connect_clicked(move |_| state.player.toggle());
+    }
+    let next_btn = Button::from_icon_name("media-skip-forward-symbolic");
+    next_btn.add_css_class("lx-dock-ctrl");
+    next_btn.set_tooltip_text(Some("下一首"));
+    {
+        let state = state.clone();
+        next_btn.connect_clicked(move |_| state.player.next());
+    }
+    let fav_btn = Button::with_label("♡");
+    fav_btn.add_css_class("lx-dock-fav");
+    fav_btn.set_tooltip_text(Some("收藏到「我喜欢的音乐」"));
+    {
+        let state = state.clone();
+        fav_btn.connect_clicked(move |btn| {
+            if let Some(music) = state.player.current() {
+                if let Some(loved) = toggle_favorite(&state, &music) {
+                    set_fav(btn, loved);
+                }
+            }
+        });
+    }
+    controls.append(&prev_btn);
+    controls.append(&play_btn);
+    controls.append(&next_btn);
+    controls.append(&fav_btn);
+    left.append(&controls);
+
+    let lyric_list = GtkBox::new(Orientation::Vertical, 10);
+    lyric_list.set_hexpand(true);
+    lyric_list.set_valign(Align::Start);
+    lyric_list.set_margin_top(110);
+    lyric_list.set_margin_bottom(110);
+    lyric_list.set_margin_start(16);
+    lyric_list.set_margin_end(16);
+
+    let lyric_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .hexpand(true)
+        .vexpand(true)
+        .child(&lyric_list)
+        .build();
+    lyric_scroll.add_css_class("lx-detail-lyrics");
+    lyric_scroll.set_has_frame(false);
+
+    body.append(&left);
+    body.append(&lyric_scroll);
+    page.append(&body);
+
+    let last_track_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let last_lyric_key: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+    let last_lines: Rc<RefCell<Arc<[LyricLine]>>> = Rc::new(RefCell::new(Arc::from([])));
+    let last_favorite_revision = Rc::new(Cell::new(None));
+    let last_background_style = Rc::new(Cell::new(None));
+    let line_widgets: Rc<RefCell<Vec<(u64, Button)>>> = Rc::new(RefCell::new(Vec::new()));
+    let last_active_idx: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+    let cover_gen = Arc::new(AtomicU64::new(0));
+
+    {
+        let cover_c = cover.clone();
+        let cover_gen_ui = cover_gen.clone();
+        let blurred_bg_c = blurred_bg.clone();
+        let ambient_bg_c = ambient_bg.clone();
+        DETAIL_COVER_APPLY.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::new(move |gen: u64, bytes: Option<Vec<u8>>| {
+                if cover_gen_ui.load(Ordering::Relaxed) != gen {
+                    return;
+                }
+                let pixbuf = bytes.as_deref().and_then(decode_cover_pixbuf);
+                *blurred_bg_c.borrow_mut() = pixbuf.as_ref().and_then(blur_cover_pixbuf);
+                ambient_bg_c.queue_draw();
+                cover_c.set_pixbuf(pixbuf);
+            }) as Rc<dyn Fn(u64, Option<Vec<u8>>)>)
+        });
+    }
+
+    let sync_fn = {
+        let state = state.clone();
+        let cover = cover.clone();
+        let title = title.clone();
+        let subtitle = subtitle.clone();
+        let meta_badge = meta_badge.clone();
+        let play_btn = play_btn.clone();
+        let fav_btn = fav_btn.clone();
+        let lyric_list = lyric_list.clone();
+        let lyric_scroll = lyric_scroll.clone();
+        let last_track_id = last_track_id.clone();
+        let last_lyric_key = last_lyric_key.clone();
+        let line_widgets = line_widgets.clone();
+        let last_active_idx = last_active_idx.clone();
+        let cover_gen = cover_gen.clone();
+        let blurred_bg = blurred_bg.clone();
+        let ambient_bg = ambient_bg.clone();
+
+        Rc::new(move || {
+            let policy = state.policy();
+            if *state.navigation.page.lock() != Page::PlayDetail || !policy.ui_tick_enabled {
+                return;
+            }
+            let background_style = (policy.lightweight, is_dark_theme(&state.settings.read()));
+            if last_background_style.replace(Some(background_style)) != Some(background_style) {
+                ambient_bg.queue_draw();
+            }
+            let playing = state.player.is_playing();
+            play_btn.set_icon_name(if playing {
+                "media-playback-pause-symbolic"
+            } else {
+                "media-playback-start-symbolic"
+            });
+
+            let current = state.player.current();
+            let Some(music) = current else {
+                if last_track_id.borrow().is_some() {
+                    cover_gen.fetch_add(1, Ordering::Relaxed);
+                    cover.set_pixbuf(None);
+                    *blurred_bg.borrow_mut() = None;
+                    ambient_bg.queue_draw();
+                    *last_track_id.borrow_mut() = None;
+                }
+                title.set_text("未在播放");
+                subtitle.set_text("选择一首歌曲开始播放");
+                meta_badge.set_text("播放详情");
+                set_fav(&fav_btn, false);
+                if *last_lyric_key.borrow() != "empty" {
+                    *last_lines.borrow_mut() = Arc::from([]);
+                    last_favorite_revision.set(None);
+                    *last_lyric_key.borrow_mut() = String::from("empty");
+                    line_widgets.borrow_mut().clear();
+                    last_active_idx.set(None);
+                    while let Some(child) = lyric_list.first_child() {
+                        lyric_list.remove(&child);
+                    }
+                    let placeholder = Label::new(Some("暂无正在播放的歌曲"));
+                    placeholder.add_css_class("lx-sub");
+                    placeholder.set_margin_top(48);
+                    lyric_list.append(&placeholder);
+                }
+                return;
+            };
+
+            let track_changed = last_track_id.borrow().as_deref() != Some(music.id.as_str());
+            if track_changed {
+                *blurred_bg.borrow_mut() = None;
+                ambient_bg.queue_draw();
+                *last_track_id.borrow_mut() = Some(music.id.clone());
+                cover.set_music(&music);
+                title.set_text(&music.name);
+                let sub_text = if music.album.is_empty() {
+                    music.singer.clone()
+                } else {
+                    format!("{} · {}", music.singer, music.album)
+                };
+                subtitle.set_text(&sub_text);
+                meta_badge.set_text(&format!(
+                    "{} · {}",
+                    music.source.short(),
+                    state.settings.read().play_quality.as_str()
+                ));
+
+                let my_gen = cover_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                let state_w = state.clone();
+                let music_w = (*music).clone();
+                let gen_w = cover_gen.clone();
+                crate::core::worker::spawn_work(move || {
+                    if DETAIL_GENERATION.load(Ordering::Relaxed) != detail_generation
+                        || gen_w.load(Ordering::Relaxed) != my_gen
+                    {
+                        return;
+                    }
+                    let bytes = fetch_track_cover_bytes(&state_w, &music_w);
+                    if gen_w.load(Ordering::Relaxed) != my_gen {
+                        return;
+                    }
+                    let _ = glib::idle_add_once(move || {
+                        if UI_GENERATION.load(Ordering::Relaxed) != ui_generation
+                            || DETAIL_GENERATION.load(Ordering::Relaxed) != detail_generation
+                        {
+                            return;
+                        }
+                        DETAIL_COVER_APPLY.with(|slot| {
+                            if let Some(apply) = slot.borrow().clone() {
+                                apply(my_gen, bytes);
+                            }
+                        });
+                    });
+                });
+            }
+            let revision = state.db.revision();
+            let favorite_changed = last_favorite_revision.replace(Some(revision)) != Some(revision);
+            if track_changed || favorite_changed {
+                let loved = state
+                    .db
+                    .try_has_in_list(crate::core::models::LIST_LOVE, &music.id)
+                    .unwrap_or(false);
+                set_fav(&fav_btn, loved);
+            }
+
+            let (
+                font_size,
+                align_str,
+                zoom_active,
+                prefer_lx,
+                show_trans,
+                show_roma,
+                swap_trans_roma,
+            ) = {
+                let s = state.settings.read();
+                (
+                    s.play_detail_font_size.clamp(12, 64),
+                    s.play_detail_align.clone(),
+                    s.play_detail_zoom_active,
+                    s.is_play_lxlrc,
+                    s.is_show_lyric_translation,
+                    s.is_show_lyric_roma,
+                    s.swap_lyric_trans_roma,
+                )
+            };
+
+            let lyric_key = format!(
+                "{}|{font_size}|{align_str}|{zoom_active}|{prefer_lx}|{show_trans}|{show_roma}|{swap_trans_roma}",
+                music.id
+            );
+            let lines = state.player.lyric_lines(prefer_lx);
+
+            // Player replaces the parsed Arc on lyric/offset edits. Comparing its
+            // identity also catches lxlyric edits without hashing all lyrics per tick.
+            if *last_lyric_key.borrow() != lyric_key || !Arc::ptr_eq(&last_lines.borrow(), &lines) {
+                *last_lines.borrow_mut() = lines.clone();
+                let lyric_info = state.player.lyric();
+                let offset = state.player.lyric_offset_ms();
+                *last_lyric_key.borrow_mut() = lyric_key;
+                last_active_idx.set(None);
+                line_widgets.borrow_mut().clear();
+                while let Some(child) = lyric_list.first_child() {
+                    lyric_list.remove(&child);
+                }
+                if lines.is_empty() {
+                    let placeholder = Label::new(Some("暂无滚动歌词"));
+                    placeholder.add_css_class("lx-sub");
+                    placeholder.set_margin_top(48);
+                    lyric_list.append(&placeholder);
+                } else {
+                    let tlines = if show_trans {
+                        paired_lines(lyric_info.tlyric.as_deref(), offset)
+                    } else {
+                        Vec::new()
+                    };
+                    let rlines = if show_roma {
+                        paired_lines(lyric_info.rlyric.as_deref(), offset)
+                    } else {
+                        Vec::new()
+                    };
+                    let (halign, xalign) = match align_str.as_str() {
+                        "left" => (Align::Start, 0.0),
+                        "right" => (Align::End, 1.0),
+                        _ => (Align::Center, 0.5),
+                    };
+                    let attrs = pango::AttrList::new();
+                    // Match the UI's pixel sizes instead of interpreting the
+                    // setting as points, which grows again with the font DPI.
+                    attrs.insert(pango::AttrSize::new_size_absolute(font_size * pango::SCALE));
+
+                    let mut widgets = Vec::with_capacity(lines.len());
+                    for line in lines.iter() {
+                        let mut text = line.text.trim().to_string();
+                        if text.is_empty() {
+                            text = String::from("· · ·");
+                        }
+                        let trans = find_paired_line(&tlines, line.time_ms);
+                        let roma = find_paired_line(&rlines, line.time_ms);
+                        let extras = if swap_trans_roma {
+                            [roma, trans]
+                        } else {
+                            [trans, roma]
+                        };
+                        for extra in extras.into_iter().flatten() {
+                            text.push('\n');
+                            text.push_str(extra);
+                        }
+
+                        let lbl = Label::new(Some(&text));
+                        lbl.set_wrap(true);
+                        lbl.set_halign(halign);
+                        lbl.set_xalign(xalign);
+                        lbl.set_attributes(Some(&attrs));
+                        lbl.set_justify(match align_str.as_str() {
+                            "left" => gtk::Justification::Left,
+                            "right" => gtk::Justification::Right,
+                            _ => gtk::Justification::Center,
+                        });
+
+                        let btn = Button::new();
+                        btn.add_css_class("lx-detail-lyric-btn");
+                        btn.set_has_frame(false);
+                        btn.set_halign(Align::Fill);
+                        btn.set_hexpand(true);
+                        btn.set_child(Some(&lbl));
+
+                        let state_seek = state.clone();
+                        let track_id = music.id.clone();
+                        let time_ms = line.time_ms;
+                        btn.connect_clicked(move |_| {
+                            let player = state_seek.player.clone();
+                            let track_id = track_id.clone();
+                            crate::core::worker::spawn_urgent(move || {
+                                player.set_position(&track_id, time_ms);
+                            });
+                        });
+
+                        lyric_list.append(&btn);
+                        widgets.push((line.time_ms, btn));
+                    }
+                    *line_widgets.borrow_mut() = widgets;
+                }
+            }
+
+            let widgets = line_widgets.borrow();
+            if widgets.is_empty() {
+                return;
+            }
+            let pos = state.player.position_ms();
+            let active_idx = current_line(&lines, pos);
+            let active_opt = widgets
+                .get(active_idx)
+                .filter(|(t, _)| *t <= pos)
+                .map(|_| active_idx);
+
+            if last_active_idx.get() != active_opt {
+                if let Some(prev) = last_active_idx.get() {
+                    if let Some((_, prev_btn)) = widgets.get(prev) {
+                        prev_btn.remove_css_class("active");
+                        prev_btn.remove_css_class("active-zoom");
+                    }
+                }
+                if let Some(next_idx) = active_opt {
+                    if let Some((_, next_btn)) = widgets.get(next_idx) {
+                        next_btn.add_css_class("active");
+                        if zoom_active {
+                            next_btn.add_css_class("active-zoom");
+                        }
+                        if let Some(bounds) = next_btn.compute_bounds(&lyric_list) {
+                            let vadj = lyric_scroll.vadjustment();
+                            let page_h = vadj.page_size();
+                            if page_h > 1.0 {
+                                let center = bounds.y() as f64 + bounds.height() as f64 / 2.0;
+                                let target = (center - page_h / 2.0)
+                                    .clamp(0.0, (vadj.upper() - page_h).max(0.0));
+                                vadj.set_value(target);
+                            }
+                        }
+                    }
+                }
+                last_active_idx.set(active_opt);
+            }
+        }) as Rc<dyn Fn()>
+    };
+
+    PLAY_DETAIL_SYNC.with(|slot| *slot.borrow_mut() = Some(sync_fn.clone()));
+    sync_fn();
+    outer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paired_lyrics_follow_manual_offset_and_file_offset() {
+        let original = paired_lines(Some("[offset:200]\n[00:01.00]原文"), 1200);
+        let translation = paired_lines(Some("[offset:200]\n[00:01.00]translation"), 1200);
+        assert_eq!(original[0].time_ms, 2000);
+        assert_eq!(
+            find_paired_line(&translation, original[0].time_ms),
+            Some("translation")
+        );
+        assert!(paired_lines(None, 1200).is_empty());
+    }
+}

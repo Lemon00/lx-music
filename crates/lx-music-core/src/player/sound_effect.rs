@@ -43,6 +43,8 @@ pub struct SharedFx {
     pub viz_enable: AtomicBool,
     /// Runtime demand from a frontend, independent of the desktop preference.
     pub(crate) frontend_viz_enable: AtomicBool,
+    /// Policy gate (false in lightweight mode to forcibly suspend spectrum sampling).
+    pub(crate) policy_viz_allowed: AtomicBool,
 }
 
 impl Default for SharedFx {
@@ -56,6 +58,7 @@ impl Default for SharedFx {
             ir: Mutex::new(Vec::new()),
             viz_enable: AtomicBool::new(false),
             frontend_viz_enable: AtomicBool::new(false),
+            policy_viz_allowed: AtomicBool::new(true),
         }
     }
 }
@@ -92,7 +95,9 @@ impl SharedFx {
     }
 
     fn visualization_enabled(&self) -> bool {
-        self.viz_enable.load(Ordering::Relaxed) || self.frontend_viz_enable.load(Ordering::Relaxed)
+        self.policy_viz_allowed.load(Ordering::Relaxed)
+            && (self.viz_enable.load(Ordering::Relaxed)
+                || self.frontend_viz_enable.load(Ordering::Relaxed))
     }
 }
 

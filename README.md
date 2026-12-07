@@ -26,6 +26,10 @@ cargo run -p lx-music-tui --release
 
 歌词页（按 `6`）的特效覆盖整个歌词面板，并在歌词、翻译及文字间空格周围留白。按 `v` 切换柱状频谱、对称蝶翼、双轨波纹、音符矩阵、星环脉冲，按 `e` 开关特效。柱状和蝶翼随实际音频变化，暂停时逐渐回落；TUI 会按需开启采样，无需打开桌面版的音频可视化设置。启动时传入 `--no-fx` 可关闭特效。
 
+歌单页（按 `2`）支持 `/` 或 `Ctrl+F` 搜索歌名、歌手和专辑，Enter 提交；`[` / `]` 或 PageUp / PageDown 翻页，每页最多 100 首。过滤时 Enter 播放当前页，Esc 清除过滤并恢复完整歌单；输入中按 Esc 仅取消编辑。查询在工作池执行，快速切换时过时结果会被丢弃。
+
+TUI 空闲且频谱回落后只等待事件，不再每 65 毫秒重绘。播放中保留特效刷新；关闭特效时，歌词页每 200 毫秒、其他页面每秒更新。暂停中的睡眠定时器按截止时间等待，操作仍会立即唤醒控制线程。设计复核与后续计划见 [轻量功能路线图](lightweight_feature_roadmap.md)。
+
 ### GTK4 桌面版 (`lx-music`)，需要 Rust 1.89+ 与 GTK4 4.12+ 开发环境（`pkg-config gtk4`）：
 
 ```
@@ -98,6 +102,14 @@ GitHub Actions: push a `v*` tag or run the `release` workflow. Artifacts are upl
 
 这些功能复用现有工作池与界面刷新，没有新增常驻轮询、定时保存或音频预加载。队列、搜索和分页在使用时仍有计算及内存成本。说明与验证记录见 `docs/lightweight-features-2026-11-26.md`。
 
+## 日常工具（2026-12-07）
+
+GTK 顶栏“工具”或 `Ctrl+K` 打开命令面板；TUI 同样使用 `Ctrl+K`。支持查找本地歌曲和歌单、页面跳转、播控、主题及轻量模式切换，并提供最近播放/次数统计、音源状态与手动重试/换源、失效文件巡检与路径重新定位。播放统计保留最近 10000 次有效会话；巡检和候选查询由用户触发，清空记录与更新路径需要确认。
+
+队列支持调序和保存为新歌单：GTK 在队列抽屉中用箭头或拖拽操作；TUI 按 `L` 打开、`Tab` 切换分区，`U`/`D` 调序、`s` 保存。同一歌曲可按独立队列条目操作；保存时沿用歌单的 ID 去重规则，并提示合并数量。
+
+功能边界、资源上限和验证记录见 [日常工具实现记录](docs/productivity-features-2026-12-07.md)。Windows/Linux 四场景性能验收仍待完成。
+
 ## Custom source
 
 Settings → 基本设置 → 「从文件导入」/「导入粘贴内容」。支持两种源，可同时使用。
@@ -127,9 +139,9 @@ HTTP 源用于扩展搜索等接口，不用于播放 URL 解析。未配置 JS 
 
 同步导出服务仅监听本机回环地址，没有跨设备认证协议；跨机使用需要另行配置安全隧道，不要直接转发未认证端口到公网。端口绑定失败会显示提示。
 
-不依赖 GTK 或显示服务的应用层回归：`cargo test --locked --no-default-features --lib`。仍需平台音频库的构建依赖（Linux 为 ALSA 开发包）；测试不打开音频设备。
+不依赖 GTK 或显示服务的共享核心及 TUI 回归：`cargo test --locked -p lx-music-core -p lx-music-tui`。仍需平台音频库的构建依赖（Linux 为 ALSA 开发包）；测试不打开音频设备。根包的 `--no-default-features --lib` 不会运行依赖包中的核心单元测试。
 
-其它离线回归：`node scripts/test-bootstrap.mjs`、`node scripts/test-source-fixture.mjs`、`python scripts/test-db-migration.py`。完整桌面回归使用 `cargo test --locked`；Linux GTK CSS 验证需要显示服务，CI 使用 `xvfb-run -a cargo test --locked`。真实平台联网测试默认忽略，只有明确授权时才执行 `cargo test -- --ignored`。
+其它离线回归：`node scripts/test-bootstrap.mjs`、`python scripts/test-db-migration.py`。可选的第三方源验证为 `node scripts/test-source-fixture.mjs <墨澜聚合音源_lyric_v2.1.0.js路径>`，该源文件不随仓库提供。完整桌面回归使用 `cargo test --locked --workspace --all-targets`；Linux GTK CSS 验证需要显示服务，CI 使用 `xvfb-run -a cargo test --locked --workspace --all-targets`。真实平台联网测试默认忽略，只有明确授权时才执行 `cargo test -- --ignored`。
 
 模块边界、配置生效时机与验证记录见 `docs/architecture-2026-11-25.md`。
 
@@ -139,7 +151,7 @@ HTTP 源用于扩展搜索等接口，不用于播放 URL 解析。未配置 JS 
 
 ## Open API
 
-Enable in settings (restart). Default `127.0.0.1:23330`.
+Enable in settings. Enablement, port and token changes apply automatically. Default `127.0.0.1:23330`.
 
 `/status` `/play` `/pause` `/toggle` `/next` `/prev`
 

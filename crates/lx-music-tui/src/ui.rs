@@ -38,6 +38,87 @@ pub fn draw<B: Backend>(frame: &mut Frame<B>, app: &App) {
     draw_playbar(frame, app, root[2]);
     draw_toast_pill(frame, app, area);
     draw_popup(frame, app, area);
+    draw_tools(frame, app, area);
+}
+
+fn draw_tools<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
+    let th = app.theme();
+    if let Some(view) = &app.tools {
+        let rect = centered_rect(90, 90, area);
+        frame.render_widget(Clear, rect);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Min(1),
+                Constraint::Length(3),
+            ])
+            .split(rect);
+        let input = if view.folder_input {
+            format!("新目录: {}", view.input)
+        } else {
+            format!("Ctrl+K 命令 · {}", view.input)
+        };
+        frame.render_widget(
+            Paragraph::new(input)
+                .block(th.modal_block("F2最近 · F3次数 · F4音源 · F5巡检 · F6新目录")),
+            chunks[0],
+        );
+        let items = view
+            .page
+            .rows
+            .iter()
+            .map(|row| ListItem::new(row.label.clone()))
+            .collect::<Vec<_>>();
+        let list = List::new(items)
+            .block(th.modal_block(if view.loading {
+                "正在加载…"
+            } else {
+                &view.page.title
+            }))
+            .highlight_style(th.selected_row_style(true))
+            .highlight_symbol("▸ ");
+        let mut selected = ListState::default().with_selected(Some(view.selected));
+        frame.render_stateful_widget(list, chunks[1], &mut selected);
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{}\n↑↓ 选择 · Enter 执行 · PgUp/PgDn 翻页 · Esc 关闭/取消",
+                view.message
+            ))
+            .wrap(Wrap { trim: false }),
+            chunks[2],
+        );
+    } else if let Some(view) = &app.queue_view {
+        let rect = centered_rect(88, 85, area);
+        frame.render_widget(Clear, rect);
+        let songs: &[_] = match view.section {
+            lx_music_core::player::queue::QueueSection::Later => &view.snapshot.later,
+            _ => &view.snapshot.songs,
+        };
+        let title = if let Some(name) = &view.name {
+            format!("保存为歌单: {name} · Enter 确认 · Esc 取消")
+        } else {
+            format!(
+                "{} · Tab切换 · U/D调序 · n下一首 · x移除 · s保存 · r刷新",
+                if view.section == lx_music_core::player::queue::QueueSection::Later {
+                    "稍后播放"
+                } else {
+                    "当前列表"
+                }
+            )
+        };
+        let items = songs
+            .iter()
+            .enumerate()
+            .map(|(i, song)| ListItem::new(format!("{}. {}", i + 1, song.display_title())))
+            .collect::<Vec<_>>();
+        let list = List::new(items)
+            .block(th.modal_block(title))
+            .highlight_style(th.selected_row_style(true))
+            .highlight_symbol("▸ ");
+        let mut selected = ListState::default().with_selected(Some(view.selected));
+        frame.render_stateful_widget(list, rect, &mut selected);
+    }
 }
 
 fn draw_header<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
@@ -170,14 +251,21 @@ fn draw_search<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         .split(area);
 
     let search_focused = app.input_mode == InputMode::SearchQuery;
-    let kind_label = if app.search_is_songlist { "歌单" } else { "单曲" };
+    let kind_label = if app.search_is_songlist {
+        "歌单"
+    } else {
+        "单曲"
+    };
     let prompt_title = if area.width >= 76 {
         format!(
             "搜索 · / 输入 · Tab 换源 · t 切换[{kind_label}] · [/] 翻页 (第 {} 页 / 共 {} 条)",
             app.search_page, app.search_total
         )
     } else {
-        format!("搜索 [{kind_label}] 第{}页 ({})", app.search_page, app.search_total)
+        format!(
+            "搜索 [{kind_label}] 第{}页 ({})",
+            app.search_page, app.search_total
+        )
     };
     let block = th.panel_block(prompt_title, search_focused);
     let inner = block.inner(chunks[0]);
@@ -372,15 +460,51 @@ fn draw_playlists<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     let mut state = ListState::default().with_selected(Some(app.playlist_idx));
     frame.render_stateful_widget(list, left_area, &mut state);
 
+    let right_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(0)])
+        .split(right_area);
+    let searching = app.input_mode == InputMode::PlaylistSearch;
+    let query = if searching {
+        format!("{}▏", app.input_buf)
+    } else if app.playlist_query.is_empty() {
+        "按 / 或 Ctrl+F 搜索歌名、歌手、专辑".into()
+    } else {
+        format!("{} · Esc 清除 · [ / ] 翻页", app.playlist_query)
+    };
+    frame.render_widget(
+        Paragraph::new(query)
+            .style(Style::default().fg(if searching { th.accent_ink } else { th.muted }))
+            .block(th.panel_block("歌单内搜索 · Enter 提交", searching)),
+        right_rows[0],
+    );
     let title = app
         .playlists
         .get(app.playlist_idx)
-        .map(|(p, c)| format!("{} ({c} 首 · Tab 切栏 · Enter 播放 · x 移除)", p.name))
+        .map(|(p, c)| {
+            if app.playlist_loading {
+                format!("{} · 加载中 {}", p.name, widgets::spinner_frame(app.tick))
+            } else if app.playlist_query.is_empty() {
+                format!("{} ({c} 首 · Tab 切栏 · Enter 播放 · x 移除)", p.name)
+            } else {
+                format!(
+                    "{} · 第 {} 页{} · {} 首 · Enter 播放当前页",
+                    p.name,
+                    app.playlist_page,
+                    if app.playlist_has_more {
+                        "（有下一页）"
+                    } else {
+                        ""
+                    },
+                    app.playlist_songs.len()
+                )
+            }
+        })
         .unwrap_or_else(|| "歌曲列表".into());
     draw_song_table(
         frame,
         app,
-        right_area,
+        right_rows[1],
         &title,
         &app.playlist_songs,
         app.playlist_song_idx,
@@ -619,7 +743,13 @@ fn draw_lyrics<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     let card_inner = card_block.inner(card_area);
     frame.render_widget(card_block, card_area);
     let current = app.state.player.current();
-    let quality = app.state.settings.read().play_quality.as_str().to_uppercase();
+    let quality = app
+        .state
+        .settings
+        .read()
+        .play_quality
+        .as_str()
+        .to_uppercase();
     let (title, artist, album, badge) = match &current {
         Some(m) => (
             m.name.as_str(),
@@ -1203,9 +1333,19 @@ fn draw_playbar<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         0.0
     };
     let vol = (app.state.player.volume() * 100.0).round() as u32;
-    let mute_tag = if app.state.player.is_muted() { "🔇" } else { "🔊" };
+    let mute_tag = if app.state.player.is_muted() {
+        "🔇"
+    } else {
+        "🔊"
+    };
     let mode_label = app.state.player.mode().label();
-    let quality_badge = app.state.settings.read().play_quality.as_str().to_uppercase();
+    let quality_badge = app
+        .state
+        .settings
+        .read()
+        .play_quality
+        .as_str()
+        .to_uppercase();
 
     let right_w = if inner.width >= 96 {
         44
@@ -1401,17 +1541,16 @@ fn draw_popup<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
                 Line::from("  + / -          音量增减"),
                 Line::from("  m / M          播放模式 / 静音"),
                 Line::from("  C              切换主题配色"),
-                Line::from("  L              稍后播放队列"),
+                Line::from("  L              播放队列（Tab切换 / U D调序 / s保存）"),
+                Line::from("  Ctrl+K         命令、最近播放、音源与文件工具"),
                 Line::from("  v / e          歌词背景模式 / 开关特效"),
-                Line::from("  /              快速搜索"),
+                Line::from("  / / Ctrl+F     搜索（歌单页为歌单内搜索）"),
                 Line::from("  q / Ctrl+C     退出程序"),
             ];
             let list_lines = vec![
                 Line::from(Span::styled(
                     "列表 / 歌单 / 歌词 / 设置",
-                    Style::default()
-                        .fg(th.accent)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
                 )),
                 Line::from("  j / k / ↑ / ↓  上下移动"),
                 Line::from("  Tab / h / l    切换分栏或音源"),
@@ -1419,6 +1558,7 @@ fn draw_popup<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
                 Line::from("  Enter          播放 / 进入 / 切换"),
                 Line::from("  f / a / l / d  收藏/加单/稍后/下载"),
                 Line::from("  c / r / x      新建/重命名/删除"),
+                Line::from("  [ / ] / Esc    歌单搜索翻页 / 清除"),
                 Line::from("  [ / ] / 0      歌词微调 ±100ms/归零"),
                 Line::from("  T              开关翻译歌词"),
                 Line::from("  ← / → (设置页) 切换开关与选项"),
@@ -1451,22 +1591,6 @@ fn draw_popup<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
                 .playlists
                 .iter()
                 .map(|(p, c)| ListItem::new(format!("{} ({c})", p.name)))
-                .collect();
-            let list = List::new(items)
-                .block(block)
-                .highlight_style(th.selected_row_style(true))
-                .highlight_symbol("▸ ");
-            let mut state = ListState::default().with_selected(Some(*selected));
-            frame.render_stateful_widget(list, popup_area, &mut state);
-        }
-        Popup::LaterQueue { selected } => {
-            let popup_area = centered_rect(64, 64, area);
-            frame.render_widget(Clear, popup_area);
-            let queue = app.state.player.later_queue();
-            let block = th.modal_block(format!("稍后播放队列 ({} 首 · x移除 · C清空)", queue.len()));
-            let items: Vec<ListItem> = queue
-                .iter()
-                .map(|m| ListItem::new(format!("{} - {}", m.name, m.singer)))
                 .collect();
             let list = List::new(items)
                 .block(block)

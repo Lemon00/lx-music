@@ -276,6 +276,14 @@ fn search_mg(http: &HttpClient, keyword: &str, page: u32) -> Result<SearchResult
 /// Searches every online source for `name + singer`, then keeps the best few
 /// matches so the playbar “换源” UI can offer a short pick list.
 pub fn find_music(http: &HttpClient, music: &MusicInfo) -> Vec<MusicInfo> {
+    find_music_cancellable(http, music, &|| false)
+}
+
+pub fn find_music_cancellable(
+    http: &HttpClient,
+    music: &MusicInfo,
+    cancelled: &dyn Fn() -> bool,
+) -> Vec<MusicInfo> {
     let keyword = format!("{} {}", music.name.trim(), music.singer.trim());
     let keyword = keyword.trim();
     if keyword.is_empty() {
@@ -288,6 +296,9 @@ pub fn find_music(http: &HttpClient, music: &MusicInfo) -> Vec<MusicInfo> {
     let mut per_source: Vec<(Source, Vec<MusicInfo>)> = Vec::new();
 
     for chunk in sources.chunks(crate::core::mem::SEARCH_PARALLEL) {
+        if cancelled() {
+            return Vec::new();
+        }
         let handles: Vec<_> = chunk
             .iter()
             .map(|&src| {
@@ -313,6 +324,9 @@ pub fn find_music(http: &HttpClient, music: &MusicInfo) -> Vec<MusicInfo> {
     }
 
     let mut ranked = Vec::new();
+    if cancelled() {
+        return Vec::new();
+    }
     for (src, list) in per_source {
         let _ = src;
         let mut best: Vec<(i32, MusicInfo)> = list

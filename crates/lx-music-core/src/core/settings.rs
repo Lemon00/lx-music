@@ -2,6 +2,15 @@ use crate::core::models::{PlayMode, Quality};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LightweightMode {
+    #[default]
+    Off,
+    On,
+    AutoTray,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -150,6 +159,11 @@ pub struct Settings {
     pub last_leaderboard_id: String,
     pub last_songlist_source: String,
     pub last_songlist_sort: String,
+
+    pub lightweight_mode: LightweightMode,
+    pub lightweight_bypass_dsp: bool,
+    pub lightweight_keep_desktop_lyric: bool,
+    pub lightweight_evict_idle_pages: bool,
 }
 
 impl Default for Settings {
@@ -312,9 +326,9 @@ impl Default for Settings {
             open_api_bind_lan: false,
             open_api_token: String::new(),
 
-            theme_id: "ios_alpine_light".into(),
-            theme_light_id: "ios_alpine_light".into(),
-            theme_dark_id: "deep_space".into(),
+            theme_id: "morning_mint".into(),
+            theme_light_id: "morning_mint".into(),
+            theme_dark_id: "nordic_mist_slate".into(),
 
             odc_clear_search_input: false,
             odc_clear_search_list: false,
@@ -327,6 +341,11 @@ impl Default for Settings {
             last_leaderboard_id: "kw__16".into(),
             last_songlist_source: "kw".into(),
             last_songlist_sort: "new".into(),
+
+            lightweight_mode: LightweightMode::Off,
+            lightweight_bypass_dsp: false,
+            lightweight_keep_desktop_lyric: false,
+            lightweight_evict_idle_pages: false,
         }
     }
 }
@@ -701,5 +720,27 @@ mod tests {
             ..Settings::default()
         };
         assert!(settings.export_json().is_err());
+    }
+
+    #[test]
+    fn lightweight_fields_default_for_legacy_json_and_roundtrip() {
+        let legacy = Settings::import_json(r#"{"volume": 0.6}"#).unwrap();
+        assert_eq!(legacy.lightweight_mode, LightweightMode::Off);
+        assert!(!legacy.lightweight_bypass_dsp);
+        assert!(!legacy.lightweight_keep_desktop_lyric);
+        assert!(!legacy.lightweight_evict_idle_pages);
+
+        let configured = Settings {
+            lightweight_mode: LightweightMode::AutoTray,
+            lightweight_bypass_dsp: true,
+            lightweight_keep_desktop_lyric: true,
+            lightweight_evict_idle_pages: true,
+            ..Settings::default()
+        };
+        let roundtrip = Settings::import_json(&configured.export_json().unwrap()).unwrap();
+        assert_eq!(roundtrip.lightweight_mode, LightweightMode::AutoTray);
+        assert!(roundtrip.lightweight_bypass_dsp);
+        assert!(roundtrip.lightweight_keep_desktop_lyric);
+        assert!(roundtrip.lightweight_evict_idle_pages);
     }
 }

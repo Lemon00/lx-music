@@ -12,6 +12,22 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
+thread_local! {
+    static LYRIC_SYNC: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+pub fn sync() {
+    LYRIC_SYNC.with(|slot| {
+        if let Some(cb) = slot.borrow().clone() {
+            cb();
+        }
+    });
+}
+
+pub fn clear_sync() {
+    LYRIC_SYNC.with(|slot| slot.borrow_mut().take());
+}
+
 pub fn open(state: &Arc<AppState>) -> Window {
     let settings = state.settings.read().clone();
     let win = Window::builder()
@@ -93,24 +109,31 @@ pub fn open(state: &Arc<AppState>) -> Window {
     let area_tick = area.downgrade();
     let win_tick = win.downgrade();
     let closed = Rc::new(Cell::new(false));
+    let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     let closed_signal = closed.clone();
+    let timer_close = timer.clone();
     win.connect_close_request(move |_| {
         closed_signal.set(true);
+        if let Some(id) = timer_close.borrow_mut().take() {
+            id.remove();
+        }
+        clear_sync();
         glib::Propagation::Proceed
     });
     let last_chrome = Rc::new(RefCell::new(String::new()));
     let last_draw = Rc::new(RefCell::new(0u64));
-    let idle_ticks = Rc::new(Cell::new(0u32));
-    glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+
+    let tick_once = Rc::new(move || -> bool {
         let (Some(win_tick), Some(area_tick)) = (win_tick.upgrade(), area_tick.upgrade()) else {
-            return glib::ControlFlow::Break;
+            return false;
         };
-        let enable = state_tick.settings.read().desktop_lyric_enable;
-        if !enable || closed.get() {
-            return glib::ControlFlow::Break;
+        let policy = state_tick.policy();
+        if !policy.desktop_lyric || closed.get() {
+            return false;
         }
         let playing = state_tick.player.is_playing();
-        let (opacity, always_on_top, always_on_top_loop, lock_screen, pause_hide, audio_viz) = {
+        let audio_viz = policy.visualization;
+        let (opacity, always_on_top, always_on_top_loop, lock_screen, pause_hide) = {
             let s = state_tick.settings.read();
             (
                 s.desktop_lyric_opacity,
@@ -118,19 +141,8 @@ pub fn open(state: &Arc<AppState>) -> Window {
                 s.desktop_lyric_always_on_top_loop,
                 s.desktop_lyric_lock_screen,
                 s.desktop_lyric_pause_hide,
-                s.audio_visualization,
             )
         };
-        // When paused without visualization, wake less often.
-        if !playing && !audio_viz {
-            let n = idle_ticks.get().saturating_add(1);
-            idle_ticks.set(n);
-            if n % 4 != 0 {
-                return glib::ControlFlow::Continue;
-            }
-        } else {
-            idle_ticks.set(0);
-        }
         if !playing && audio_viz {
             state_tick.player.tick_spectrum();
         }
@@ -151,7 +163,7 @@ pub fn open(state: &Arc<AppState>) -> Window {
             area_tick.set_visible(true);
             let next = {
                 let s = state_tick.settings.read();
-                build_snapshot_locked(&state_tick, &s)
+                build_snapshot_locked(&state_tick, &s, audio_viz)
             };
             let key = next.draw_key();
             if *last_draw.borrow() != key {
@@ -160,8 +172,46 @@ pub fn open(state: &Arc<AppState>) -> Window {
                 area_tick.queue_draw();
             }
         }
-        glib::ControlFlow::Continue
+        let viz_settling = audio_viz
+            && state_tick
+                .player
+                .spectrum()
+                .iter()
+                .any(|&value| value > 0.001);
+        playing || viz_settling
     });
+
+    let ensure_synced = {
+        let tick_once = tick_once.clone();
+        let timer = timer.clone();
+        Rc::new(move || {
+            let keep = tick_once();
+            if !keep {
+                if let Some(id) = timer.borrow_mut().take() {
+                    id.remove();
+                }
+                return;
+            }
+            if timer.borrow().is_some() {
+                return;
+            }
+            let tick_timer = tick_once.clone();
+            let timer_weak = Rc::downgrade(&timer);
+            let id = glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+                let Some(timer_strong) = timer_weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                if !tick_timer() {
+                    *timer_strong.borrow_mut() = None;
+                    return glib::ControlFlow::Break;
+                }
+                glib::ControlFlow::Continue
+            });
+            *timer.borrow_mut() = Some(id);
+        }) as Rc<dyn Fn()>
+    };
+    LYRIC_SYNC.with(|slot| *slot.borrow_mut() = Some(ensure_synced.clone()));
+    ensure_synced();
 
     win
 }
@@ -202,6 +252,7 @@ impl Default for LyricSnapshot {
 fn build_snapshot_locked(
     state: &Arc<AppState>,
     settings: &crate::core::settings::Settings,
+    show_viz: bool,
 ) -> LyricSnapshot {
     let lines = state.player.lyric_lines(settings.is_play_lxlrc);
     let pos = state.player.position_ms();
@@ -267,8 +318,8 @@ fn build_snapshot_locked(
             _ => 0.5,
         },
         vertical: settings.desktop_lyric_direction == "vertical",
-        show_viz: settings.audio_visualization,
-        bars: if settings.audio_visualization {
+        show_viz,
+        bars: if show_viz {
             state.player.spectrum()
         } else {
             [0.0; 16]

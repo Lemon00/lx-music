@@ -1,9 +1,11 @@
 mod audio;
 mod audio_mixer;
 pub mod download;
+mod history;
 mod later;
 mod local;
-mod resource;
+pub mod queue;
+pub mod resource;
 mod session;
 pub mod sound_effect;
 mod timer;
@@ -20,6 +22,7 @@ use crate::source::SourceHub;
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender as StdSender};
 use std::sync::Arc;
@@ -59,11 +62,13 @@ pub struct Player {
     current: Mutex<Option<Arc<MusicInfo>>>,
     queue: Mutex<Arc<[MusicInfo]>>,
     queue_index: Mutex<usize>,
+    queue_revision: AtomicU64,
     queue_list_id: Mutex<String>,
     later: Mutex<VecDeque<MusicInfo>>,
     temporary: AtomicBool,
     session_writer: Arc<session::SessionWriter>,
     lyric_offset: AtomicI64,
+    lyric_request: AtomicU64,
     remember_enabled: AtomicBool,
     played: Mutex<Vec<usize>>,
     mode: Mutex<PlayMode>,
@@ -104,6 +109,10 @@ pub struct Player {
     /// Stops an endless skip loop when every track in the queue fails.
     consecutive_errors: AtomicU64,
     sleep_timer: Mutex<timer::PlaybackTimer>,
+    stop_after_current: AtomicBool,
+    active_audio_path: Mutex<Option<PathBuf>>,
+    listening: Mutex<history::ListeningSession>,
+    history_writer: Arc<history::HistoryWriter>,
 }
 
 /// How many consecutive load failures may auto-skip before we give up.
@@ -156,6 +165,7 @@ impl Player {
         if let Err(error) = self.session_writer.flush() {
             eprintln!("退出时保存播放进度失败: {error}");
         }
+        self.history_writer.flush();
         self.audio.lock().take();
         if let Some(thread) = self.audio_thread.lock().take() {
             // The final Weak upgrade can be released on the audio thread itself.
@@ -181,6 +191,8 @@ impl Player {
             audio_thread: Mutex::new(None),
             closed: AtomicBool::new(false),
             session_writer: session::SessionWriter::new(db.clone()),
+            history_writer: history::HistoryWriter::new(db.clone()),
+            listening: Mutex::new(history::ListeningSession::default()),
             db,
             remember_enabled: AtomicBool::new(remember_enabled),
             settings,
@@ -188,10 +200,12 @@ impl Player {
             current: Mutex::new(None),
             queue: Mutex::new(Arc::from([])),
             queue_index: Mutex::new(0),
+            queue_revision: AtomicU64::new(1),
             queue_list_id: Mutex::new(LIST_DEFAULT.into()),
             later: Mutex::new(VecDeque::new()),
             temporary: AtomicBool::new(false),
             lyric_offset: AtomicI64::new(0),
+            lyric_request: AtomicU64::new(0),
             played: Mutex::new(Vec::new()),
             mode: Mutex::new(PlayMode::ListLoop),
             volume: Mutex::new(1.0),
@@ -220,6 +234,8 @@ impl Player {
             load_error: Mutex::new(None),
             consecutive_errors: AtomicU64::new(0),
             sleep_timer: Mutex::new(timer::PlaybackTimer::default()),
+            stop_after_current: AtomicBool::new(false),
+            active_audio_path: Mutex::new(None),
         });
         player
     }
@@ -234,6 +250,9 @@ impl Player {
     }
 
     fn emit(&self, event: PlayerEvent) {
+        if matches!(event, PlayerEvent::QueueChange) {
+            self.queue_revision.fetch_add(1, Ordering::Relaxed);
+        }
         let mut subs = self.event_subs.lock();
         subs.retain(|tx| tx.send(event.clone()).is_ok());
     }
@@ -372,6 +391,47 @@ impl Player {
         self.fx
             .frontend_viz_enable
             .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Runtime policy gate for spectrum sampling (disabled in lightweight mode).
+    pub fn set_policy_visualization_allowed(&self, allowed: bool) {
+        self.fx.policy_viz_allowed.store(allowed, Ordering::Relaxed);
+    }
+
+    pub fn set_stop_after_current(&self, enabled: bool) {
+        self.stop_after_current.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn stop_after_current(&self) -> bool {
+        self.stop_after_current.load(Ordering::Relaxed)
+    }
+
+    pub fn set_sleep_timer_minutes(&self, minutes: u32) {
+        let active = self.desired_playing.load(Ordering::Relaxed) || self.is_loaded();
+        self.sleep_timer
+            .lock()
+            .arm_now(minutes, active, Instant::now());
+        self.send_audio(AudioCmd::ControlWake);
+    }
+
+    pub fn sleep_timer_remaining_secs(&self) -> Option<u64> {
+        self.sleep_timer
+            .lock()
+            .remaining(Instant::now())
+            .map(|d| d.as_secs())
+    }
+
+    pub fn active_audio_path(&self) -> Option<PathBuf> {
+        self.active_audio_path.lock().clone()
+    }
+
+    pub fn clear_audio_cache(&self) -> anyhow::Result<resource::CacheCleanReport> {
+        // Hold the same lock as track changes until cleanup finishes. A snapshot
+        // alone can protect the old track while deleting the newly selected one.
+        let _control = self.control.lock();
+        anyhow::ensure!(!self.is_loading(), "歌曲正在加载，请加载完成后再清理缓存");
+        let active = self.active_audio_path();
+        Ok(resource::clear_cache(active.as_deref()))
     }
 
     /// Returns 16 normalized bars (0..1) for frontend visualizers.
@@ -646,6 +706,10 @@ impl Player {
     /// Swap the current queue slot to another source copy and start playback.
     pub fn replace_current(self: &Arc<Self>, music: MusicInfo) {
         let _control = self.control.lock();
+        self.replace_current_locked(music);
+    }
+
+    fn replace_current_locked(self: &Arc<Self>, music: MusicInfo) {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
@@ -834,6 +898,8 @@ impl Player {
     }
 
     fn pause_locked(&self) {
+        self.history_writer
+            .save(self.listening.lock().checkpoint(Instant::now(), true, true));
         if self.current.lock().is_none() {
             // An explicit pause before startup resolution is still user intent.
             self.load_gen.fetch_add(1, Ordering::Relaxed);
@@ -881,6 +947,7 @@ impl Player {
             return;
         }
         self.send_audio(AudioCmd::Resume);
+        self.listening.lock().resume(Instant::now());
         *self.started_at.lock() = Some(Instant::now());
         self.playing.store(true, Ordering::Relaxed);
         self.set_status("播放中");
@@ -900,13 +967,17 @@ impl Player {
 
     fn stop_locked(&self) {
         self.sleep_timer.lock().reset();
+        self.stop_after_current.store(false, Ordering::Relaxed);
         self.halt_audio_locked();
     }
 
     fn halt_audio_locked(&self) {
+        self.history_writer
+            .save(self.listening.lock().finish(Instant::now()));
         self.desired_playing.store(false, Ordering::Relaxed);
         self.loading.store(false, Ordering::Relaxed);
         *self.load_error.lock() = None;
+        *self.active_audio_path.lock() = None;
         self.load_gen.fetch_add(1, Ordering::Relaxed);
         self.send_audio(AudioCmd::Stop);
         self.loaded.store(false, Ordering::Relaxed);
@@ -999,6 +1070,7 @@ impl Player {
         self.emit_track_change();
         self.set_status("正在获取播放地址…");
         let my_gen = self.load_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let lyric_request = self.lyric_request.fetch_add(1, Ordering::Relaxed) + 1;
         self.desired_playing.store(true, Ordering::Relaxed);
         self.loading.store(true, Ordering::Relaxed);
         self.save_session_locked();
@@ -1008,7 +1080,6 @@ impl Player {
             .update(timeout_minutes, true, Instant::now());
         self.send_audio(AudioCmd::ControlWake);
         let player = Arc::clone(self);
-        let track_id = music.id.clone();
         let music_r = music.clone();
         // Resolve + optional cache download off the UI thread — previously
         // blocked GTK for the whole HTTP round-trip (felt like a freeze).
@@ -1041,6 +1112,7 @@ impl Player {
                 if player.load_gen.load(Ordering::Relaxed) != my_gen {
                     return;
                 }
+                *player.active_audio_path.lock() = Some(PathBuf::from(&path));
                 player.send_audio(AudioCmd::Play {
                     generation: my_gen,
                     path,
@@ -1072,6 +1144,14 @@ impl Player {
                     );
                     player.paused_at_ms.store(start_ms, Ordering::Relaxed);
                     *player.started_at.lock() = playing.then(Instant::now);
+                    let mut heard_music = music_r.clone();
+                    heard_music.duration_ms = player.duration_ms();
+                    player.listening.lock().begin(
+                        &heard_music,
+                        player.db.history_epoch(),
+                        playing,
+                        Instant::now(),
+                    );
                     player.loaded.store(true, Ordering::Relaxed);
                     player.playing.store(playing, Ordering::Relaxed);
                     player.consecutive_errors.store(0, Ordering::Relaxed);
@@ -1097,28 +1177,57 @@ impl Player {
         let player = Arc::clone(self);
         let music_l = music;
         crate::core::worker::spawn_urgent(move || {
-            if player.load_gen.load(Ordering::Relaxed) != my_gen {
-                return;
-            }
-            let Ok(lyric) = player.resources.lyric(&music_l) else {
-                return;
-            };
-            if lyric.lyric.is_empty() {
-                return;
-            }
-            player.apply_lyric_generation(&track_id, my_gen, lyric);
+            player.fetch_lyric_request(&music_l, my_gen, lyric_request);
         });
     }
 
-    pub fn apply_lyric_if_current(&self, id: &str, lyric: LyricInfo) {
-        self.apply_lyric_generation(id, self.load_gen.load(Ordering::Relaxed), lyric);
+    /// Refresh a binding or a restored track without invalidating audio playback.
+    pub fn reload_lyric(self: &Arc<Self>, id: &str) {
+        let _control = self.control.lock();
+        let Some(music) = self.current().filter(|music| music.id == id) else {
+            return;
+        };
+        let generation = self.load_gen.load(Ordering::Relaxed);
+        let request = self.lyric_request.fetch_add(1, Ordering::Relaxed) + 1;
+        let player = self.clone();
+        crate::core::worker::spawn_urgent(move || {
+            player.fetch_lyric_request(&music, generation, request);
+        });
     }
 
-    fn apply_lyric_generation(&self, id: &str, generation: u64, lyric: LyricInfo) {
-        let _control = self.control.lock();
-        if generation != self.load_gen.load(Ordering::Relaxed) || !self.current_id_eq(id) {
+    fn fetch_lyric_request(&self, music: &MusicInfo, generation: u64, request: u64) {
+        if self.load_gen.load(Ordering::Relaxed) != generation
+            || self.lyric_request.load(Ordering::Relaxed) != request
+        {
             return;
         }
+        if let Ok(lyric) = self.resources.lyric(music) {
+            self.apply_lyric_generation(&music.id, generation, request, lyric);
+        }
+    }
+
+    pub fn apply_lyric_if_current(&self, id: &str, lyric: LyricInfo) {
+        let _control = self.control.lock();
+        if !self.current_id_eq(id) {
+            return;
+        }
+        // A manual edit wins over any request that was already in flight.
+        self.lyric_request.fetch_add(1, Ordering::Relaxed);
+        self.store_current_lyric(id, lyric);
+    }
+
+    fn apply_lyric_generation(&self, id: &str, generation: u64, request: u64, lyric: LyricInfo) {
+        let _control = self.control.lock();
+        if generation != self.load_gen.load(Ordering::Relaxed)
+            || request != self.lyric_request.load(Ordering::Relaxed)
+            || !self.current_id_eq(id)
+        {
+            return;
+        }
+        self.store_current_lyric(id, lyric);
+    }
+
+    fn store_current_lyric(&self, id: &str, lyric: LyricInfo) {
         match self.db.lyric_offset(id) {
             Ok(offset) => self.lyric_offset.store(offset, Ordering::Relaxed),
             Err(error) => eprintln!("读取歌词微调失败: {error}"),
@@ -1143,6 +1252,7 @@ impl Player {
         self.loading.store(false, Ordering::Relaxed);
         self.playing.store(false, Ordering::Relaxed);
         *self.started_at.lock() = None;
+        *self.active_audio_path.lock() = None;
         self.consecutive_errors.fetch_add(1, Ordering::Relaxed);
         self.set_status(format!("播放失败: {reason}"));
         self.emit(PlayerEvent::Stop);
@@ -1169,6 +1279,11 @@ impl Player {
             )
         };
         let ended = ended_generation == Some(generation);
+        self.history_writer.save(
+            self.listening
+                .lock()
+                .checkpoint(Instant::now(), ended, ended),
+        );
         let timed_out = {
             let mut timer = self.sleep_timer.lock();
             let now = Instant::now();
@@ -1214,6 +1329,11 @@ impl Player {
             self.loaded.store(false, Ordering::Relaxed);
             self.playing.store(false, Ordering::Relaxed);
             self.emit(PlayerEvent::TrackEnded);
+            if self.stop_after_current.swap(false, Ordering::AcqRel) {
+                self.stop_locked();
+                self.set_status("已在本首播放完成后停止");
+                return;
+            }
         }
         let advance = ended && self.desired_playing.load(Ordering::Relaxed);
         if advance {
@@ -1254,7 +1374,7 @@ mod tests {
         }
     }
 
-    fn player(db: &TestDb) -> Arc<Player> {
+    pub(super) fn player(db: &TestDb) -> Arc<Player> {
         Player::unstarted(
             db.db(),
             Arc::new(OfflineResources),
@@ -2040,6 +2160,45 @@ mod tests {
     }
 
     #[test]
+    fn cache_cleanup_is_deferred_while_resolving_or_opening_audio() {
+        let db = TestDb::new();
+        let player = player(&db);
+        player.loading.store(true, Ordering::Relaxed);
+        assert!(player
+            .clear_audio_cache()
+            .unwrap_err()
+            .to_string()
+            .contains("加载"));
+    }
+
+    #[test]
+    fn manual_lyric_edit_invalidates_inflight_automatic_result() {
+        let db = TestDb::new();
+        let player = player(&db);
+        let generation = seed(&player);
+        let request = player.lyric_request.load(Ordering::Relaxed);
+        player.apply_lyric_if_current(
+            "first",
+            LyricInfo {
+                lyric: "[00:02.00]manual".into(),
+                ..Default::default()
+            },
+        );
+        player.apply_lyric_generation(
+            "first",
+            generation,
+            request,
+            LyricInfo {
+                lyric: "[00:01.00]stale automatic".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(player.lyric_lines(false)[0].text, "manual");
+        assert_eq!(player.lyric_lines(false)[0].time_ms, 2000);
+        assert_eq!(player.load_gen.load(Ordering::Relaxed), generation);
+    }
+
+    #[test]
     fn old_lyrics_cannot_overwrite_a_new_load_of_the_same_track() {
         let db = TestDb::new();
         let player = player(&db);
@@ -2048,6 +2207,7 @@ mod tests {
         player.apply_lyric_generation(
             "first",
             current_generation,
+            0,
             LyricInfo {
                 lyric: "current".into(),
                 ..LyricInfo::default()
@@ -2056,6 +2216,7 @@ mod tests {
         player.apply_lyric_generation(
             "first",
             old_generation,
+            0,
             LyricInfo {
                 lyric: "stale".into(),
                 ..LyricInfo::default()
@@ -2107,5 +2268,23 @@ mod tests {
         assert!(!player.loading.load(Ordering::Relaxed));
         assert!(player.status().contains("异常"));
         player.shutdown();
+    }
+
+    #[test]
+    fn stop_after_current_stops_at_natural_end_and_resets() {
+        let db = TestDb::new();
+        let player = player(&db);
+        let generation = seed(&player);
+        player.settings.update(|settings| {
+            settings.play_timeout_minutes = 0;
+            settings.wait_play_end_stop = false;
+        });
+        player.set_stop_after_current(true);
+        assert!(player.stop_after_current());
+        player.advance_playback(Some(generation));
+        assert!(!player.is_playing());
+        assert!(!player.stop_after_current());
+        assert_eq!(player.index(), 0);
+        assert!(player.status().contains("本首播放完成后停止"));
     }
 }

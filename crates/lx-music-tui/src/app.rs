@@ -6,15 +6,24 @@ use lx_music_core::{
     application::state::AppState,
     core::{
         models::{
-            Board, DownloadStatus, DownloadTask, MusicInfo, OnlineSongList, Playlist, Quality,
-            Source, UserApiInfo, LIST_DEFAULT, LIST_LOVE,
+            Board, DownloadStatus, DownloadTask, MusicInfo, MusicPage, OnlineSongList, Playlist,
+            Quality, Source, UserApiInfo, LIST_DEFAULT, LIST_LOVE,
         },
         worker,
     },
     player::PlayerEvent,
 };
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod tests;
+mod tools;
+use lx_music_core::application::commands::{CommandOutcome, ToolJobs, ToolPage, ToolRequest};
+use lx_music_core::application::relink::Cancellation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -55,6 +64,7 @@ impl Tab {
 pub enum InputMode {
     Normal,
     SearchQuery,
+    PlaylistSearch,
     CreatePlaylist,
     RenamePlaylist,
 }
@@ -64,10 +74,21 @@ pub enum Popup {
     None,
     Help,
     AddToPlaylist { music: MusicInfo, selected: usize },
-    LaterQueue { selected: usize },
 }
 
 pub enum AsyncMsg {
+    ToolsDone {
+        generation: u64,
+        result: anyhow::Result<ToolPage>,
+    },
+    ToolCommandDone {
+        generation: u64,
+        result: anyhow::Result<CommandOutcome>,
+    },
+    PlaylistSongsDone {
+        gen: u64,
+        result: anyhow::Result<MusicPage>,
+    },
     SearchDone {
         gen: u64,
         result: anyhow::Result<(Vec<MusicInfo>, u32)>,
@@ -93,6 +114,7 @@ pub enum AsyncMsg {
         result: anyhow::Result<Vec<MusicInfo>>,
     },
     StateNotification,
+    SettingsChanged,
     LibraryChanged,
     DownloadsChanged,
     Toast(String),
@@ -119,11 +141,19 @@ pub struct App {
     pub input_buf: String,
     pub search_query: String,
     pub popup: Popup,
+    pub tools: Option<tools::ToolState>,
+    pub queue_view: Option<tools::QueueView>,
+    tool_jobs: Arc<ToolJobs>,
+    tool_generation: u64,
+    tool_busy: bool,
+    tool_cancel: Cancellation,
     pub tick: u64,
 
     pub spectrum: [f32; 16],
     pub spectrum_peaks: [f32; 16],
     pub fx: FxState,
+    // Session preference survives temporary policy suppression, including --no-fx.
+    fx_requested: bool,
     pub toast: Option<(String, Instant)>,
     pub show_translation: bool,
 
@@ -146,6 +176,12 @@ pub struct App {
     pub playlist_songs: Vec<MusicInfo>,
     pub playlist_song_idx: usize,
     pub playlist_focus_right: bool,
+    pub playlist_query: String,
+    pub playlist_page: u32,
+    pub playlist_has_more: bool,
+    pub playlist_loading: bool,
+    playlist_gen: Arc<AtomicU64>,
+    playlist_loaded_id: Option<String>,
 
     // Tab 3: Leaderboard
     pub board_source_idx: usize,
@@ -178,11 +214,14 @@ pub struct App {
 
 impl App {
     pub fn new(state: Arc<AppState>, async_tx: Sender<AsyncMsg>, no_fx: bool) -> Self {
-        let (fx_on, show_trans) = {
+        let lightweight = state.policy().lightweight;
+        let (fx_requested, show_trans) = {
             let s = state.settings.read();
             (!no_fx && s.is_show_animation, s.is_show_lyric_translation)
         };
+        let fx_on = fx_requested && !lightweight;
         state.player.set_visualization_enabled(fx_on);
+        let tool_jobs = state.tool_jobs.clone();
         let mut app = Self {
             state,
             async_tx,
@@ -192,10 +231,17 @@ impl App {
             input_buf: String::new(),
             search_query: String::new(),
             popup: Popup::None,
+            tools: None,
+            queue_view: None,
+            tool_jobs,
+            tool_generation: 0,
+            tool_busy: false,
+            tool_cancel: Cancellation::default(),
             tick: 0,
             spectrum: [0.0; 16],
             spectrum_peaks: [0.0; 16],
             fx: FxState::with_enabled(fx_on),
+            fx_requested,
             toast: None,
             show_translation: show_trans,
             search_source_idx: 0,
@@ -214,6 +260,12 @@ impl App {
             playlist_songs: Vec::new(),
             playlist_song_idx: 0,
             playlist_focus_right: true,
+            playlist_query: String::new(),
+            playlist_page: 1,
+            playlist_has_more: false,
+            playlist_loading: false,
+            playlist_gen: Arc::new(AtomicU64::new(0)),
+            playlist_loaded_id: None,
             board_source_idx: 0,
             boards: Vec::new(),
             board_idx: 0,
@@ -261,16 +313,7 @@ impl App {
             return;
         }
         self.lyric_fetched_for = Some(music.id.clone());
-        let player = self.state.player.clone();
-        let sources = self.state.sources.clone();
-        let music_owned = (*music).clone();
-        worker::spawn_work(move || {
-            if let Ok(lyric) = sources.lyric(&music_owned) {
-                if !lyric.lyric.is_empty() {
-                    player.apply_lyric_if_current(&music_owned.id, lyric);
-                }
-            }
-        });
+        self.state.player.reload_lyric(&music.id);
     }
 
     pub fn theme(&self) -> &'static TuiTheme {
@@ -285,12 +328,20 @@ impl App {
         } else {
             theme::prev_theme_id(&cur)
         };
-        self.state.update_settings(|s| s.theme_id = next.id.to_string());
+        self.state
+            .update_settings(|s| s.theme_id = next.id.to_string());
         self.show_toast(format!("主题已切换: {}", next.name));
     }
 
     pub fn toggle_fx(&mut self) {
+        if self.state.policy().lightweight {
+            self.fx.fx_enabled = false;
+            self.state.player.set_visualization_enabled(false);
+            self.show_toast("轻量模式下已禁用频谱特效");
+            return;
+        }
         let next = !self.fx.fx_enabled;
+        self.fx_requested = next;
         self.fx.fx_enabled = next;
         self.state.player.set_visualization_enabled(next);
         self.state.update_settings(|s| s.is_show_animation = next);
@@ -321,6 +372,12 @@ impl App {
                 } else {
                     self.spectrum_peaks[i] = (self.spectrum_peaks[i] - 0.025).max(0.0);
                 }
+                // Exponential decay never reaches zero by itself. Stop idle
+                // animation once both the bar and its peak are imperceptible.
+                if !playing && self.spectrum[i].max(self.spectrum_peaks[i]) < 0.001 {
+                    self.spectrum[i] = 0.0;
+                    self.spectrum_peaks[i] = 0.0;
+                }
             }
         } else {
             self.spectrum = [0.0; 16];
@@ -328,13 +385,68 @@ impl App {
         }
         self.fx.update(&self.spectrum, playing);
         if let Some((_, at)) = &self.toast {
-            if at.elapsed() > Duration::from_secs(3) {
+            if at.elapsed() >= Duration::from_secs(3) {
                 self.toast = None;
             }
         }
     }
 
+    /// No periodic redraw when idle. Keep animation and lyric timing while
+    /// playing, and use a single deadline to dismiss transient notifications.
+    pub fn next_redraw(&self, last_tick: Instant, now: Instant) -> Option<Duration> {
+        let playing = self.state.player.is_playing();
+        let settling = self.fx.fx_enabled
+            && self
+                .spectrum
+                .iter()
+                .chain(&self.spectrum_peaks)
+                .any(|v| *v > 0.0);
+        let loading = self.state.player.is_loading()
+            || self.playlist_loading
+            || (self.tab == Tab::Search && self.search_loading)
+            || (self.tab == Tab::Leaderboard && self.board_loading)
+            || (self.tab == Tab::SongList && self.songlist_loading);
+        let interval = if loading || settling || (playing && self.fx.fx_enabled) {
+            Some(Duration::from_millis(65))
+        } else if playing {
+            Some(Duration::from_millis(self.playing_redraw_ms()))
+        } else {
+            None
+        };
+        let frame = interval.map(|interval| last_tick + interval);
+        let toast = self
+            .toast
+            .as_ref()
+            .map(|(_, at)| *at + Duration::from_secs(3));
+        frame
+            .into_iter()
+            .chain(toast)
+            .min()
+            .map(|at| at.saturating_duration_since(now))
+    }
+
+    pub(crate) fn playing_redraw_ms(&self) -> u64 {
+        let policy = self.state.policy();
+        if policy.lightweight {
+            policy.ui_tick_ms
+        } else if self.tab == Tab::Lyrics {
+            200
+        } else {
+            1000
+        }
+    }
+
     pub fn on_player_event(&mut self, ev: PlayerEvent) {
+        if matches!(ev, PlayerEvent::QueueChange) {
+            if let Some(view) = self.queue_view.as_mut() {
+                view.snapshot = self.state.player.queue_snapshot();
+                let len = match view.section {
+                    lx_music_core::player::queue::QueueSection::Later => view.snapshot.later.len(),
+                    _ => view.snapshot.songs.len(),
+                };
+                view.selected = view.selected.min(len.saturating_sub(1));
+            }
+        }
         match ev {
             PlayerEvent::LoadFailed => {
                 self.show_toast("播放加载失败，请检查音源或网络");
@@ -348,6 +460,33 @@ impl App {
 
     pub fn on_async(&mut self, msg: AsyncMsg) {
         match msg {
+            AsyncMsg::ToolsDone { generation, result } => self.on_tools_done(generation, result),
+            AsyncMsg::ToolCommandDone { generation, result } => {
+                self.on_tool_command_done(generation, result)
+            }
+            AsyncMsg::PlaylistSongsDone { gen, result } => {
+                if gen != self.playlist_gen.load(Ordering::Relaxed) {
+                    return;
+                }
+                self.playlist_loading = false;
+                match result {
+                    Ok(page) => {
+                        if page.songs.is_empty() && self.playlist_page > 1 {
+                            // Deleting the last result on a page reveals the
+                            // previous page rather than stranding navigation.
+                            self.playlist_page -= 1;
+                            self.refresh_playlist_songs();
+                            return;
+                        }
+                        self.playlist_songs = page.songs;
+                        self.playlist_has_more = page.has_more;
+                        self.playlist_song_idx = self
+                            .playlist_song_idx
+                            .min(self.playlist_songs.len().saturating_sub(1));
+                    }
+                    Err(error) => self.show_toast(format!("读取歌单失败: {error}")),
+                }
+            }
             AsyncMsg::SearchDone { gen, result } => {
                 if gen != self.search_gen {
                     return;
@@ -439,6 +578,16 @@ impl App {
                 }
             }
             AsyncMsg::LibraryChanged => self.refresh_library(),
+            AsyncMsg::SettingsChanged => {
+                self.show_translation = self.state.settings.read().is_show_lyric_translation;
+                let enabled = self.fx_requested && !self.state.policy().lightweight;
+                self.fx.fx_enabled = enabled;
+                self.state.player.set_visualization_enabled(enabled);
+                if !enabled {
+                    self.spectrum = [0.0; 16];
+                    self.spectrum_peaks = [0.0; 16];
+                }
+            }
             AsyncMsg::DownloadsChanged => self.refresh_downloads(),
             AsyncMsg::Toast(msg) => self.show_toast(msg),
         }
@@ -446,18 +595,77 @@ impl App {
 
     pub fn refresh_library(&mut self) {
         if let Ok(lists) = self.state.db.lists_with_counts() {
+            // Preserve the selected list when a preceding list is removed.
+            let selected = self.playlists.get(self.playlist_idx).map(|(pl, _)| &pl.id);
+            if let Some(index) =
+                selected.and_then(|id| lists.iter().position(|(pl, _)| &pl.id == id))
+            {
+                self.playlist_idx = index;
+            }
             self.playlists = lists;
             if self.playlist_idx >= self.playlists.len() {
                 self.playlist_idx = self.playlists.len().saturating_sub(1);
             }
-            if let Some((pl, _)) = self.playlists.get(self.playlist_idx) {
-                self.playlist_songs = self.state.db.list_musics(&pl.id).unwrap_or_default();
-                if self.playlist_song_idx >= self.playlist_songs.len() {
-                    self.playlist_song_idx = self.playlist_songs.len().saturating_sub(1);
-                }
-            } else {
-                self.playlist_songs.clear();
+            self.refresh_playlist_songs();
+        }
+    }
+
+    fn refresh_playlist_songs(&mut self) {
+        let list_id = self
+            .playlists
+            .get(self.playlist_idx)
+            .map(|(pl, _)| pl.id.clone());
+        if list_id != self.playlist_loaded_id {
+            self.playlist_query.clear();
+            self.playlist_page = 1;
+            self.playlist_song_idx = 0;
+            self.playlist_loaded_id = list_id.clone();
+        }
+        let gen = self
+            .playlist_gen
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        self.playlist_has_more = false;
+        // Release the previous result and disable actions until the new view
+        // arrives, so switching lists cannot act on songs from the old list.
+        self.playlist_songs = Vec::new();
+        self.playlist_loading = list_id.is_some();
+        let Some(list_id) = list_id else {
+            return;
+        };
+        let generation = self.playlist_gen.clone();
+        let query = self.playlist_query.clone();
+        let page = self.playlist_page;
+        let db = self.state.db.clone();
+        let tx = self.async_tx.clone();
+        worker::spawn_urgent(move || {
+            if generation.load(Ordering::Relaxed) != gen {
+                return;
             }
+            let result = if query.is_empty() {
+                // Preserve whole-playlist playback outside search mode.
+                db.list_musics(&list_id).map(|songs| MusicPage {
+                    songs,
+                    has_more: false,
+                })
+            } else {
+                db.search_list_musics(&list_id, &query, page)
+            };
+            if generation.load(Ordering::Relaxed) == gen {
+                let _ = tx.send(AsyncMsg::PlaylistSongsDone { gen, result });
+            }
+        });
+    }
+
+    fn begin_search(&mut self) {
+        if self.tab == Tab::Playlists {
+            self.playlist_focus_right = true;
+            self.input_buf = self.playlist_query.clone();
+            self.input_mode = InputMode::PlaylistSearch;
+        } else {
+            self.tab = Tab::Search;
+            self.input_buf = self.search_query.clone();
+            self.input_mode = InputMode::SearchQuery;
         }
     }
 
@@ -489,6 +697,18 @@ impl App {
             return;
         }
 
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
+            self.open_tools(ToolRequest::Palette(String::new()));
+            return;
+        }
+        if self.tools.is_some() {
+            self.handle_tools_key(key);
+            return;
+        }
+        if self.queue_view.is_some() {
+            self.handle_queue_key(key);
+            return;
+        }
         if self.input_mode != InputMode::Normal {
             self.handle_input_key(key);
             return;
@@ -496,6 +716,11 @@ impl App {
 
         if !matches!(self.popup, Popup::None) {
             self.handle_popup_key(key);
+            return;
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('f') {
+            self.begin_search();
             return;
         }
 
@@ -549,7 +774,7 @@ impl App {
                 self.show_toast(label);
             }
             KeyCode::Char('L') => {
-                self.popup = Popup::LaterQueue { selected: 0 };
+                self.open_queue();
             }
             KeyCode::Char('v') => {
                 self.fx.viz_mode = self.fx.viz_mode.next();
@@ -557,11 +782,7 @@ impl App {
             }
             KeyCode::Char('e') => self.toggle_fx(),
             KeyCode::Char('C') => self.cycle_theme(true),
-            KeyCode::Char('/') => {
-                self.tab = Tab::Search;
-                self.input_buf = self.search_query.clone();
-                self.input_mode = InputMode::SearchQuery;
-            }
+            KeyCode::Char('/') => self.begin_search(),
             _ => self.handle_tab_key(key),
         }
     }
@@ -588,6 +809,12 @@ impl App {
                 let mode = self.input_mode;
                 self.input_mode = InputMode::Normal;
                 match mode {
+                    InputMode::PlaylistSearch => {
+                        self.playlist_query = text;
+                        self.playlist_page = 1;
+                        self.playlist_song_idx = 0;
+                        self.refresh_playlist_songs();
+                    }
                     InputMode::SearchQuery => {
                         self.search_query = text.clone();
                         if !text.is_empty() {
@@ -636,7 +863,11 @@ impl App {
                 self.input_buf.pop();
             }
             KeyCode::Char(c) => {
-                self.input_buf.push(c);
+                if self.input_mode != InputMode::PlaylistSearch
+                    || self.input_buf.chars().count() < 256
+                {
+                    self.input_buf.push(c);
+                }
             }
             _ => {}
         }
@@ -671,33 +902,6 @@ impl App {
                             }
                         }
                         self.popup = Popup::None;
-                    }
-                    _ => {}
-                }
-            }
-            Popup::LaterQueue { selected } => {
-                let queue = self.state.player.later_queue();
-                let len = queue.len();
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('L') => {
-                        self.popup = Popup::None;
-                    }
-                    KeyCode::Down | KeyCode::Char('j') if len > 0 => {
-                        *selected = (*selected + 1) % len;
-                    }
-                    KeyCode::Up | KeyCode::Char('k') if len > 0 => {
-                        *selected = (*selected + len - 1) % len;
-                    }
-                    KeyCode::Char('x') | KeyCode::Delete => {
-                        if let Some(song) = queue.get(*selected) {
-                            self.state.player.remove_later(&song.id);
-                            *selected = (*selected).min(len.saturating_sub(2));
-                            self.show_toast("已从稍后播放移除");
-                        }
-                    }
-                    KeyCode::Char('C') => {
-                        self.state.player.clear_later();
-                        self.show_toast("已清空稍后播放队列");
                     }
                     _ => {}
                 }
@@ -844,6 +1048,26 @@ impl App {
 
     fn handle_playlist_key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Esc if !self.playlist_query.is_empty() => {
+                self.playlist_query.clear();
+                self.playlist_page = 1;
+                self.playlist_song_idx = 0;
+                self.refresh_playlist_songs();
+            }
+            KeyCode::Char(']') | KeyCode::PageDown
+                if !self.playlist_loading && self.playlist_has_more =>
+            {
+                self.playlist_page += 1;
+                self.playlist_song_idx = 0;
+                self.refresh_playlist_songs();
+            }
+            KeyCode::Char('[') | KeyCode::PageUp
+                if !self.playlist_loading && self.playlist_page > 1 =>
+            {
+                self.playlist_page -= 1;
+                self.playlist_song_idx = 0;
+                self.refresh_playlist_songs();
+            }
             KeyCode::Tab | KeyCode::Char('h') if !self.playlists.is_empty() => {
                 self.playlist_focus_right = !self.playlist_focus_right;
             }
@@ -861,7 +1085,7 @@ impl App {
                     if len > 0 {
                         self.playlist_idx = (self.playlist_idx + 1) % len;
                         self.playlist_song_idx = 0;
-                        self.refresh_library();
+                        self.refresh_playlist_songs();
                     }
                 }
             }
@@ -876,7 +1100,7 @@ impl App {
                     if len > 0 {
                         self.playlist_idx = (self.playlist_idx + len - 1) % len;
                         self.playlist_song_idx = 0;
-                        self.refresh_library();
+                        self.refresh_playlist_songs();
                     }
                 }
             }
@@ -1195,61 +1419,65 @@ impl App {
                         self.state.persist();
                         self.show_toast(format!("播放模式: {}", mode.label()));
                     }
-                5 => {
-                    let next = !self.state.settings.read().is_save_play_time;
-                    self.state.update_settings(|s| s.is_save_play_time = next);
-                    self.show_toast(if next {
-                        "已开启记住播放进度"
-                    } else {
-                        "已关闭记住播放进度"
-                    });
-                }
-                6 => {
-                    let next = !self.state.settings.read().startup_auto_play;
-                    self.state.update_settings(|s| s.startup_auto_play = next);
-                    self.show_toast(if next {
-                        "已开启启动自动播放"
-                    } else {
-                        "已关闭启动自动播放"
-                    });
-                }
-                7 => {
-                    let next = !self.show_translation;
-                    self.show_translation = next;
-                    self.state
-                        .update_settings(|s| s.is_show_lyric_translation = next);
-                    self.show_toast(if next {
-                        "已开启翻译歌词"
-                    } else {
-                        "已关闭翻译歌词"
-                    });
-                }
-                8 => {
-                    let next = !self.state.settings.read().download_enable;
-                    self.state.update_settings(|s| s.download_enable = next);
-                    self.show_toast(if next { "已启用下载" } else { "已禁用下载" });
-                }
-                9 => {
-                    let next = !self.state.settings.read().open_api_enable;
-                    self.state.update_settings(|s| s.open_api_enable = next);
-                    self.show_toast("OpenAPI 设置已更新（重启后生效）");
-                }
-                idx => {
-                    if let Some(api) = self.user_apis.get(idx - 10).cloned() {
-                        let id = api.id.clone();
-                        let name = api.name.clone();
-                        let sources = self.state.sources.clone();
-                        let tx = self.async_tx.clone();
-                        worker::spawn_work(move || {
-                            let msg = match sources.activate_user_api(&id) {
-                                Ok(()) => format!("已切换音源: {name}"),
-                                Err(e) => format!("切换音源失败: {e}"),
-                            };
-                            let _ = tx.send(AsyncMsg::Toast(msg));
+                    5 => {
+                        let next = !self.state.settings.read().is_save_play_time;
+                        self.state.update_settings(|s| s.is_save_play_time = next);
+                        self.show_toast(if next {
+                            "已开启记住播放进度"
+                        } else {
+                            "已关闭记住播放进度"
                         });
                     }
+                    6 => {
+                        let next = !self.state.settings.read().startup_auto_play;
+                        self.state.update_settings(|s| s.startup_auto_play = next);
+                        self.show_toast(if next {
+                            "已开启启动自动播放"
+                        } else {
+                            "已关闭启动自动播放"
+                        });
+                    }
+                    7 => {
+                        let next = !self.show_translation;
+                        self.show_translation = next;
+                        self.state
+                            .update_settings(|s| s.is_show_lyric_translation = next);
+                        self.show_toast(if next {
+                            "已开启翻译歌词"
+                        } else {
+                            "已关闭翻译歌词"
+                        });
+                    }
+                    8 => {
+                        let next = !self.state.settings.read().download_enable;
+                        self.state.update_settings(|s| s.download_enable = next);
+                        self.show_toast(if next {
+                            "已启用下载"
+                        } else {
+                            "已禁用下载"
+                        });
+                    }
+                    9 => {
+                        let next = !self.state.settings.read().open_api_enable;
+                        self.state.update_settings(|s| s.open_api_enable = next);
+                        self.show_toast("OpenAPI 设置已更新，服务正在自动应用");
+                    }
+                    idx => {
+                        if let Some(api) = self.user_apis.get(idx - 10).cloned() {
+                            let id = api.id.clone();
+                            let name = api.name.clone();
+                            let sources = self.state.sources.clone();
+                            let tx = self.async_tx.clone();
+                            worker::spawn_work(move || {
+                                let msg = match sources.activate_user_api(&id) {
+                                    Ok(()) => format!("已切换音源: {name}"),
+                                    Err(e) => format!("切换音源失败: {e}"),
+                                };
+                                let _ = tx.send(AsyncMsg::Toast(msg));
+                            });
+                        }
+                    }
                 }
-            }
             }
             _ => {}
         }

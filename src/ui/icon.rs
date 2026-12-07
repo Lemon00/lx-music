@@ -9,6 +9,39 @@ use gtk::gdk_pixbuf::{Pixbuf, PixbufLoader};
 
 pub const APP_ICON_NAME: &str = "org.lxmusic.gtk";
 
+/// A rounded outline heart, independent of the platform's favorite/star icon.
+pub(in crate::ui) fn favorite_outline(size: i32) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.set_content_width(size);
+    area.set_content_height(size);
+    area.set_draw_func(|area, cr, width, height| {
+        let side = f64::from(width.min(height));
+        cr.translate(
+            (f64::from(width) - side) / 2.0,
+            (f64::from(height) - side) / 2.0,
+        );
+        cr.scale(side / 24.0, side / 24.0);
+        let color = area.color();
+        cr.set_source_rgba(
+            color.red().into(),
+            color.green().into(),
+            color.blue().into(),
+            color.alpha().into(),
+        );
+        cr.set_line_width(1.8);
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.set_line_join(cairo::LineJoin::Round);
+        cr.move_to(12.0, 20.0);
+        cr.curve_to(9.0, 17.5, 3.0, 13.0, 3.0, 8.5);
+        cr.curve_to(3.0, 3.5, 9.0, 2.0, 12.0, 6.5);
+        cr.curve_to(15.0, 2.0, 21.0, 3.5, 21.0, 8.5);
+        cr.curve_to(21.0, 13.0, 15.0, 17.5, 12.0, 20.0);
+        cr.close_path();
+        let _ = cr.stroke();
+    });
+    area
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 const ICON_32_PNG: &[u8] =
     include_bytes!("../../resources/icons/hicolor/32x32/apps/org.lxmusic.gtk.png");

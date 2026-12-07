@@ -1,7 +1,7 @@
 //! Offline CPU comparison: cargo run --profile release-fast --example
 //! audio_mixer_bench -- /path/to/audio (at least 120 seconds).
 //! This decodes without a device or GUI; it is not a whole-app CPU measurement.
-#[path = "../src/player/audio_mixer.rs"]
+#[path = "../crates/lx-music-core/src/player/audio_mixer.rs"]
 mod audio_mixer;
 
 use rodio::{Decoder, Source};

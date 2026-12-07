@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64};
 
 pub struct NavigationState {
     pub page: Mutex<Page>,
+    pub last_non_detail_page: Mutex<Page>,
     pub setting_tab: Mutex<SettingTab>,
     pub current_list_id: Mutex<String>,
     pub search_source: Mutex<String>,
@@ -33,7 +34,8 @@ pub struct NavigationState {
 impl NavigationState {
     pub fn new(settings: &Settings) -> Self {
         Self {
-            page: Mutex::new(Page::Search),
+            page: Mutex::new(Page::SongList),
+            last_non_detail_page: Mutex::new(Page::SongList),
             setting_tab: Mutex::new(SettingTab::Basic),
             current_list_id: Mutex::new(settings.last_list_id.clone()),
             search_source: Mutex::new(settings.last_search_source.clone()),

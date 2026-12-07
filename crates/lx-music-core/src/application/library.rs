@@ -25,6 +25,15 @@ impl LibraryService {
         let to_top = self.settings.read().list_add_location == "top";
         self.db.toggle_favorite(music, to_top)
     }
+
+    pub fn move_music(
+        &self,
+        list_id: &str,
+        music_id: &str,
+        direction: crate::core::db::MoveDirection,
+    ) -> anyhow::Result<bool> {
+        self.db.move_music(list_id, music_id, direction)
+    }
 }
 
 #[cfg(test)]

@@ -1,9 +1,13 @@
-// Offline checks for the bundled source: requests are replaced with fixtures.
+// Optional offline checks for 墨澜聚合音源_lyric_v2.1.0.js supplied by the caller.
+// Requests are replaced with fixtures; the source is not bundled with this repo.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createContext, runInContext } from 'node:vm'
 
-const source = readFileSync(new URL('../墨澜聚合音源_lyric_v2.1.0.js', import.meta.url), 'utf8')
+if (!process.argv[2]) {
+  throw new Error('Usage: node scripts/test-source-fixture.mjs <path-to-墨澜聚合音源_lyric_v2.1.0.js>')
+}
+const source = readFileSync(process.argv[2], 'utf8')
 let response = { statusCode: 200, body: '{"ok":true}' }
 let requestError = null
 let requests = 0

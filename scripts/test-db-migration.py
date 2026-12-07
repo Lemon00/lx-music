@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 
-SOURCE = (Path(__file__).resolve().parents[1] / "src/core/db.rs").read_text(encoding="utf-8")
+SOURCE = (Path(__file__).resolve().parents[1] / "crates/lx-music-core/src/core/db.rs").read_text(encoding="utf-8")
 SCHEMA = re.search(r'conn\.execute_batch\(\s*"(.*?)"\s*,?\s*\)', SOURCE, re.S).group(1)
 MIGRATION = re.search(
     r'tx\.execute_batch\(\s*"(.*?)"\s*,?\s*\)',

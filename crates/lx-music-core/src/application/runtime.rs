@@ -1,74 +1,53 @@
 //! Owns startup and shutdown independently of the GTK window lifecycle.
-use super::state::AppState;
-use crate::services::{openapi::OpenApi, power::PowerService, sync::SyncService};
+use super::state::{AppEvent, AppState};
+use crate::core::events::Subscription;
+use crate::plugin::host::{PluginHost, ServiceReconciler};
+#[cfg(target_os = "linux")]
+use crate::plugin::service::MprisPlugin;
+use crate::plugin::service::{OpenApiPlugin, PowerPlugin, ServiceContext, SyncPlugin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub struct AppRuntime {
     state: Arc<AppState>,
-    api: Option<OpenApi>,
-    sync: Option<SyncService>,
-    power: Option<PowerService>,
+    reconciler: Arc<ServiceReconciler>,
+    _settings_sub: Option<Subscription<AppEvent>>,
     startup_cancelled: Arc<AtomicBool>,
-    #[cfg(target_os = "linux")]
-    mpris: Option<crate::services::mpris::MprisService>,
 }
 
 impl AppRuntime {
     pub fn start(state: Arc<AppState>) -> Self {
         let settings = state.settings.snapshot();
-        state.player.apply_fx_settings(&settings);
+        state.apply_effective_fx();
         state.start_download_worker_if_needed();
-        let mut runtime = Self {
-            state: state.clone(),
-            api: None,
-            sync: None,
-            power: None,
-            startup_cancelled: Arc::new(AtomicBool::new(false)),
-            #[cfg(target_os = "linux")]
-            mpris: None,
-        };
-        if settings.open_api_enable {
-            let mut token = settings.open_api_token.clone();
-            if token.trim().is_empty() {
-                token = uuid::Uuid::new_v4().simple().to_string();
-                state.update_settings(|settings| settings.open_api_token = token.clone());
-                match state.persist_now() {
-                    Ok(()) => state.toast("已自动生成开放 API 令牌，可在设置中查看"),
-                    Err(error) => state.toast(format!("保存开放 API 令牌失败: {error}")),
-                }
-            }
-            let api = OpenApi::spawn(
-                state.player.clone(),
-                settings.open_api_port,
-                settings.open_api_bind_lan,
-                token,
-            );
-            if api.bind_failed() {
-                state.toast(format!("本地接口端口 {} 绑定失败", settings.open_api_port));
-            }
-            runtime.api = Some(api);
-        }
-        if settings.sync_enable && settings.sync_mode == "server" {
-            match SyncService::spawn_server(
-                state.db.clone(),
-                settings.sync_server_port.parse().unwrap_or(23332),
-                false,
-            ) {
-                Ok(service) => runtime.sync = Some(service),
-                Err(error) => state.toast(format!("同步服务启动失败: {error}")),
-            }
-        }
-        runtime.power = crate::services::power::spawn(
-            state.player.clone(),
-            state.settings.clone(),
-            state.player.subscribe(),
-        );
+
+        let mut host = PluginHost::new();
+        host.register_service(Box::new(OpenApiPlugin::new()));
+        host.register_service(Box::new(SyncPlugin::new()));
+        host.register_service(Box::new(PowerPlugin::new()));
         #[cfg(target_os = "linux")]
-        match crate::services::mpris::spawn(state.player.clone(), state.player.subscribe()) {
-            Ok(service) => runtime.mpris = Some(service),
-            Err(error) => state.toast(format!("媒体控制服务启动失败: {error}")),
-        }
+        host.register_service(Box::new(MprisPlugin::new()));
+
+        let reconciler = Arc::new(ServiceReconciler::new(host));
+        reconciler.reconcile_sync(&ServiceContext {
+            state: state.clone(),
+        });
+
+        let weak_state = Arc::downgrade(&state);
+        let reconciler_sub = reconciler.clone();
+        let settings_sub = state.events.subscribe(move |ev| {
+            if matches!(ev, AppEvent::SettingsChanged) {
+                reconciler_sub.schedule(weak_state.clone());
+            }
+        });
+
+        let runtime = Self {
+            state: state.clone(),
+            reconciler,
+            _settings_sub: Some(settings_sub),
+            startup_cancelled: Arc::new(AtomicBool::new(false)),
+        };
+
         let weak = Arc::downgrade(&state);
         let cancelled = runtime.startup_cancelled.clone();
         let startup_list = state.navigation.current_list_id.lock().clone();
@@ -126,16 +105,14 @@ impl AppRuntime {
         runtime
     }
 }
+
 impl Drop for AppRuntime {
     fn drop(&mut self) {
         self.startup_cancelled.store(true, Ordering::Release);
+        self._settings_sub.take();
         // Reject commands immediately, before possibly slow service joins.
         self.state.player.shutdown();
-        self.api.take();
-        self.sync.take();
-        self.power.take();
-        #[cfg(target_os = "linux")]
-        self.mpris.take();
+        self.reconciler.shutdown(&self.state);
         self.state.stop_download_worker();
     }
 }

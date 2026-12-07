@@ -332,6 +332,7 @@ pub enum Page {
     List,
     Download,
     Setting,
+    PlayDetail,
 }
 
 impl Page {
@@ -343,6 +344,7 @@ impl Page {
             Self::List => "List",
             Self::Download => "Download",
             Self::Setting => "Setting",
+            Self::PlayDetail => "PlayDetail",
         }
     }
 }

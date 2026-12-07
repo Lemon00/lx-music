@@ -81,11 +81,7 @@ fn main() -> anyhow::Result<()> {
         hotkeys.start_global(state_ui.clone());
         let tray = ui::tray::TrayController::try_create(state_ui.clone(), window.clone());
         #[cfg(target_os = "windows")]
-        let taskbar = if state_ui.settings.read().show_task_progress {
-            Some(ui::taskbar::TaskbarProgress::spawn(state_ui.clone()))
-        } else {
-            None
-        };
+        let taskbar = Some(ui::taskbar::TaskbarProgress::spawn(state_ui.clone()));
         *controllers_ui.borrow_mut() = Some(UiControllers {
             _hotkeys: hotkeys,
             _tray: tray,

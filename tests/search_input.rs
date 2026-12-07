@@ -98,6 +98,8 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
         is_agree_pact: true,
         last_search_source: "local".into(),
         last_songlist_source: "local".into(),
+        last_leaderboard_source: "local".into(),
+        last_leaderboard_id: String::new(),
         ..Settings::default()
     }));
     let sources = Arc::new(SourceHub::with_registry(
@@ -123,6 +125,7 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
         state: state.clone(),
     };
     settle();
+    assert_library_split_resize(&fixture.window, &state);
     let entry = find_widget::<gtk::Entry>(&fixture.window, "lx-search-field").unwrap();
     let popover = find_widget::<gtk::Popover>(&entry, "lx-suggest-pop").unwrap();
     let text = entry.delegate().and_downcast::<gtk::Text>().unwrap();
@@ -174,7 +177,8 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
         popover.is_visible(),
         "clicking the entry must preserve suggestions"
     );
-    let title = find_widget::<gtk::Label>(&fixture.window, "lx-page-title").unwrap();
+    // The initial page is configurable; the header always has a non-focusable label.
+    let title = find_widget::<gtk::Label>(&fixture.window, "lx-app-title").unwrap();
     press_on(&fixture.window, &title);
     settle();
     if popover.is_visible() {
@@ -246,4 +250,530 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
     }
 
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert_song_columns(&fixture.window, &state);
+    assert_detail_updates_after_lyric_edits(&fixture.window, &state);
+    assert_player_modes(&fixture.window, &state);
+    assert_command_palette_lifecycle(&fixture.window, &state);
+}
+
+fn assert_song_columns(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
+    use lx_music_gtk::core::models::{MusicInfo, Source, LIST_DEFAULT};
+    let songs: Vec<_> = (0..48)
+        .map(|index| MusicInfo {
+            id: format!("columns-{index}"),
+            name: match index % 3 {
+                0 => "排版 · 短歌名".into(),
+                1 => "排版 · 很长的中文歌名 / A Long English Song Title".into(),
+                _ => "排版 · 标准歌曲".into(),
+            },
+            singer: ["甲", "多位歌手 / A Very Long Artist Name", ""][index % 3].into(),
+            album: ["专辑", "包含中文和 English 的很长专辑名称", ""][index % 3].into(),
+            qualitys: match index % 3 {
+                0 => vec![],
+                1 => vec!["flac24bit".into()],
+                _ => vec!["320k".into()],
+            },
+            duration_ms: [30_000, 234_000, 7_200_000][index % 3],
+            interval: Some(["00:30", "03:54", "120:00"][index % 3].into()),
+            source: Source::Local,
+            ..Default::default()
+        })
+        .collect();
+    state.db.add_musics(LIST_DEFAULT, &songs, false).unwrap();
+    let original = state.settings.read().clone();
+    *state.navigation.current_list_id.lock() = LIST_DEFAULT.into();
+    *state.navigation.search_text.lock() = "排版".into();
+    for page in [Page::List, Page::Search] {
+        state.goto_page(page);
+        settle();
+        let stack = find_widget::<gtk::Stack>(window, "lx-content").unwrap();
+        let page_widget = stack.visible_child().unwrap();
+        let list = find_widget::<gtk::ListView>(&page_widget, "lx-music-list").unwrap();
+        let scroll = list.parent().and_downcast::<gtk::ScrolledWindow>().unwrap();
+        for _ in 0..20 {
+            if find_widget::<gtk::Box>(&list, "lx-row").is_some() {
+                break;
+            }
+            settle();
+        }
+        for (width, font_size, actions) in [(1280, 20, true), (1100, 26, false), (1440, 32, true)] {
+            state.update_settings(|s| {
+                s.font_size = font_size;
+                s.list_action_buttons = actions;
+            });
+            window.set_default_size(width, 760);
+            state.goto_page(page);
+            settle();
+            for bottom in [false, true] {
+                let adjustment = scroll.vadjustment();
+                adjustment.set_value(if bottom {
+                    adjustment.upper() - adjustment.page_size()
+                } else {
+                    0.0
+                });
+                settle();
+                let mut item = list.first_child();
+                let mut checked = 0;
+                while let Some(widget) = item {
+                    item = widget.next_sibling();
+                    let Some(row) = find_widget::<gtk::Box>(&widget, "lx-row") else {
+                        continue;
+                    };
+                    let bounds = row.compute_bounds(&scroll).unwrap();
+                    // Offscreen virtualized rows retain their previous allocation
+                    // until GTK brings them back into view.
+                    if !row.is_mapped()
+                        || row.width() <= 0
+                        || bounds.y() + bounds.height() <= 0.0
+                        || bounds.y() >= scroll.height() as f32
+                    {
+                        continue;
+                    }
+                    for column in ["title", "artist", "album", "dur"] {
+                        let Some(label) =
+                            find_widget::<gtk::Label>(&row, &format!("lx-row-{column}"))
+                        else {
+                            continue;
+                        };
+                        let heading =
+                            find_widget::<gtk::Label>(&page_widget, &format!("lx-head-{column}"))
+                                .unwrap();
+                        let expected = heading.compute_bounds(window).unwrap().x();
+                        let actual = label.compute_bounds(window).unwrap().x();
+                        assert!((expected - actual).abs() <= 1.0,
+                        "{page:?}, {width}px, font {font_size}, row {checked}, {column}: heading {expected}, cell {actual}");
+                    }
+                    checked += 1;
+                }
+                assert!(checked >= 3, "exercise short, long and empty cells");
+                if !bottom {
+                    capture_dialog(
+                        window.upcast_ref(),
+                        &format!("columns-{page:?}-{font_size}"),
+                    );
+                }
+            }
+        }
+    }
+    state.update_settings(|s| {
+        s.font_size = original.font_size;
+        s.list_action_buttons = original.list_action_buttons;
+    });
+    window.set_default_size(original.window_width, original.window_height);
+    settle();
+}
+
+fn assert_library_split_resize(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
+    use lx_music_gtk::core::models::Playlist;
+    for index in 0..24 {
+        state
+            .db
+            .add_list(&Playlist {
+                id: format!("resize-fixture-{index}"),
+                name: format!("阳光午后的音乐收藏 · {index:02}"),
+                source: None,
+                source_list_id: None,
+                position: index + 50,
+            })
+            .unwrap();
+    }
+    let original = state.settings.read().clone();
+    window.set_default_size(1280, 760);
+    for page in [Page::List, Page::Leaderboard] {
+        state.goto_page(page);
+        settle();
+        let stack = find_widget::<gtk::Stack>(window, "lx-content").unwrap();
+        let page_widget = stack.visible_child().unwrap();
+        let split = find_widget::<gtk::Paned>(&page_widget, "lx-library-split").unwrap();
+        let rail = split.start_child().unwrap();
+        let content = split.end_child().unwrap();
+        let before = (rail.width(), content.width());
+        let position = split.position();
+        capture_dialog(window.upcast_ref(), &format!("library-{page:?}-before"));
+        assert_splitter_hit_area(window, &split);
+        split.set_position(position + 60);
+        settle();
+        assert!(
+            rail.width() >= before.0 + 40,
+            "{page:?}: moving the separator must widen the rail: before {before:?}, after {:?}, position {position} -> {}, limits {}..{}",
+            (rail.width(), content.width()), split.position(),
+            split.property::<i32>("min-position"), split.property::<i32>("max-position")
+        );
+        assert!(
+            content.width() < before.1,
+            "{page:?}: content must follow the divider"
+        );
+        assert!(
+            content.width() >= 420,
+            "{page:?}: song controls must remain accessible"
+        );
+        for theme in ["morning_mint", "nordic_mist_slate"] {
+            ui::theme::apply_from_settings(&Settings {
+                theme_id: theme.into(),
+                ..original.clone()
+            });
+            settle();
+            capture_dialog(window.upcast_ref(), &format!("library-{page:?}-{theme}"));
+        }
+        ui::theme::apply_from_settings(&original);
+        split.set_position(position);
+        settle();
+        assert!(
+            (split.position() - position).abs() <= 2,
+            "{page:?}: moving left must restore the width"
+        );
+        if page == Page::List {
+            let scroll = rail
+                .first_child()
+                .unwrap()
+                .next_sibling()
+                .unwrap()
+                .downcast::<gtk::ScrolledWindow>()
+                .unwrap();
+            let adjustment = scroll.vadjustment();
+            assert!(
+                adjustment.upper() > adjustment.page_size(),
+                "many playlists must scroll inside the rail"
+            );
+            adjustment.set_value(adjustment.upper() - adjustment.page_size());
+            settle();
+            assert!(adjustment.value() > 0.0);
+            capture_dialog(window.upcast_ref(), "library-scrolled");
+        }
+    }
+    window.set_default_size(original.window_width, original.window_height);
+    settle();
+}
+
+/// The visible handle must also be the pointer target, with room to grab it.
+fn assert_splitter_hit_area(window: &gtk::ApplicationWindow, split: &gtk::Paned) {
+    let mut child = split.first_child();
+    let separator = loop {
+        let widget = child.expect("paned must expose a separator");
+        if widget.css_name() == "separator" {
+            break widget;
+        }
+        child = widget.next_sibling();
+    };
+    let bounds = separator.compute_bounds(window).unwrap();
+    assert!(
+        bounds.width() >= 8.0,
+        "separator needs a usable pointer hit area"
+    );
+    let target = window
+        .pick(
+            f64::from(bounds.x() + bounds.width() / 2.0),
+            f64::from(bounds.y() + bounds.height() / 2.0),
+            gtk::PickFlags::DEFAULT,
+        )
+        .unwrap();
+    assert_eq!(
+        target, separator,
+        "nothing may cover the draggable separator"
+    );
+}
+
+fn button_with_label(root: &impl IsA<gtk::Widget>, label: &str) -> Option<gtk::Button> {
+    let widget = root.as_ref();
+    if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+        if button.label().as_deref() == Some(label) {
+            return Some(button.clone());
+        }
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        if let Some(button) = button_with_label(&widget, label) {
+            return Some(button);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+fn assert_player_modes(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
+    state.goto_page(Page::PlayDetail);
+    settle();
+    capture_dialog(window.upcast_ref(), "detail-normal");
+    let normal_size = (window.width(), window.height());
+    let body = find_widget::<gtk::Box>(window, "lx-body").unwrap();
+    let lyrics = find_widget::<gtk::ScrolledWindow>(window, "lx-detail-lyrics").unwrap();
+    let lyric_bounds = lyrics.compute_bounds(window).unwrap();
+    let lightweight = button_with_label(window, "轻量").unwrap();
+    let mini = button_with_label(window, "迷你").unwrap();
+    lightweight.emit_clicked();
+    settle();
+    capture_dialog(window.upcast_ref(), "detail-lightweight");
+    assert!(state.policy().lightweight);
+    assert!(body.is_mapped() && lyrics.is_mapped());
+    assert_eq!(normal_size, (window.width(), window.height()));
+    assert_eq!(lyric_bounds, lyrics.compute_bounds(window).unwrap());
+    mini.emit_clicked();
+    settle();
+    capture_dialog(window.upcast_ref(), "detail-mini-lightweight");
+    eprintln!("mini size: {} x {}", window.width(), window.height());
+    assert!(!body.is_mapped());
+    assert!(
+        window.width() <= 640 && window.height() <= 220,
+        "mini player must shrink to its controls, got {} x {}",
+        window.width(),
+        window.height()
+    );
+    let mini_size = (window.width(), window.height());
+    lightweight.emit_clicked();
+    settle();
+    capture_dialog(window.upcast_ref(), "detail-mini-standard");
+    assert!(!state.policy().lightweight);
+    assert!(!body.is_mapped());
+    assert_eq!(mini_size, (window.width(), window.height()));
+    mini.emit_clicked();
+    settle();
+    capture_dialog(window.upcast_ref(), "detail-restored");
+    assert!(body.is_mapped() && lyrics.is_mapped());
+    assert!(window.is_resizable());
+    assert_eq!(normal_size, (window.width(), window.height()));
+    assert_eq!(*state.navigation.page.lock(), Page::PlayDetail);
+
+    let menu = find_widget::<gtk::MenuButton>(window, "lx-lyric-menu").unwrap();
+    menu.popup();
+    settle();
+    let popover = menu.popover().unwrap();
+    assert!(popover.is_mapped());
+    capture_widget(popover.upcast_ref(), "detail-lyric-menu");
+    let original = state.settings.read().clone();
+    ui::theme::apply_from_settings(&Settings {
+        theme_id: "nordic_mist_slate".into(),
+        ..original.clone()
+    });
+    settle();
+    capture_widget(popover.upcast_ref(), "detail-lyric-menu-dark");
+    ui::theme::apply_from_settings(&original);
+    menu.popdown();
+    settle();
+
+    window.maximize();
+    settle();
+    assert!(window.is_maximized());
+    mini.emit_clicked();
+    settle();
+    assert!(!window.is_maximized());
+    assert!(window.width() <= 640 && window.height() <= 220);
+    mini.emit_clicked();
+    settle();
+    assert!(
+        window.is_maximized(),
+        "leaving mini must restore maximization"
+    );
+    window.unmaximize();
+    settle();
+}
+
+fn assert_command_palette_lifecycle(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
+    let button = find_widget::<gtk::Button>(window, "lx-tools-button").unwrap();
+    button.emit_clicked();
+    settle();
+    let panel = gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+        .find(|window| window.title().as_deref() == Some("命令与曲库工具"))
+        .unwrap();
+    assert!(!panel.is_decorated());
+    let search = find_widget::<gtk::Entry>(&panel, "lx-command-search").unwrap();
+    let list = find_widget::<gtk::ListBox>(&panel, "lx-command-results").unwrap();
+    let settings = state.settings.read().clone();
+    for (theme, size) in [
+        ("morning_mint", 20),
+        ("nordic_mist_slate", 20),
+        ("nordic_mist_slate", 26),
+    ] {
+        ui::theme::apply_from_settings(&Settings {
+            theme_id: theme.into(),
+            font_size: size,
+            ..settings.clone()
+        });
+        settle();
+        capture_dialog(&panel, &format!("commands-{theme}-{size}"));
+    }
+    ui::theme::apply_from_settings(&settings);
+    assert!(search.grab_focus());
+    let keys = controllers::<gtk::EventControllerKey>(&panel)
+        .into_iter()
+        .find(|keys| keys.propagation_phase() == gtk::PropagationPhase::Capture)
+        .unwrap();
+    assert!(keys.emit_by_name::<bool>(
+        "key-pressed",
+        &[
+            &gtk::gdk::Key::Down,
+            &0u32,
+            &gtk::gdk::ModifierType::empty()
+        ]
+    ));
+    assert!(list.selected_row().unwrap().has_focus());
+    drop(keys);
+    search.grab_focus();
+    search.set_text("不存在的命令");
+    settle();
+    capture_dialog(&panel, "commands-empty");
+    search.set_text("最近播放");
+    for _ in 0..10 {
+        settle();
+        if list.row_at_index(0).is_some() {
+            break;
+        }
+    }
+    let row = list.row_at_index(0).unwrap();
+    let label = find_widget::<gtk::Label>(&row, "lx-command-row-title").unwrap();
+    assert_eq!(
+        label.text(),
+        "最近播放",
+        "stale search must not overwrite the latest request"
+    );
+    list.emit_by_name::<()>("row-activated", &[&row]);
+    for _ in 0..10 {
+        settle();
+        if list.row_at_index(0).is_some_and(|row| {
+            find_widget::<gtk::Label>(&row, "lx-command-row-title")
+                .is_some_and(|label| label.text().contains("清空播放记录"))
+        }) {
+            break;
+        }
+    }
+    assert!(
+        find_widget::<gtk::Label>(&list.row_at_index(0).unwrap(), "lx-command-row-title")
+            .unwrap()
+            .text()
+            .contains("清空播放记录")
+    );
+    assert!(
+        search.text().is_empty(),
+        "category changes must clear stale query text"
+    );
+    list.emit_by_name::<()>("row-activated", &[&list.row_at_index(0).unwrap()]);
+    settle();
+    let confirmation = find_widget::<gtk::Box>(&panel, "lx-command-confirmation").unwrap();
+    assert!(confirmation.is_visible());
+    capture_dialog(&panel, "commands-confirm");
+    find_widget::<gtk::Button>(&panel, "lx-command-cancel")
+        .unwrap()
+        .emit_clicked();
+    assert!(!confirmation.is_visible());
+    drop(confirmation);
+    let weak = panel.downgrade();
+    find_widget::<gtk::Button>(&panel, "lx-dialog-close")
+        .unwrap()
+        .emit_clicked();
+    drop(label);
+    drop(row);
+    drop(list);
+    drop(search);
+    drop(panel);
+    settle();
+    assert!(
+        weak.upgrade().is_none(),
+        "closed tools must release their widgets and callbacks"
+    );
+    button.emit_clicked();
+    settle();
+    let panel = gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
+        .find(|window| window.title().as_deref() == Some("命令与曲库工具"))
+        .unwrap();
+    let search = find_widget::<gtk::Entry>(&panel, "lx-command-search").unwrap();
+    search.set_text("音源");
+    panel.close();
+    settle();
+}
+
+/// Optional snapshots of the actual GTK widgets, using the isolated test profile.
+fn capture_dialog(window: &gtk::Window, name: &str) {
+    capture_widget(window.upcast_ref(), name);
+}
+
+fn capture_widget(window: &gtk::Widget, name: &str) {
+    let Some(directory) = std::env::var_os("LX_UI_CAPTURE_DIR") else {
+        return;
+    };
+    let directory = PathBuf::from(directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    // A stylesheet change can invalidate the cached widget node before the
+    // next frame. Request a draw and wait for GTK, rather than capture timing.
+    let node = (0..10)
+        .find_map(|_| {
+            window.queue_draw();
+            settle();
+            let paintable = gtk::WidgetPaintable::new(Some(window));
+            let snapshot = gtk::Snapshot::new();
+            paintable.snapshot(&snapshot, window.width() as f64, window.height() as f64);
+            snapshot.to_node()
+        })
+        .expect("dialog should have a painted frame");
+    let renderer = gtk::gsk::CairoRenderer::new();
+    renderer
+        .realize(Option::<&gtk::gdk::Surface>::None)
+        .unwrap();
+    let texture = renderer.render_texture(&node, None);
+    texture
+        .save_to_png(directory.join(format!("{name}.png")))
+        .unwrap();
+    renderer.unrealize();
+}
+
+fn assert_detail_updates_after_lyric_edits(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
+    use lx_music_gtk::core::models::{LyricInfo, MusicInfo, Source, LIST_TEMP};
+    state.update_settings(|s| {
+        s.is_save_play_time = true;
+        s.is_show_lyric_translation = true;
+        s.is_play_lxlrc = false;
+    });
+    let music = MusicInfo {
+        id: "detail-fixture".into(),
+        name: "歌词与窗口回归测试".into(),
+        singer: "本地测试歌曲".into(),
+        source: Source::Local,
+        duration_ms: 10_000,
+        ..Default::default()
+    };
+    state
+        .db
+        .try_set_kv(
+            "playback_session_v1",
+            &serde_json::json!({
+                "music": music, "list_id": LIST_TEMP, "anchor_id": null,
+                "temporary": false, "position_ms": 1500, "playing": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert!(state.player.restore_session(false).unwrap());
+    state.player.apply_lyric_if_current(
+        "detail-fixture",
+        LyricInfo {
+            lyric: "[00:01.00]原文".into(),
+            tlyric: Some("[00:01.00]translation".into()),
+            ..Default::default()
+        },
+    );
+    state.goto_page(Page::PlayDetail);
+    settle();
+    let before = find_widget::<gtk::Button>(window, "lx-detail-lyric-btn").unwrap();
+    assert!(before.has_css_class("active"));
+    state
+        .player
+        .adjust_lyric_offset("detail-fixture", Some(1200))
+        .unwrap();
+    settle();
+    let after = find_widget::<gtk::Button>(window, "lx-detail-lyric-btn").unwrap();
+    assert_ne!(
+        before, after,
+        "seek handlers must be rebuilt with adjusted timestamps"
+    );
+    assert!(
+        !after.has_css_class("active"),
+        "the shifted line has not started yet"
+    );
+    let label = after.child().and_downcast::<gtk::Label>().unwrap();
+    assert!(
+        label.text().contains("translation"),
+        "translation must follow the same offset"
+    );
 }

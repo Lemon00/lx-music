@@ -242,11 +242,18 @@ pub(super) fn spawn_audio_thread(
                 }
                 // A sink may become empty between the check above and this
                 // receive. It must still use a timeout to publish TrackEnded.
-                let timer_armed = player
-                    .upgrade()
-                    .is_some_and(|p| p.sleep_timer.lock().armed());
-                let cmd = if sink.as_ref().is_some_and(|s| !s.is_paused()) || timer_armed {
-                    match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                let Some(active_player) = player.upgrade() else {
+                    break;
+                };
+                let timeout = active_player.sleep_timer.lock().receive_timeout(
+                    sink.as_ref().is_some_and(|s| !s.is_paused()),
+                    std::time::Instant::now(),
+                );
+                // Never hold a strong Player reference across a blocking recv:
+                // dropping the last owner must be able to shut this thread down.
+                drop(active_player);
+                let cmd = if let Some(timeout) = timeout {
+                    match rx.recv_timeout(timeout) {
                         Ok(c) => Some(c),
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
                         Err(_) => break,

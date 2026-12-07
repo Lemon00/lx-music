@@ -3,9 +3,18 @@ use crate::core::models::{
     LIST_DOWNLOAD, LIST_LOVE, LIST_TEMP,
 };
 use rusqlite::{params, Connection, OptionalExtension};
+mod productivity;
+pub use productivity::{HistoryOrder, ListeningRecord, ListeningRow};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveDirection {
+    Up,
+    Down,
+    Top,
+}
 
 struct DislikeRules {
     original: Vec<String>,
@@ -135,6 +144,7 @@ impl Db {
             }
         }
         Self::backfill_download_music_ids(&mut conn)?;
+        Self::init_listening_history(&conn)?;
         Self::migrate_music_order(&mut conn)?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_music_list ON my_list_music_info(list_id);
@@ -552,6 +562,65 @@ impl Db {
         Ok(())
     }
 
+    pub fn move_music(
+        &self,
+        list_id: &str,
+        music_id: &str,
+        direction: MoveDirection,
+    ) -> anyhow::Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT m.id
+                 FROM my_list_music_info m
+                 LEFT JOIN my_list_music_info_order o
+                   ON o.list_id = m.list_id AND o.music_info_id = m.id
+                 WHERE m.list_id = ?1
+                 ORDER BY COALESCE(o.ord, 0) ASC, m.name ASC, m.id ASC",
+            )?;
+            let rows = stmt.query_map(params![list_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let Some(idx) = ids.iter().position(|id| id == music_id) else {
+            return Ok(false);
+        };
+        let mut reordered = ids;
+        match direction {
+            MoveDirection::Up => {
+                if idx == 0 {
+                    return Ok(false);
+                }
+                reordered.swap(idx, idx - 1);
+            }
+            MoveDirection::Down => {
+                if idx + 1 >= reordered.len() {
+                    return Ok(false);
+                }
+                reordered.swap(idx, idx + 1);
+            }
+            MoveDirection::Top => {
+                if idx == 0 {
+                    return Ok(false);
+                }
+                let item = reordered.remove(idx);
+                reordered.insert(0, item);
+            }
+        }
+        for (pos, id) in reordered.iter().enumerate() {
+            let ord = i64::try_from(pos + 1)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO my_list_music_info_order (list_id, music_info_id, ord)
+                 VALUES (?1, ?2, ?3)",
+                params![list_id, id, ord],
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
+        self.bump();
+        Ok(true)
+    }
+
     pub fn remove_musics(&self, list_id: &str, ids: &[String]) -> anyhow::Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -718,6 +787,14 @@ impl Db {
             .optional()
             .ok()
             .flatten()
+    }
+
+    pub fn delete_kv(&self, k: &str) -> anyhow::Result<()> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM kv WHERE k = ?1", params![k])?;
+        Ok(())
     }
 
     pub fn add_history(&self, keyword: &str) {
@@ -1883,5 +1960,59 @@ mod tests {
             db.conn.lock().unwrap().execute(sql, []).unwrap();
             assert!(db.export_lists_json().is_err(), "{sql}");
         }
+    }
+
+    #[test]
+    fn move_music_reorders_atomically_normalizes_ties_and_handles_boundaries() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        db.add_musics(LIST_DEFAULT, &[song("a"), song("b"), song("c")], false)
+            .unwrap();
+        // Inject duplicate ordinals to ensure move_music normalizes them cleanly.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE my_list_music_info_order SET ord = 0 WHERE list_id = ?1",
+                params![LIST_DEFAULT],
+            )
+            .unwrap();
+
+        assert!(!db.move_music(LIST_DEFAULT, "a", MoveDirection::Up).unwrap());
+        assert!(!db
+            .move_music(LIST_DEFAULT, "c", MoveDirection::Down)
+            .unwrap());
+        assert!(!db
+            .move_music(LIST_DEFAULT, "missing", MoveDirection::Top)
+            .unwrap());
+
+        assert!(db
+            .move_music(LIST_DEFAULT, "c", MoveDirection::Top)
+            .unwrap());
+        let ids = |db: &Db| -> Vec<String> {
+            db.list_musics(LIST_DEFAULT)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.id)
+                .collect()
+        };
+        assert_eq!(ids(&db), ["c", "a", "b"]);
+
+        assert!(db
+            .move_music(LIST_DEFAULT, "c", MoveDirection::Down)
+            .unwrap());
+        assert_eq!(ids(&db), ["a", "c", "b"]);
+
+        assert!(db.move_music(LIST_DEFAULT, "b", MoveDirection::Up).unwrap());
+        assert_eq!(ids(&db), ["a", "b", "c"]);
+
+        // Repeated move-to-top remains bounded (normalized 1..=N ordinals).
+        for _ in 0..5 {
+            db.move_music(LIST_DEFAULT, "c", MoveDirection::Top)
+                .unwrap();
+            db.move_music(LIST_DEFAULT, "a", MoveDirection::Top)
+                .unwrap();
+        }
+        assert_eq!(ids(&db), ["a", "c", "b"]);
     }
 }

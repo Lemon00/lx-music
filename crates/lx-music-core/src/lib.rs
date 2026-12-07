@@ -6,6 +6,7 @@ pub const VERSION: &str = env!("LX_MUSIC_VERSION");
 pub mod application;
 pub mod core;
 pub mod player;
+pub mod plugin;
 pub mod services;
 pub mod source;
 #[cfg(test)]

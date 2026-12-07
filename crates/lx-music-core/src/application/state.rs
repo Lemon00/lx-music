@@ -4,11 +4,14 @@ use super::navigation::NavigationState;
 use crate::core::db::Db;
 use crate::core::events::EventBus;
 use crate::core::models::{MusicInfo, Page};
-use crate::core::runtime_settings::RuntimeSettings;
+use crate::core::runtime_settings::{
+    fx_settings_for, EffectivePolicy, RuntimeHints, RuntimeSettings,
+};
 use crate::core::settings::{Settings, SettingsFile};
 use crate::player::Player;
+use crate::plugin::PluginSnapshot;
 use crate::source::SourceHub;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -26,6 +29,7 @@ pub struct AppState {
     pub events: EventBus<AppEvent>,
     pub downloads: DownloadService,
     pub library: LibraryService,
+    pub tool_jobs: Arc<super::commands::ToolJobs>,
     pub db: Arc<Db>,
     pub player: Arc<Player>,
     pub settings: Arc<RuntimeSettings>,
@@ -44,6 +48,9 @@ pub struct AppState {
     persist_dirty: AtomicBool,
     /// Serializes snapshots as well as disk writes, including import and exit.
     persist_lock: Mutex<()>,
+    hints: Mutex<RuntimeHints>,
+    plugin_statuses: RwLock<Vec<PluginSnapshot>>,
+    manual_lyric_lock: Mutex<()>,
     self_weak: Weak<AppState>,
     settings_file: SettingsFile,
 }
@@ -90,6 +97,7 @@ impl AppState {
             navigation: NavigationState::new(&settings),
             downloads: DownloadService::new(db.clone(), sources.clone(), runtime_settings.clone()),
             library: LibraryService::new(db.clone(), runtime_settings.clone()),
+            tool_jobs: Arc::new(super::commands::ToolJobs::default()),
             db,
             player,
             sources,
@@ -101,14 +109,149 @@ impl AppState {
             persist_scheduled: AtomicBool::new(false),
             persist_dirty: AtomicBool::new(false),
             persist_lock: Mutex::new(()),
+            hints: Mutex::new(RuntimeHints::default()),
+            plugin_statuses: RwLock::new(Vec::new()),
+            manual_lyric_lock: Mutex::new(()),
             self_weak: weak.clone(),
             settings_file,
         })
     }
 
+    pub fn hints(&self) -> RuntimeHints {
+        *self.hints.lock()
+    }
+
+    pub fn policy(&self) -> EffectivePolicy {
+        EffectivePolicy::compute(&self.settings.read(), self.hints())
+    }
+
+    pub fn set_hints(&self, hints: RuntimeHints) {
+        let before_fx = self.fx_policy_key();
+        {
+            let mut guard = self.hints.lock();
+            if *guard == hints {
+                return;
+            }
+            *guard = hints;
+        }
+        if before_fx != self.fx_policy_key() {
+            self.apply_effective_fx();
+        }
+        self.events.emit(AppEvent::SettingsChanged);
+    }
+
+    fn fx_policy_key(&self) -> (bool, bool, bool) {
+        let policy = self.policy();
+        let viz = self.settings.read().audio_visualization;
+        (policy.lightweight, policy.audio_dsp, viz)
+    }
+
+    pub fn apply_effective_fx(&self) {
+        let settings = self.settings.snapshot();
+        let policy = self.policy();
+        let effective = fx_settings_for(&settings, &policy);
+        self.player
+            .set_policy_visualization_allowed(!policy.lightweight);
+        self.player.apply_fx_settings(&effective);
+    }
+
+    pub fn plugin_statuses(&self) -> Vec<PluginSnapshot> {
+        self.plugin_statuses.read().clone()
+    }
+
+    pub fn cache_stats(&self) -> crate::player::resource::CacheStats {
+        crate::player::resource::cache_stats()
+    }
+
+    pub fn clear_audio_cache(&self) -> anyhow::Result<crate::player::resource::CacheCleanReport> {
+        self.player.clear_audio_cache()
+    }
+
+    pub fn export_playlist_m3u(
+        &self,
+        list_id: &str,
+        dest: &std::path::Path,
+    ) -> anyhow::Result<crate::plugin::exchange::ExportReport> {
+        use crate::plugin::exchange::{ExchangePlugin, M3uExchangePlugin};
+        let songs = self.db.list_musics(list_id)?;
+        let report = M3uExchangePlugin.export_playlist(&songs, dest.parent())?;
+        crate::core::storage::atomic_write(dest, report.content.as_bytes())?;
+        Ok(report)
+    }
+
+    pub fn import_playlist_m3u(
+        &self,
+        list_id: &str,
+        src: &std::path::Path,
+    ) -> anyhow::Result<crate::plugin::exchange::ImportReport> {
+        use crate::plugin::exchange::{ExchangePlugin, M3uExchangePlugin};
+        use std::io::Read;
+        let file = std::fs::File::open(src)?;
+        anyhow::ensure!(file.metadata()?.is_file(), "歌单路径不是普通文件");
+        let mut raw = String::new();
+        let limit = crate::core::storage::MAX_JSON_BYTES as u64;
+        file.take(limit + 1).read_to_string(&mut raw)?;
+        anyhow::ensure!(
+            raw.len() <= crate::core::storage::MAX_JSON_BYTES,
+            "歌单文件过大"
+        );
+        let report = M3uExchangePlugin.import_playlist(&raw, src.parent())?;
+        if !report.tracks.is_empty() {
+            self.library.add_many(list_id, &report.tracks)?;
+        }
+        Ok(report)
+    }
+
+    pub fn bind_manual_lyric_file(
+        &self,
+        music_id: &str,
+        path: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        let raw = crate::source::read_local_lyric(path)?;
+        let info = crate::core::models::LyricInfo {
+            lyric: raw,
+            ..Default::default()
+        };
+        let _binding = self.manual_lyric_lock.lock();
+        crate::plugin::metadata::ManualLyricProvider::save(&self.db, music_id, &info)?;
+        self.player.apply_lyric_if_current(music_id, info);
+        Ok(())
+    }
+
+    pub fn clear_manual_lyric(&self, music_id: &str) -> anyhow::Result<()> {
+        let _binding = self.manual_lyric_lock.lock();
+        crate::plugin::metadata::ManualLyricProvider::clear(&self.db, music_id)?;
+        self.player.reload_lyric(music_id);
+        Ok(())
+    }
+
+    pub(crate) fn set_plugin_statuses(&self, statuses: Vec<PluginSnapshot>) {
+        {
+            let mut guard = self.plugin_statuses.write();
+            if *guard == statuses {
+                return;
+            }
+            *guard = statuses;
+        }
+        self.settings_ui_epoch.fetch_add(1, Ordering::Relaxed);
+        self.events.emit(AppEvent::SettingsChanged);
+    }
+
     pub fn goto_page(&self, page: Page) {
+        if page != Page::PlayDetail {
+            *self.navigation.last_non_detail_page.lock() = page;
+        }
         *self.navigation.page.lock() = page;
         self.events.emit(AppEvent::NavigationChanged);
+    }
+
+    pub fn toggle_play_detail(&self) {
+        let target = if *self.navigation.page.lock() == Page::PlayDetail {
+            *self.navigation.last_non_detail_page.lock()
+        } else {
+            Page::PlayDetail
+        };
+        self.goto_page(target);
     }
 
     /// Navigate to the search page and run a fresh query (supports re-search).
@@ -169,9 +312,13 @@ impl AppState {
     /// for the debounced disk write. Audio effects retain their explicit Apply action.
     pub fn update_settings<R>(&self, change: impl FnOnce(&mut Settings) -> R) -> R {
         let before = self.source_configuration();
+        let before_fx = self.fx_policy_key();
         let downloads_enabled = self.settings.read().download_enable;
         let result = self.settings.update(change);
         self.player.apply_playback_settings(&self.settings.read());
+        if before_fx != self.fx_policy_key() {
+            self.apply_effective_fx();
+        }
         if !downloads_enabled && self.settings.read().download_enable {
             self.start_download_worker_if_needed();
         }
@@ -250,7 +397,6 @@ impl AppState {
         let downloads_enabled = self.settings.read().download_enable;
         self.player.set_volume(settings.volume);
         self.player.set_playback_rate(settings.playback_rate);
-        self.player.apply_fx_settings(&settings);
         self.player.set_mode(settings.play_mode);
         if self.player.is_muted() != settings.is_mute {
             self.player.toggle_mute();
@@ -265,6 +411,7 @@ impl AppState {
         *self.navigation.board_source.lock() = settings.last_leaderboard_source.clone();
         *self.navigation.selected_board_id.lock() = settings.last_leaderboard_id.clone();
         self.settings.replace(settings);
+        self.apply_effective_fx();
         self.player.apply_playback_settings(&self.settings.read());
         drop(serial);
         if !downloads_enabled && self.settings.read().download_enable {

@@ -1,0 +1,432 @@
+use super::*;
+use crossbeam_channel::Receiver;
+use lx_music_core::{
+    core::{
+        db::Db,
+        runtime_settings::{RuntimeHints, RuntimeSettings},
+        settings::{LightweightMode, Settings, SettingsFile},
+    },
+    player::Player,
+    source::SourceHub,
+};
+use ratatui::{backend::TestBackend, Terminal};
+
+fn with_app(test: impl FnOnce(&mut App, &Receiver<AsyncMsg>)) {
+    let dir = std::env::temp_dir().join(format!(
+        "lx-tui-search-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = Arc::new(Db::open(dir.join("test.sqlite")).unwrap());
+    let songs: Vec<_> = (0..201)
+        .map(|i| MusicInfo {
+            id: format!("song-{i:03}"),
+            name: format!("音乐 %_ {i:03}"),
+            singer: "Artist".into(),
+            album: "专辑".into(),
+            song_id: Some(format!("sdk-{i}")),
+            ..Default::default()
+        })
+        .collect();
+    db.add_musics(LIST_DEFAULT, &songs, false).unwrap();
+    db.add_musics(
+        LIST_LOVE,
+        &[MusicInfo {
+            id: "favorite".into(),
+            name: "其他歌曲".into(),
+            ..Default::default()
+        }],
+        false,
+    )
+    .unwrap();
+    let settings = Arc::new(RuntimeSettings::new(Settings::default()));
+    let sources = Arc::new(SourceHub::new(db.clone(), settings.clone()));
+    let player = Player::new(db.clone(), sources.clone(), settings.clone()).unwrap();
+    let state = AppState::from_components(
+        db,
+        settings,
+        sources,
+        player,
+        SettingsFile::new(dir.join("config.json")),
+    );
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut app = App::new(state.clone(), tx, true);
+    app.playlist_idx = app
+        .playlists
+        .iter()
+        .position(|(pl, _)| pl.id == LIST_DEFAULT)
+        .unwrap();
+    app.refresh_playlist_songs();
+    finish_load(&mut app, &rx);
+    test(&mut app, &rx);
+    finish_load(&mut app, &rx);
+    state.player.shutdown();
+    drop(app);
+    drop(rx);
+    drop(state);
+    // A discarded stale request can still be releasing its Arc<Db>. The tests
+    // only own this newly created fixture; Windows may defer its deletion.
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn finish_load(app: &mut App, rx: &Receiver<AsyncMsg>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.playlist_loading {
+        let msg = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        app.on_async(msg);
+    }
+}
+
+fn finish_tools(app: &mut App, rx: &Receiver<AsyncMsg>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.tool_busy || app.tools.as_ref().is_some_and(|view| view.loading) {
+        app.on_async(
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap(),
+        );
+    }
+}
+
+#[test]
+fn command_tools_cancel_stale_results_and_require_history_clear_confirmation() {
+    use lx_music_core::{
+        application::commands::{ToolPage, ToolRequest},
+        core::db::{HistoryOrder, ListeningRecord},
+    };
+    with_app(|app, rx| {
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        finish_tools(app, rx);
+        assert!(app
+            .tools
+            .as_ref()
+            .unwrap()
+            .page
+            .rows
+            .iter()
+            .any(|row| row.label == "最近播放"));
+        let old = app.tool_generation;
+        app.load_tools(ToolRequest::Palette("不存在".into()));
+        app.on_async(AsyncMsg::ToolsDone {
+            generation: old,
+            result: Ok(ToolPage {
+                title: "stale".into(),
+                ..Default::default()
+            }),
+        });
+        assert_ne!(app.tools.as_ref().unwrap().page.title, "stale");
+        finish_tools(app, rx);
+        app.state
+            .db
+            .record_listening(&ListeningRecord {
+                session: "test".into(),
+                epoch: app.state.db.history_epoch(),
+                music: MusicInfo {
+                    id: "history".into(),
+                    ..Default::default()
+                },
+                heard_ms: 30_000,
+                played_at: 1,
+            })
+            .unwrap();
+        app.open_tools(ToolRequest::History(HistoryOrder::Recent, 1));
+        finish_tools(app, rx);
+        let view = app.tools.as_mut().unwrap();
+        view.selected = view.page.rows.len() - 1;
+        key(app, KeyCode::Enter);
+        assert!(app.tools.as_ref().unwrap().confirmation.is_some());
+        assert_eq!(
+            app.state
+                .db
+                .listening_history(HistoryOrder::Recent, 1)
+                .unwrap()
+                .0
+                .len(),
+            1
+        );
+        let mut terminal = Terminal::new(TestBackend::new(48, 16)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        key(app, KeyCode::Enter);
+        finish_tools(app, rx);
+        assert!(app
+            .state
+            .db
+            .listening_history(HistoryOrder::Recent, 1)
+            .unwrap()
+            .0
+            .is_empty());
+        key(app, KeyCode::Esc);
+        assert!(app.tools.is_none());
+        app.on_async(AsyncMsg::ToolsDone {
+            generation: old,
+            result: Ok(ToolPage::default()),
+        });
+        assert!(app.tools.is_none());
+    });
+}
+
+#[test]
+fn queue_tools_save_and_reorder_the_selected_occurrence() {
+    with_app(|app, rx| {
+        let song = |id: &str| MusicInfo {
+            id: id.into(),
+            name: id.into(),
+            ..Default::default()
+        };
+        app.state.player.enqueue_later(song("a"), false).unwrap();
+        app.state.player.enqueue_later(song("b"), false).unwrap();
+        let events = app.state.player.subscribe();
+        key(app, KeyCode::Char('L'));
+        key(app, KeyCode::Char('D'));
+        app.on_player_event(events.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(app.state.player.later_queue()[0].id, "b");
+        key(app, KeyCode::Char('s'));
+        key(app, KeyCode::Char('Q'));
+        key(app, KeyCode::Enter);
+        finish_tools(app, rx);
+        let list = app
+            .state
+            .db
+            .lists()
+            .unwrap()
+            .into_iter()
+            .find(|list| list.name == "Q")
+            .unwrap();
+        assert_eq!(
+            app.state
+                .db
+                .list_musics(&list.id)
+                .unwrap()
+                .iter()
+                .map(|song| song.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a"]
+        );
+        let mut terminal = Terminal::new(TestBackend::new(48, 16)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        key(app, KeyCode::Esc);
+        assert!(app.queue_view.is_none());
+    });
+}
+
+fn key(app: &mut App, code: KeyCode) {
+    app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+fn search(app: &mut App, query: &str) {
+    key(app, KeyCode::Char('/'));
+    app.input_buf = query.into();
+    key(app, KeyCode::Enter);
+}
+
+#[test]
+fn playlist_search_is_literal_paged_and_clear_restores_whole_list() {
+    with_app(|app, rx| {
+        assert_eq!(app.playlist_songs.len(), 201);
+        search(app, "%_");
+        assert!(
+            app.playlist_songs.is_empty(),
+            "actions must not target the previous view"
+        );
+        finish_load(app, rx);
+        assert_eq!(app.tab, Tab::Playlists);
+        assert_eq!(app.playlist_songs.len(), 100);
+        assert_eq!(app.playlist_songs[0].song_id.as_deref(), Some("sdk-0"));
+        assert!(app.playlist_has_more);
+        key(app, KeyCode::PageDown);
+        finish_load(app, rx);
+        assert_eq!(app.playlist_page, 2);
+        assert_eq!(app.playlist_songs[0].id, "song-100");
+        key(app, KeyCode::Char(']'));
+        finish_load(app, rx);
+        assert_eq!(app.playlist_songs.len(), 1);
+        assert!(!app.playlist_has_more);
+        key(app, KeyCode::PageDown);
+        assert_eq!(app.playlist_page, 3);
+        key(app, KeyCode::PageUp);
+        finish_load(app, rx);
+        assert_eq!(app.playlist_page, 2);
+        key(app, KeyCode::Esc);
+        finish_load(app, rx);
+        assert_eq!(app.playlist_page, 1);
+        assert!(app.playlist_query.is_empty());
+        assert_eq!(app.playlist_songs.len(), 201);
+    });
+}
+
+#[test]
+fn stale_searches_cannot_overwrite_a_new_query_or_another_playlist() {
+    with_app(|app, rx| {
+        search(app, "Artist");
+        let stale = app.playlist_gen.load(Ordering::Relaxed);
+        search(app, "专辑");
+        app.on_async(AsyncMsg::PlaylistSongsDone {
+            gen: stale,
+            result: Err(anyhow::anyhow!("old failure")),
+        });
+        assert!(app.playlist_loading);
+        assert!(app.toast.is_none());
+        finish_load(app, rx);
+        assert_eq!(app.playlist_songs.len(), 100);
+        let stale = app.playlist_gen.load(Ordering::Relaxed);
+        app.playlist_idx = app
+            .playlists
+            .iter()
+            .position(|(pl, _)| pl.id == LIST_LOVE)
+            .unwrap();
+        app.refresh_playlist_songs();
+        app.on_async(AsyncMsg::PlaylistSongsDone {
+            gen: stale,
+            result: Ok(MusicPage::default()),
+        });
+        assert!(app.playlist_loading);
+        finish_load(app, rx);
+        assert!(app.playlist_query.is_empty());
+        assert_eq!(app.playlist_songs[0].id, "favorite");
+    });
+}
+
+#[test]
+fn deleting_the_only_result_on_the_last_page_returns_to_previous_page() {
+    with_app(|app, rx| {
+        search(app, "音乐");
+        finish_load(app, rx);
+        for _ in 0..2 {
+            key(app, KeyCode::PageDown);
+            finish_load(app, rx);
+        }
+        key(app, KeyCode::Delete);
+        finish_load(app, rx);
+        assert_eq!(app.playlist_page, 2);
+        assert_eq!(app.playlist_songs.len(), 100);
+        assert!(!app.playlist_has_more);
+        assert!(app.playlist_songs.iter().all(|song| song.id != "song-200"));
+    });
+}
+
+#[test]
+fn search_input_cancels_and_renders_in_narrow_terminals() {
+    with_app(|app, rx| {
+        search(app, "音乐");
+        finish_load(app, rx);
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert_eq!(app.input_mode, InputMode::PlaylistSearch);
+        app.input_buf = "字".repeat(256);
+        key(app, KeyCode::Char('x'));
+        assert_eq!(app.input_buf.chars().count(), 256);
+        for (width, height) in [(30, 12), (50, 20), (100, 30)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        }
+        key(app, KeyCode::Esc);
+        assert_eq!(app.playlist_query, "音乐");
+        search(app, "missing");
+        finish_load(app, rx);
+        assert!(app.playlist_songs.is_empty());
+        assert!(!app.playlist_has_more);
+        app.switch_tab(Tab::Search);
+        key(app, KeyCode::Char('/'));
+        assert_eq!(app.input_mode, InputMode::SearchQuery);
+    });
+}
+
+#[test]
+fn idle_redraw_blocks_but_toasts_loading_and_spectrum_decay_finish() {
+    with_app(|app, _| {
+        let now = Instant::now();
+        assert_eq!(app.next_redraw(now, now), None);
+        app.toast = Some(("message".into(), now));
+        assert_eq!(
+            app.next_redraw(now, now + Duration::from_secs(1)),
+            Some(Duration::from_secs(2))
+        );
+        app.toast = Some(("expired".into(), now - Duration::from_secs(4)));
+        assert_eq!(app.next_redraw(now, now), Some(Duration::ZERO));
+        app.on_tick();
+        assert_eq!(app.next_redraw(now, now), None);
+        app.tab = Tab::Search;
+        app.search_loading = true;
+        assert_eq!(
+            app.next_redraw(now, now + Duration::from_millis(10)),
+            Some(Duration::from_millis(55))
+        );
+        app.search_loading = false;
+        app.fx.fx_enabled = true;
+        app.spectrum = [1.0; 16];
+        app.spectrum_peaks = [1.0; 16];
+        assert!(app.next_redraw(now, now).is_some());
+        for _ in 0..200 {
+            app.on_tick();
+        }
+        assert_eq!(app.spectrum, [0.0; 16]);
+        assert_eq!(app.spectrum_peaks, [0.0; 16]);
+        assert_eq!(app.next_redraw(now, now), None);
+    });
+}
+
+#[test]
+fn leaving_lightweight_restores_session_fx_preference() {
+    with_app(|app, _| {
+        // --no-fx remains disabled across policy changes.
+        app.state
+            .update_settings(|s| s.lightweight_mode = LightweightMode::On);
+        app.on_async(AsyncMsg::SettingsChanged);
+        app.state
+            .update_settings(|s| s.lightweight_mode = LightweightMode::Off);
+        app.on_async(AsyncMsg::SettingsChanged);
+        assert!(!app.fx.fx_enabled);
+
+        app.toggle_fx();
+        assert!(app.fx.fx_enabled);
+        app.state
+            .update_settings(|s| s.lightweight_mode = LightweightMode::On);
+        app.on_async(AsyncMsg::SettingsChanged);
+        assert!(!app.fx.fx_enabled);
+        assert!(app.state.settings.read().is_show_animation);
+        app.state
+            .update_settings(|s| s.lightweight_mode = LightweightMode::Off);
+        app.on_async(AsyncMsg::SettingsChanged);
+        assert!(app.fx.fx_enabled);
+    });
+}
+
+#[test]
+fn lightweight_mode_disables_fx_and_slows_lyric_redraw_without_mutating_settings() {
+    with_app(|app, _| {
+        app.tab = Tab::Lyrics;
+        assert_eq!(app.playing_redraw_ms(), 200);
+
+        // Runtime force_lightweight (--lightweight) preserves persisted Off mode.
+        app.state.set_hints(RuntimeHints {
+            window_visible: true,
+            in_tray: false,
+            force_lightweight: true,
+        });
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut lw_app = App::new(app.state.clone(), tx, false);
+        lw_app.tab = Tab::Lyrics;
+        assert!(!lw_app.fx.fx_enabled);
+        assert_eq!(lw_app.playing_redraw_ms(), 1000);
+        lw_app.toggle_fx();
+        assert!(!lw_app.fx.fx_enabled);
+        assert!(lw_app.toast.is_some());
+        assert_eq!(
+            app.state.settings.read().lightweight_mode,
+            LightweightMode::Off
+        );
+
+        // Switching settings to LightweightMode::On disables already-active FX.
+        app.state.set_hints(RuntimeHints::default());
+        app.fx.fx_enabled = true;
+        app.state
+            .update_settings(|s| s.lightweight_mode = LightweightMode::On);
+        app.on_async(AsyncMsg::SettingsChanged);
+        assert!(!app.fx.fx_enabled);
+        assert_eq!(app.playing_redraw_ms(), 1000);
+    });
+}

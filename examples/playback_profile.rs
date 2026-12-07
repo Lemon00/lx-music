@@ -208,7 +208,7 @@ mod desktop {
             root.is_dir() && root.read_dir()?.next().is_none(),
             "empty portable/ required"
         );
-        lx_music_gtk::core::paths::prepare_runtime_env();
+        lx_music_gtk::runtime_env::prepare_runtime_env();
         SettingsFile::default().save(&Settings {
             is_agree_pact: true,
             // Automated runs stay silent while still decoding and mixing audio.
