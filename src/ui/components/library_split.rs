@@ -25,6 +25,6 @@ pub(in crate::ui) fn build(rail: &gtk::Box, content: &gtk::Box) -> gtk::Paned {
     split.set_resize_end_child(true);
     split.set_shrink_start_child(false);
     split.set_shrink_end_child(false);
-    split.set_position(224);
+    split.set_position(168);
     split
 }

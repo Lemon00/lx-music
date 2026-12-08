@@ -22,6 +22,10 @@ pub fn db_path() -> PathBuf {
     app_dir().join("lx.data.db")
 }
 
+pub fn radio_db_path() -> PathBuf {
+    app_dir().join("radio.db")
+}
+
 pub fn user_api_path() -> PathBuf {
     app_dir().join("user_api.json")
 }

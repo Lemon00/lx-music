@@ -196,7 +196,7 @@ pub(in crate::ui) fn bind_songlist_labels(
         } else {
             item.author.clone()
         };
-        sub.set_text(&sub_text);
+        sub.set_text(&format!("{} · {sub_text}", item.source.short()));
     }
     if let Some(badge) = named_widget::<Label>(root, "badge") {
         let plays = if item.play_count.is_empty() {
@@ -400,11 +400,11 @@ pub(in crate::ui) fn render_songlist_tiles(
     }
 }
 
-pub(in crate::ui) fn songlist_status_text(_source: Source, count: usize) -> String {
+pub(in crate::ui) fn songlist_status_text(source: Source, count: usize) -> String {
     if count == 0 {
         "暂无歌单数据，请稍后重试或切换平台。".into()
     } else {
-        format!("共 {count} 个歌单")
+        format!("{} · {count} 个歌单", source.short())
     }
 }
 

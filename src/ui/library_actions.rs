@@ -100,6 +100,7 @@ pub(super) fn song_menu(
     state: Arc<AppState>,
     music: MusicInfo,
     list_id: Option<String>,
+    play: impl Fn() + 'static,
 ) {
     let lists = match state.db.lists() {
         Ok(lists) => lists,
@@ -109,6 +110,14 @@ pub(super) fn song_menu(
         }
     };
     let (pop, items) = menu(anchor);
+    action(&items, &pop, "播放歌曲", move |_| play());
+    {
+        let state = state.clone();
+        let music = music.clone();
+        action(&items, &pop, "下载歌曲", move |_| {
+            state.enqueue_download(music.clone())
+        });
+    }
     for (label, next) in [("下一首播放", true), ("加入稍后播放", false)] {
         let state = state.clone();
         let music = music.clone();

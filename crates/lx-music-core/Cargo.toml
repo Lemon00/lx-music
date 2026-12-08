@@ -41,6 +41,7 @@ getrandom = "0.2"
 
 encoding_rs = "0.8"
 crossbeam-channel = "0.5"
+symphonia = { version = "0.5.5", features = ["aac", "flac", "isomp4", "mpa", "ogg", "pcm", "vorbis", "wav"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mpris-server = { version = "0.10", features = ["tokio"] }

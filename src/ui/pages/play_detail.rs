@@ -2,6 +2,7 @@ use crate::application::state::AppState;
 use crate::core::models::{LyricInfo, LyricLine, Page};
 use crate::source::lyric::{adjusted_lines, current_line};
 use crate::ui::bus::{self, UiWake};
+use crate::ui::{components, seed_of};
 use crate::ui::{
     decode_cover_pixbuf, fetch_track_cover_bytes, playback_tools, set_fav, toggle_favorite,
     CoverView, UI_GENERATION,
@@ -386,6 +387,13 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
     {
         let state = state.clone();
         fav_btn.connect_clicked(move |btn| {
+            if let Some(station) = state.player.current_radio() {
+                if let Ok(loved) = state.radio.toggle_favorite(&station) {
+                    set_fav(btn, loved);
+                    bus::emit(UiWake::Data);
+                }
+                return;
+            }
             if let Some(music) = state.player.current() {
                 if let Some(loved) = toggle_favorite(&state, &music) {
                     set_fav(btn, loved);
@@ -419,7 +427,27 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
 
     body.append(&left);
     body.append(&lyric_scroll);
-    page.append(&body);
+    let left_weak = left.downgrade();
+    let cover_weak = cover.widget().downgrade();
+    let body_weak = body.downgrade();
+    let shell =
+        components::adaptive_shell::AdaptiveShell::with_breakpoint(&body, 800, move |compact| {
+            if let Some(left) = left_weak.upgrade() {
+                left.set_size_request(if compact { 230 } else { 320 }, -1);
+            }
+            if let Some(cover) = cover_weak.upgrade() {
+                let size = if compact { 210 } else { 260 };
+                cover.set_content_width(size);
+                cover.set_content_height(size);
+                cover.set_size_request(size, size);
+            }
+            if let Some(body) = body_weak.upgrade() {
+                body.set_spacing(if compact { 16 } else { 28 });
+            }
+        });
+    shell.set_vexpand(true);
+    shell.set_hexpand(true);
+    page.append(&shell);
 
     let last_track_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let last_lyric_key: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
@@ -476,6 +504,98 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
                 ambient_bg.queue_draw();
             }
             let playing = state.player.is_playing();
+            let radio = state.player.current_radio();
+            offset_btn.set_sensitive(radio.is_none());
+            desk_btn.set_sensitive(radio.is_none());
+            fav_btn.set_tooltip_text(Some(if radio.is_some() {
+                "收藏 / 取消收藏电台"
+            } else {
+                "收藏到「我喜欢的音乐」"
+            }));
+            prev_btn.set_tooltip_text(Some(if radio.is_some() {
+                "上一个电台"
+            } else {
+                "上一首"
+            }));
+            next_btn.set_tooltip_text(Some(if radio.is_some() {
+                "下一个电台"
+            } else {
+                "下一首"
+            }));
+            if let Some(station) = radio {
+                let loading = state.player.is_loading();
+                let active = playing || loading;
+                play_btn.set_icon_name(if active {
+                    "media-playback-stop-symbolic"
+                } else {
+                    "media-playback-start-symbolic"
+                });
+                play_btn.set_tooltip_text(Some(if active {
+                    "停止收听"
+                } else {
+                    "收听电台"
+                }));
+                let key = format!("radio:{}", station.uuid);
+                let track_changed = last_track_id.borrow().as_deref() != Some(key.as_str());
+                if track_changed {
+                    cover_gen.fetch_add(1, Ordering::Relaxed);
+                    cover.set_pixbuf(None);
+                    cover.set_seed(seed_of(&station.name));
+                    *blurred_bg.borrow_mut() = None;
+                    ambient_bg.queue_draw();
+                    *last_track_id.borrow_mut() = Some(key);
+                    *last_lines.borrow_mut() = Arc::from([]);
+                    line_widgets.borrow_mut().clear();
+                    last_active_idx.set(None);
+                }
+                title.set_text(&station.name);
+                subtitle.set_text(&station.subtitle());
+                meta_badge.set_text(if loading {
+                    "直播 · 正在连接"
+                } else if state.player.is_buffering() {
+                    "直播 · 正在缓冲"
+                } else if playing {
+                    "● 直播 · 正在收听"
+                } else {
+                    "直播 · 已停止"
+                });
+                let revision = state.radio.revision();
+                let favorite_changed =
+                    last_favorite_revision.replace(Some(revision)) != Some(revision);
+                if track_changed || favorite_changed {
+                    set_fav(&fav_btn, state.radio.is_favorite(&station.uuid));
+                }
+                let status = state.player.status();
+                let live_key = format!("live:{}:{status}", station.uuid);
+                if *last_lyric_key.borrow() != live_key {
+                    *last_lyric_key.borrow_mut() = live_key;
+                    while let Some(child) = lyric_list.first_child() {
+                        lyric_list.remove(&child);
+                    }
+                    let live = components::page_state::PageState::new("network-wireless-symbolic");
+                    live.show(
+                        if loading {
+                            "正在连接直播"
+                        } else if state.player.is_buffering() {
+                            "正在缓冲直播"
+                        } else if playing {
+                            "正在收听直播"
+                        } else {
+                            "收听已停止"
+                        },
+                        &status,
+                    );
+                    lyric_list.append(&live.widget);
+                    let browse = Button::with_label("浏览其他电台");
+                    browse.add_css_class("lx-pill-white");
+                    browse.set_halign(Align::Center);
+                    let state = state.clone();
+                    browse.connect_clicked(move |_| state.goto_page(Page::Radio));
+                    lyric_list.append(&browse);
+                }
+                return;
+            }
+            play_btn.set_tooltip_text(Some("播放 / 暂停"));
             play_btn.set_icon_name(if playing {
                 "media-playback-pause-symbolic"
             } else {

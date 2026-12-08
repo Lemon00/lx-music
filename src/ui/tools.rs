@@ -652,6 +652,11 @@ fn presentation(command: Option<&Command>) -> (&'static str, &'static str, &'sta
         Some(Command::Page(_)) => ("go-jump-symbolic", "跳转到应用页面", "导航"),
         Some(Command::Playlist(_)) => ("view-list-symbolic", "打开并浏览这个歌单", "歌单"),
         Some(Command::Play(_)) => ("audio-x-generic-symbolic", "播放这首歌曲", "歌曲"),
+        Some(Command::Radio(_)) => (
+            "network-wireless-symbolic",
+            "连接并播放这个网络电台",
+            "电台",
+        ),
         Some(Command::Retry) => (
             "view-refresh-symbolic",
             "解除冷却，重新解析当前歌曲",

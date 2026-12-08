@@ -42,6 +42,11 @@ impl Player {
     }
     pub fn retry_current(self: &Arc<Self>) -> anyhow::Result<()> {
         let _control = self.control.lock();
+        if let Some(station) = self.active_radio.lock().clone() {
+            self.consecutive_errors.store(0, Ordering::Relaxed);
+            self.load_radio_locked((*station).clone());
+            return Ok(());
+        }
         let music = self
             .current()
             .ok_or_else(|| anyhow::anyhow!("请先选择歌曲"))?;

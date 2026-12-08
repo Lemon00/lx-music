@@ -69,8 +69,8 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
     // ---- right column: header, table head, rows (740px at the design width)
     let right = GtkBox::new(Orientation::Vertical, 0);
     right.set_hexpand(true);
-    right.set_margin_start(18);
-    right.set_margin_end(18);
+    right.set_margin_start(16);
+    right.set_margin_end(16);
     right.set_margin_top(14);
     right.set_margin_bottom(8);
 
@@ -89,6 +89,9 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
     let title = Label::new(Some("我喜欢的音乐"));
     title.add_css_class("lx-list-title");
     title.set_ellipsize(EllipsizeMode::End);
+    title.set_xalign(0.0);
+    title.set_max_width_chars(1);
+    title.set_hexpand(true);
     title.set_valign(Align::End);
     let count = Label::new(None);
     count.add_css_class("lx-page-count");
@@ -238,7 +241,13 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
         .vexpand(true)
         .child(&songs)
         .build();
-    right.append(&scroll);
+    let empty = components::page_state::PageState::new("audio-x-generic-symbolic");
+    empty.show("正在读取歌单", "稍候即可浏览曲库中的音乐");
+    let overlay = gtk::Overlay::new();
+    overlay.set_vexpand(true);
+    overlay.set_child(Some(&scroll));
+    overlay.add_overlay(&empty.widget);
+    right.append(&overlay);
 
     let body = components::library_split::build(&card, &right);
     page.append(&body);
@@ -297,6 +306,7 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
                 (Ok(all), Ok(musics)) => (all, musics),
                 (Err(error), _) | (_, Err(error)) => {
                     state_l.toast(format!("读取音乐库失败: {error}；按回车重试"));
+                    empty.show("音乐库读取失败", "按回车或点击顶栏刷新重试。");
                     search_prev.set_sensitive(query_page.get() > 1);
                     return;
                 }
@@ -384,6 +394,22 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
                 mark_active_list(&lists_c, &current_list_id);
             }
             title_c.set_text(&current_name);
+            play_all.set_sensitive(!musics.songs.is_empty());
+            if musics.songs.is_empty() {
+                if requested_query.is_empty() {
+                    empty.show(
+                        "歌单里还没有音乐",
+                        "导入本地音乐，或从搜索结果中添加喜欢的歌曲。",
+                    );
+                } else {
+                    empty.show(
+                        "没有找到匹配歌曲",
+                        "试试其他关键词，或清除筛选查看完整歌单。",
+                    );
+                }
+            } else {
+                empty.hide();
+            }
             let show_pager = requested_page > 1 || musics.has_more;
             search_prev.set_visible(show_pager);
             search_next.set_visible(show_pager);
@@ -429,6 +455,8 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
         search_prev.set_sensitive(false);
         search_next.set_sensitive(false);
         count_c.set_text("加载中…");
+        play_all.set_sensitive(false);
+        empty.show("正在读取歌单", "稍候即可浏览曲库中的音乐");
         set_virtual_music_list(
             &state_l,
             &song_store_c,
@@ -511,7 +539,20 @@ pub(in crate::ui) fn attach_list_menu(
     box_.append(&ren);
     box_.append(&del);
     pop.set_child(Some(&box_));
-    pop.set_parent(btn);
+    pop.connect_closed(|pop| {
+        if pop.parent().is_some() {
+            pop.unparent();
+        }
+    });
+    let pop_unrealize = pop.downgrade();
+    btn.connect_unrealize(move |_| {
+        if let Some(pop) = pop_unrealize.upgrade() {
+            pop.popdown();
+            if pop.parent().is_some() {
+                pop.unparent();
+            }
+        }
+    });
 
     let state_r = state.clone();
     let pop_r = pop.downgrade();
@@ -545,8 +586,15 @@ pub(in crate::ui) fn attach_list_menu(
 
     let gesture = gtk::GestureClick::new();
     gesture.set_button(3);
+    let anchor = btn.downgrade();
     let pop_g = pop;
     gesture.connect_pressed(move |_, _, x, y| {
+        let Some(anchor) = anchor.upgrade() else {
+            return;
+        };
+        if pop_g.parent().is_none() {
+            pop_g.set_parent(&anchor);
+        }
         pop_g.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         pop_g.popup();
     });

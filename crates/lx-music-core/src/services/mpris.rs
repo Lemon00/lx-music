@@ -150,7 +150,9 @@ async fn run(
                 | PlayerEvent::TrackEnded
                 | PlayerEvent::LoadFailed
                 | PlayerEvent::Volume(_)
-                | PlayerEvent::QueueChange => {}
+                | PlayerEvent::QueueChange
+                | PlayerEvent::LiveMeta(_)
+                | PlayerEvent::Buffering(_) => {}
             }
         }
         if got {
@@ -181,7 +183,24 @@ async fn sync_all(player: &Player, state: &Playback) -> mpris_server::zbus::Resu
     player.set_volume(state.volume() as f64).await?;
     player.set_position(mpris_time(state.position_ms()));
 
-    let meta = if let Some(m) = state.current() {
+    let snap = state.now_playing_snapshot();
+    player.set_can_seek(snap.can_seek).await?;
+    let meta = if let Some(station) = snap.station.as_ref() {
+        let track_id = TrackId::try_from(format!(
+            "/org/lxmusic/gtk/radio/{}",
+            sanitize_path(&station.uuid)
+        ))
+        .unwrap_or(TrackId::NO_TRACK);
+        let mut b = Metadata::builder()
+            .title(snap.title.clone())
+            .artist([snap.subtitle.clone()])
+            .album("网络电台")
+            .trackid(track_id);
+        if let Some(pic) = snap.cover_url.as_deref() {
+            b = b.art_url(pic.to_string());
+        }
+        b.build()
+    } else if let Some(m) = snap.track.as_ref() {
         let track_id =
             TrackId::try_from(format!("/org/lxmusic/gtk/track/{}", sanitize_path(&m.id)))
                 .unwrap_or(TrackId::NO_TRACK);

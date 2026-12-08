@@ -8,8 +8,11 @@ pub mod queue;
 pub mod resource;
 mod session;
 pub mod sound_effect;
+pub mod stream;
 mod timer;
 use crate::core::runtime_settings::RuntimeSettings;
+use crate::radio::models::{RadioStation, ResolvedStream, StreamKind};
+use crate::radio::playlist::looks_like_hls_url;
 use audio::{spawn_audio_thread, AudioCmd};
 pub use local::{import_local_dir, import_local_file};
 pub use resource::MediaResources;
@@ -50,7 +53,38 @@ pub enum PlayerEvent {
     Volume(f32),
     /// Queue / play-mode / index changed.
     QueueChange,
+    /// Radio ICY StreamTitle updated.
+    LiveMeta(String),
+    /// Live stream buffering state changed.
+    Buffering(bool),
 }
+
+#[derive(Debug, Clone)]
+pub enum ActiveMedia {
+    Track(Arc<MusicInfo>),
+    Radio {
+        station: Arc<RadioStation>,
+        live_title: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NowPlayingSnapshot {
+    pub is_live: bool,
+    pub is_playing: bool,
+    pub is_loading: bool,
+    pub is_buffering: bool,
+    pub can_seek: bool,
+    pub title: String,
+    pub subtitle: String,
+    pub cover_url: Option<String>,
+    pub elapsed_ms: u64,
+    pub duration_ms: u64,
+    pub station: Option<Arc<RadioStation>>,
+    pub track: Option<Arc<MusicInfo>>,
+}
+
+pub type RadioStreamResolver = Arc<dyn Fn(&RadioStation) -> Vec<ResolvedStream> + Send + Sync>;
 
 pub struct Player {
     audio: Mutex<Option<StdSender<AudioCmd>>>,
@@ -113,6 +147,13 @@ pub struct Player {
     active_audio_path: Mutex<Option<PathBuf>>,
     listening: Mutex<history::ListeningSession>,
     history_writer: Arc<history::HistoryWriter>,
+    active_radio: Mutex<Option<Arc<RadioStation>>>,
+    radio_live_title: Mutex<Option<String>>,
+    radio_context: Mutex<Arc<[RadioStation]>>,
+    radio_index: Mutex<usize>,
+    buffering: AtomicBool,
+    radio_resolver: Mutex<Option<RadioStreamResolver>>,
+    on_radio_played: Mutex<Option<Arc<dyn Fn(&RadioStation) + Send + Sync>>>,
 }
 
 /// How many consecutive load failures may auto-skip before we give up.
@@ -236,8 +277,24 @@ impl Player {
             sleep_timer: Mutex::new(timer::PlaybackTimer::default()),
             stop_after_current: AtomicBool::new(false),
             active_audio_path: Mutex::new(None),
+            active_radio: Mutex::new(None),
+            radio_live_title: Mutex::new(None),
+            radio_context: Mutex::new(Arc::from([])),
+            radio_index: Mutex::new(0),
+            buffering: AtomicBool::new(false),
+            radio_resolver: Mutex::new(None),
+            on_radio_played: Mutex::new(None),
         });
         player
+    }
+
+    pub fn set_radio_hooks(
+        &self,
+        resolver: RadioStreamResolver,
+        on_played: Arc<dyn Fn(&RadioStation) + Send + Sync>,
+    ) {
+        *self.radio_resolver.lock() = Some(resolver);
+        *self.on_radio_played.lock() = Some(on_played);
     }
 
     /// Subscribe to the player event bus. Each subscriber gets its own receiver;
@@ -260,12 +317,15 @@ impl Player {
     /// Publish a `TrackChange` if the id differs from the last one we announced,
     /// avoiding duplicate floods when multiple fields update together.
     fn emit_track_change(&self) {
-        let id = self
-            .current
-            .lock()
-            .as_ref()
-            .map(|m| m.id.clone())
-            .unwrap_or_default();
+        let id = if let Some(station) = self.active_radio.lock().as_ref() {
+            format!("radio:{}", station.uuid)
+        } else {
+            self.current
+                .lock()
+                .as_ref()
+                .map(|m| m.id.clone())
+                .unwrap_or_default()
+        };
         let mut last = self.last_emitted_id.lock();
         if last.as_deref() != Some(id.as_str()) {
             *last = if id.is_empty() {
@@ -294,6 +354,84 @@ impl Player {
 
     pub fn current(&self) -> Option<Arc<MusicInfo>> {
         self.current.lock().clone()
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.active_radio.lock().is_some()
+    }
+
+    pub fn is_buffering(&self) -> bool {
+        self.buffering.load(Ordering::Relaxed)
+    }
+
+    pub fn current_radio(&self) -> Option<Arc<RadioStation>> {
+        self.active_radio.lock().clone()
+    }
+
+    pub fn active_media(&self) -> Option<ActiveMedia> {
+        if let Some(station) = self.active_radio.lock().clone() {
+            let live_title = self.radio_live_title.lock().clone();
+            return Some(ActiveMedia::Radio {
+                station,
+                live_title,
+            });
+        }
+        self.current().map(ActiveMedia::Track)
+    }
+
+    pub fn now_playing_snapshot(&self) -> NowPlayingSnapshot {
+        let is_playing = self.is_playing();
+        let is_loading = self.is_loading();
+        let is_buffering = self.is_buffering();
+        let elapsed_ms = self.position_ms();
+        if let Some(station) = self.current_radio() {
+            let live_title = self.radio_live_title.lock().clone();
+            let subtitle = live_title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| station.subtitle());
+            return NowPlayingSnapshot {
+                is_live: true,
+                is_playing,
+                is_loading,
+                is_buffering,
+                can_seek: false,
+                title: station.name.clone(),
+                subtitle,
+                cover_url: (!station.favicon.trim().is_empty()).then(|| station.favicon.clone()),
+                elapsed_ms,
+                duration_ms: 0,
+                station: Some(station),
+                track: None,
+            };
+        }
+        if let Some(track) = self.current() {
+            let subtitle = if track.album.is_empty() {
+                track.singer.clone()
+            } else {
+                format!("{} · {}", track.singer, track.album)
+            };
+            return NowPlayingSnapshot {
+                is_live: false,
+                is_playing,
+                is_loading,
+                is_buffering: false,
+                can_seek: self.duration_ms() > 0,
+                title: track.name.clone(),
+                subtitle,
+                cover_url: track.pic_url.clone().filter(|u| !u.trim().is_empty()),
+                elapsed_ms,
+                duration_ms: self.duration_ms(),
+                station: None,
+                track: Some(track),
+            };
+        }
+        NowPlayingSnapshot {
+            title: "未在播放".into(),
+            subtitle: self.status(),
+            ..Default::default()
+        }
     }
 
     pub fn current_id_eq(&self, id: &str) -> bool {
@@ -462,6 +600,9 @@ impl Player {
         let current = self.position_ms();
         let rate = rate.clamp(0.5, 3.0);
         *self.playback_rate.lock() = rate;
+        if self.is_live() {
+            return;
+        }
         self.paused_at_ms.store(current, Ordering::Relaxed);
         if self.playing.load(Ordering::Relaxed) {
             *self.started_at.lock() = Some(Instant::now());
@@ -470,13 +611,20 @@ impl Player {
     }
 
     fn effective_rate(&self) -> f32 {
-        self.playback_rate() * *self.pitch_rate.lock()
+        if self.is_live() {
+            1.0
+        } else {
+            self.playback_rate() * *self.pitch_rate.lock()
+        }
     }
 
     fn set_pitch_rate(&self, rate: f32) {
         let _control = self.control.lock();
         let position = self.position_ms();
         *self.pitch_rate.lock() = rate;
+        if self.is_live() {
+            return;
+        }
         self.paused_at_ms.store(position, Ordering::Relaxed);
         if self.playing.load(Ordering::Relaxed) {
             *self.started_at.lock() = Some(Instant::now());
@@ -594,6 +742,9 @@ impl Player {
     }
 
     fn seek_generation(&self, pos_ms: u64, generation: u64) -> bool {
+        if self.is_live() {
+            return false;
+        }
         let dur = self.duration_ms.load(Ordering::Relaxed);
         let pos = if dur > 0 { pos_ms.min(dur) } else { pos_ms };
         let (reply, result) = mpsc::channel();
@@ -855,6 +1006,17 @@ impl Player {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
+        if let Some(station) = self.active_radio.lock().clone() {
+            if self.playing.load(Ordering::Relaxed)
+                || (self.loading.load(Ordering::Relaxed)
+                    && self.desired_playing.load(Ordering::Relaxed))
+            {
+                self.pause_locked();
+            } else {
+                self.load_radio_locked((*station).clone());
+            }
+            return;
+        }
         if self.current().is_none() {
             if self.play_later_locked() {
                 return;
@@ -898,6 +1060,21 @@ impl Player {
     }
 
     fn pause_locked(&self) {
+        if self.active_radio.lock().is_some() {
+            self.desired_playing.store(false, Ordering::Relaxed);
+            self.loading.store(false, Ordering::Relaxed);
+            self.loaded.store(false, Ordering::Relaxed);
+            self.buffering.store(false, Ordering::Relaxed);
+            self.paused_at_ms
+                .store(self.position_ms(), Ordering::Relaxed);
+            *self.started_at.lock() = None;
+            self.playing.store(false, Ordering::Relaxed);
+            self.load_gen.fetch_add(1, Ordering::Relaxed);
+            self.send_audio(AudioCmd::Stop);
+            self.set_status("已暂停（电台已断开）");
+            self.emit(PlayerEvent::Pause);
+            return;
+        }
         self.history_writer
             .save(self.listening.lock().checkpoint(Instant::now(), true, true));
         if self.current.lock().is_none() {
@@ -925,6 +1102,12 @@ impl Player {
 
     fn resume_locked(self: &Arc<Self>) {
         if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(station) = self.active_radio.lock().clone() {
+            if !self.playing.load(Ordering::Relaxed) && !self.loading.load(Ordering::Relaxed) {
+                self.load_radio_locked((*station).clone());
+            }
             return;
         }
         if self.playing.load(Ordering::Relaxed) {
@@ -976,6 +1159,7 @@ impl Player {
             .save(self.listening.lock().finish(Instant::now()));
         self.desired_playing.store(false, Ordering::Relaxed);
         self.loading.store(false, Ordering::Relaxed);
+        self.buffering.store(false, Ordering::Relaxed);
         *self.load_error.lock() = None;
         *self.active_audio_path.lock() = None;
         self.load_gen.fetch_add(1, Ordering::Relaxed);
@@ -990,12 +1174,231 @@ impl Player {
         self.emit_track_change();
     }
 
+    pub fn play_radio(self: &Arc<Self>, station: RadioStation, context: Vec<RadioStation>) {
+        let _control = self.control.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let ctx: Arc<[RadioStation]> = if context.is_empty() {
+            Arc::from([station.clone()])
+        } else {
+            Arc::from(context)
+        };
+        let idx = ctx.iter().position(|s| s.uuid == station.uuid).unwrap_or(0);
+        *self.radio_context.lock() = ctx;
+        *self.radio_index.lock() = idx;
+        self.load_radio_locked(station);
+    }
+
+    pub fn play_radio_index(self: &Arc<Self>, context: Vec<RadioStation>, index: usize) {
+        let _control = self.control.lock();
+        if self.closed.load(Ordering::Acquire) || index >= context.len() {
+            return;
+        }
+        let station = context[index].clone();
+        *self.radio_context.lock() = Arc::from(context);
+        *self.radio_index.lock() = index;
+        self.load_radio_locked(station);
+    }
+
+    fn play_radio_step_locked(self: &Arc<Self>, forward: bool) -> bool {
+        let ctx = self.radio_context.lock().clone();
+        if ctx.is_empty() {
+            return false;
+        }
+        let cur = *self.radio_index.lock();
+        let next = if forward {
+            (cur + 1) % ctx.len()
+        } else if cur == 0 {
+            ctx.len() - 1
+        } else {
+            cur - 1
+        };
+        *self.radio_index.lock() = next;
+        self.load_radio_locked(ctx[next].clone());
+        true
+    }
+
+    fn load_radio_locked(self: &Arc<Self>, station: RadioStation) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        self.save_session_locked();
+        self.halt_audio_locked();
+        *self.current.lock() = None;
+        let station_arc = Arc::new(station.clone());
+        *self.active_radio.lock() = Some(station_arc.clone());
+        *self.radio_live_title.lock() = None;
+        self.duration_ms.store(0, Ordering::Relaxed);
+        self.paused_at_ms.store(0, Ordering::Relaxed);
+        self.lyric_offset.store(0, Ordering::Relaxed);
+        self.store_lyric(LyricInfo::default());
+        self.emit_track_change();
+        self.set_status(format!("正在连接电台 · {}…", station.name));
+        let my_gen = self.load_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.lyric_request.fetch_add(1, Ordering::Relaxed);
+        self.desired_playing.store(true, Ordering::Relaxed);
+        self.loading.store(true, Ordering::Relaxed);
+        self.buffering.store(false, Ordering::Relaxed);
+        let timeout_minutes = self.settings.read().play_timeout_minutes;
+        self.sleep_timer
+            .lock()
+            .update(timeout_minutes, true, Instant::now());
+        self.send_audio(AudioCmd::ControlWake);
+
+        if let Some(cb) = self.on_radio_played.lock().clone() {
+            let station_rec = station.clone();
+            crate::core::worker::spawn_work(move || cb(&station_rec));
+        }
+
+        let player = Arc::clone(self);
+        crate::core::worker::spawn_urgent(move || {
+            if player.load_gen.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+            let resolver = player.radio_resolver.lock().clone();
+            let candidates = if let Some(resolver) = resolver {
+                resolver(&station)
+            } else {
+                let raw = station.primary_url();
+                if raw.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ResolvedStream {
+                        url: raw.to_string(),
+                        kind: if looks_like_hls_url(raw) {
+                            StreamKind::Hls
+                        } else {
+                            StreamKind::Progressive
+                        },
+                    }]
+                }
+            };
+            if player.load_gen.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+            if candidates.is_empty() {
+                player.report_load_error(my_gen, "电台没有可用的流媒体地址".into());
+                return;
+            }
+
+            let callbacks = stream::LiveCallbacks {
+                on_meta: {
+                    let weak = Arc::downgrade(&player);
+                    Arc::new(move |title| {
+                        if let Some(p) = weak.upgrade() {
+                            if p.load_gen.load(Ordering::Relaxed) == my_gen {
+                                *p.radio_live_title.lock() = Some(title.clone());
+                                p.emit(PlayerEvent::LiveMeta(title));
+                            }
+                        }
+                    })
+                },
+                on_buffering: {
+                    let weak = Arc::downgrade(&player);
+                    Arc::new(move |buf| {
+                        if let Some(p) = weak.upgrade() {
+                            if p.load_gen.load(Ordering::Relaxed) == my_gen {
+                                p.buffering.store(buf, Ordering::Relaxed);
+                                p.emit(PlayerEvent::Buffering(buf));
+                            }
+                        }
+                    })
+                },
+                on_fatal: {
+                    let weak = Arc::downgrade(&player);
+                    Arc::new(move |err| {
+                        if let Some(p) = weak.upgrade() {
+                            p.report_load_error(my_gen, err);
+                        }
+                    })
+                },
+            };
+
+            let proxy = match crate::core::http::proxy_fingerprint(&player.settings.read()) {
+                Ok(p) => (!p.is_empty()).then_some(p),
+                Err(e) => {
+                    player.report_load_error(my_gen, e.to_string());
+                    return;
+                }
+            };
+            let source = match stream::open_live_source(
+                candidates,
+                proxy,
+                my_gen,
+                player.load_gen.clone(),
+                callbacks,
+            ) {
+                Ok(src) => src,
+                Err(e) => {
+                    player.report_load_error(my_gen, e);
+                    return;
+                }
+            };
+            if player.load_gen.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+
+            let (reply_tx, reply_rx) = mpsc::channel();
+            {
+                let _control = player.control.lock();
+                if player.load_gen.load(Ordering::Relaxed) != my_gen {
+                    return;
+                }
+                player.send_audio(AudioCmd::PlayLive {
+                    generation: my_gen,
+                    source,
+                    volume: player.output_volume(),
+                    reply: reply_tx,
+                });
+            }
+
+            let outcome = reply_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| Err("音频线程未响应".into()));
+            let control = player.control.lock();
+            if player.load_gen.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+            match outcome {
+                Ok(()) => {
+                    let playing = player.desired_playing.load(Ordering::Relaxed);
+                    player.loading.store(false, Ordering::Relaxed);
+                    player.loaded.store(true, Ordering::Relaxed);
+                    player.playing.store(playing, Ordering::Relaxed);
+                    player.paused_at_ms.store(0, Ordering::Relaxed);
+                    *player.started_at.lock() = playing.then(Instant::now);
+                    player.consecutive_errors.store(0, Ordering::Relaxed);
+                    *player.load_error.lock() = None;
+                    player.set_status(format!(
+                        "{} · {}",
+                        if playing { "直播中" } else { "已暂停" },
+                        station.name
+                    ));
+                    player.emit(if playing {
+                        PlayerEvent::Play
+                    } else {
+                        PlayerEvent::Pause
+                    });
+                }
+                Err(e) => {
+                    drop(control);
+                    player.report_load_error(my_gen, e);
+                }
+            }
+        });
+    }
+
     pub fn next(self: &Arc<Self>) {
         let _control = self.control.lock();
         self.next_locked(false);
     }
 
     fn next_locked(self: &Arc<Self>, natural_end: bool) {
+        if !natural_end && self.active_radio.lock().is_some() {
+            let _ = self.play_radio_step_locked(true);
+            return;
+        }
         if self.play_later_locked() {
             return;
         }
@@ -1031,6 +1434,10 @@ impl Player {
 
     pub fn prev(self: &Arc<Self>) {
         let _control = self.control.lock();
+        if self.active_radio.lock().is_some() {
+            let _ = self.play_radio_step_locked(false);
+            return;
+        }
         if self.temporary.load(Ordering::Relaxed) && self.queue_len() > 0 {
             self.play_index_locked(self.index());
             return;
@@ -1061,6 +1468,9 @@ impl Player {
             return;
         }
         self.halt_audio_locked();
+        *self.active_radio.lock() = None;
+        *self.radio_live_title.lock() = None;
+        self.buffering.store(false, Ordering::Relaxed);
         let music = self.enrich_meta(music);
         *self.current.lock() = Some(Arc::new(music.clone()));
         self.duration_ms.store(music.duration_ms, Ordering::Relaxed);
@@ -1308,6 +1718,12 @@ impl Player {
             if failed_generation != generation {
                 return;
             }
+            if self.active_radio.lock().is_some() {
+                self.consecutive_errors.store(0, Ordering::Relaxed);
+                self.desired_playing.store(false, Ordering::Relaxed);
+                self.set_status(format!("电台连接失败: {reason}"));
+                return;
+            }
             let retry = self.desired_playing.load(Ordering::Relaxed)
                 && auto_skip
                 && self.consecutive_errors.load(Ordering::Relaxed) <= MAX_CONSECUTIVE_ERRORS
@@ -1328,6 +1744,14 @@ impl Player {
             *self.started_at.lock() = None;
             self.loaded.store(false, Ordering::Relaxed);
             self.playing.store(false, Ordering::Relaxed);
+            if self.active_radio.lock().is_some() {
+                self.desired_playing.store(false, Ordering::Relaxed);
+                self.loading.store(false, Ordering::Relaxed);
+                self.buffering.store(false, Ordering::Relaxed);
+                self.set_status("电台流已断开");
+                self.emit(PlayerEvent::Stop);
+                return;
+            }
             self.emit(PlayerEvent::TrackEnded);
             if self.stop_after_current.swap(false, Ordering::AcqRel) {
                 self.stop_locked();
@@ -2286,5 +2710,51 @@ mod tests {
         assert!(!player.stop_after_current());
         assert_eq!(player.index(), 0);
         assert!(player.status().contains("本首播放完成后停止"));
+    }
+
+    #[test]
+    fn radio_playback_preserves_song_queue_and_navigates_radio_context() {
+        let db = TestDb::new();
+        let player = player(&db);
+        let song_gen = seed(&player);
+        assert_eq!(player.queue_len(), 2);
+        assert_eq!(player.current().unwrap().id, "first");
+
+        let stations = vec![
+            RadioStation {
+                uuid: "r1".into(),
+                name: "Station One".into(),
+                url: "http://127.0.0.1:9/1.mp3".into(),
+                ..Default::default()
+            },
+            RadioStation {
+                uuid: "r2".into(),
+                name: "Station Two".into(),
+                url: "http://127.0.0.1:9/2.mp3".into(),
+                ..Default::default()
+            },
+        ];
+        player.play_radio(stations[0].clone(), stations.clone());
+        assert!(player.is_live());
+        assert!(player.current().is_none());
+        assert_eq!(player.current_radio().unwrap().uuid, "r1");
+        // Song queue remains completely intact.
+        assert_eq!(player.queue_len(), 2);
+        assert_eq!(player.queue()[0].id, "first");
+        assert_ne!(player.load_gen.load(Ordering::Relaxed), song_gen);
+
+        player.next();
+        assert_eq!(player.current_radio().unwrap().uuid, "r2");
+        player.prev();
+        assert_eq!(player.current_radio().unwrap().uuid, "r1");
+        assert!(!player.seek(5000));
+
+        player.pause();
+        assert!(!player.is_playing());
+        assert!(player.status().contains("电台已断开"));
+
+        player.play_index(1);
+        assert!(!player.is_live());
+        assert_eq!(player.current().unwrap().id, "second");
     }
 }

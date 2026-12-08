@@ -19,7 +19,7 @@ thread_local! {
 }
 
 const DESIGN_FONT_PX: f32 = 20.0;
-const TYPE_BOOST: f32 = 1.65;
+const TYPE_BOOST: f32 = 1.12;
 
 /// All themes share one widget tree and stylesheet; only static colors vary.
 #[derive(Debug, Clone)]
@@ -86,7 +86,7 @@ impl Theme {
             )
         };
 
-        let spec = APP_SPEC
+        let spec = format!("{APP_SPEC}\n{}", include_str!("theme/interface.css"))
             .replace("@P@", &p)
             .replace("@ACCENTINK@", palette.accent_ink)
             .replace("@ONACCENT@", palette.on_accent)
@@ -1283,7 +1283,8 @@ listview.lx-music-list > row {
 }
 
 /* ---------- Buttons, Pagination & Downloads ---------- */
-button.lx-pill-primary {
+button.lx-pill-primary,
+menubutton.lx-pill-primary > button {
   background: @P@;
   color: @ONACCENT@;
   border: none;
@@ -1294,7 +1295,9 @@ button.lx-pill-primary {
   min-height: 32px;
   box-shadow: none;
 }
-button.lx-pill-primary:hover {
+button.lx-pill-primary:hover,
+menubutton.lx-pill-primary > button:hover,
+menubutton.lx-pill-primary > button:checked {
   opacity: 0.92;
 }
 button.lx-pill-soft {

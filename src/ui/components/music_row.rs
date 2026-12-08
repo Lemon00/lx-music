@@ -48,16 +48,14 @@ pub(in crate::ui) struct RowStyle {
     artist_x: i32,
     album_x: i32,
     dur_x: i32,
-    dl_x: i32,
     tail_gap: i32,
-    more_size: i32,
     tail_pad: i32,
     lead: Lead,
 }
 
 impl RowStyle {
     fn title_width(self) -> i32 {
-        (self.artist_x - self.meta_x).min(200)
+        (self.artist_x - self.meta_x).min(96)
     }
 
     fn title_padding(self) -> i32 {
@@ -74,7 +72,7 @@ impl RowStyle {
         } else {
             self.dur_x
         };
-        end - self.artist_x
+        (end - self.artist_x).min(92)
     }
 
     fn action_gap(self) -> i32 {
@@ -82,56 +80,50 @@ impl RowStyle {
     }
 
     fn action_width(self) -> i32 {
-        4 * 30 + 3 * 2 + self.action_gap()
+        2 * 30 + 2 + self.action_gap()
     }
 
-    /// Search / detail lists (docs/ui-preview.html): # + title, no cover art.
+    /// Search / detail lists with cover, title, artist and album.
     pub(in crate::ui) const WIDE: Self = Self {
-        lead_w: 40,
-        lead_pad: 12,
-        cover: 0,
-        cover_r: 0,
-        meta_x: 48,
+        lead_w: 28,
+        lead_pad: 4,
+        cover: 36,
+        cover_r: 7,
+        meta_x: 72,
         artist_x: 380,
         album_x: 560,
         dur_x: 740,
-        dl_x: 816,
         tail_gap: 2,
-        more_size: 28,
         tail_pad: 8,
         lead: Lead::Number,
     };
 
-    /// "我喜欢的音乐": heart lead + title, no cover art.
+    /// Local playlists with compact cover and artist columns.
     pub(in crate::ui) const PLAYLIST: Self = Self {
-        lead_w: 40,
-        lead_pad: 12,
-        cover: 0,
-        cover_r: 0,
-        meta_x: 48,
+        lead_w: 28,
+        lead_pad: 4,
+        cover: 36,
+        cover_r: 7,
+        meta_x: 72,
         artist_x: 340,
         album_x: 0,
         dur_x: 500,
-        dl_x: 596,
-        tail_gap: 14,
-        more_size: 24,
+        tail_gap: 2,
         tail_pad: 12,
-        lead: Lead::Heart,
+        lead: Lead::Number,
     };
 
-    /// Rankings: rank number + title, no cover art.
+    /// Rankings with rank number and compact cover.
     pub(in crate::ui) const BOARD: Self = Self {
-        lead_w: 48,
-        lead_pad: 12,
-        cover: 0,
-        cover_r: 0,
-        meta_x: 56,
+        lead_w: 28,
+        lead_pad: 4,
+        cover: 36,
+        cover_r: 7,
+        meta_x: 72,
         artist_x: 360,
         album_x: 0,
         dur_x: 520,
-        dl_x: 630,
         tail_gap: 0,
-        more_size: 26,
         tail_pad: 12,
         lead: Lead::Rank,
     };
@@ -165,13 +157,13 @@ pub(in crate::ui) fn music_table_head(style: RowStyle) -> GtkBox {
     label.add_css_class("lx-head-artist");
     head.append(&artist);
     if style.album_x > 0 {
-        let (album, label) = column_label(style.dur_x - style.album_x, "lx-col-head");
+        let (album, label) = column_label(100, "lx-col-head");
         label.set_text("专辑");
         label.add_css_class("lx-head-album");
         head.append(&album);
     }
 
-    let (duration, label) = column_label(style.dl_x - style.dur_x, "lx-col-head");
+    let (duration, label) = column_label(54, "lx-col-head");
     label.set_text("时长");
     label.add_css_class("lx-head-dur");
     head.append(&duration);
@@ -217,7 +209,7 @@ pub(in crate::ui) fn setup_music_row(
     lead_cell.append(&eq);
     row.append(&lead_cell);
 
-    // Preview rows have no per-song cover — only # / ♥ / rank, then the title.
+    // Small square covers share the existing lightweight fallback renderer.
     let cover = if style.cover > 0 {
         let cover = CoverView::new(style.cover, style.cover_r);
         row.append(cover.widget());
@@ -256,6 +248,7 @@ pub(in crate::ui) fn setup_music_row(
     sub.set_max_width_chars(1);
     sub.set_visible(style.cover > 0);
     if style.cover > 0 {
+        // The artist has a dedicated column; reserve the second line for source/album.
         meta.append(&sub);
     }
     row.append(&meta);
@@ -264,17 +257,17 @@ pub(in crate::ui) fn setup_music_row(
     let (artist_cell, artist) = column_label(style.artist_width(), "lx-row-artist");
     row.append(&artist_cell);
     let album = if style.album_x > 0 {
-        let (cell, label) = column_label(style.dur_x - style.album_x, "lx-row-album");
+        let (cell, label) = column_label(100, "lx-row-album");
         row.append(&cell);
         Some(label)
     } else {
         None
     };
 
-    let (dur_cell, dur) = column_label(style.dl_x - style.dur_x, "lx-row-dur");
+    let (dur_cell, dur) = column_label(54, "lx-row-dur");
     row.append(&dur_cell);
 
-    // Floating capsule cluster: 播放 / 收藏 / 极速下载 / 更多 (docs/ui-preview.html).
+    // Keep favorite and more visible; playback and download are in the menu.
     let actions = GtkBox::new(Orientation::Horizontal, 0);
     actions.add_css_class("lx-row-actions");
     actions.set_valign(Align::Center);
@@ -287,35 +280,6 @@ pub(in crate::ui) fn setup_music_row(
     cluster.set_valign(Align::Center);
     cluster.set_halign(Align::End);
     cluster.set_margin_start(style.action_gap());
-
-    let play = Button::from_icon_name("media-playback-start-symbolic");
-    play.set_widget_name("play");
-    play.add_css_class("lx-row-play");
-    play.set_valign(Align::Center);
-    play.set_size_request(30, 30);
-    play.set_tooltip_text(Some("立即播放"));
-    if let Some(img) = play.child().and_downcast::<Image>() {
-        img.set_pixel_size(14);
-    }
-    {
-        let state = state.clone();
-        let songs = songs.clone();
-        let list_id = list_id.clone();
-        let list_item = list_item.clone();
-        let store = store.clone();
-        play.connect_clicked(move |_| {
-            let Some(list_item) = list_item.upgrade() else {
-                return;
-            };
-            let index = list_item.position() as usize;
-            let list = songs.borrow().clone();
-            if index < list.len() {
-                state.play_from_list(&list_id.borrow(), list, index);
-                refresh_music_list_store(&store);
-            }
-        });
-    }
-    cluster.append(&play);
 
     let fav = Button::with_label("♡");
     fav.set_widget_name("fav");
@@ -342,37 +306,12 @@ pub(in crate::ui) fn setup_music_row(
     }
     cluster.append(&fav);
 
-    let dl = Button::from_icon_name("go-down-symbolic");
-    dl.set_widget_name("download");
-    dl.add_css_class("lx-btn-download");
-    dl.set_valign(Align::Center);
-    dl.set_size_request(30, 30);
-    dl.set_tooltip_text(Some("极速下载"));
-    if let Some(img) = dl.child().and_downcast::<Image>() {
-        img.set_pixel_size(14);
-    }
-    {
-        let state = state.clone();
-        let songs = songs.clone();
-        let list_item = list_item.clone();
-        dl.connect_clicked(move |_| {
-            let Some(list_item) = list_item.upgrade() else {
-                return;
-            };
-            let index = list_item.position() as usize;
-            if let Some(music) = songs.borrow().get(index) {
-                state.enqueue_download(music.clone());
-            }
-        });
-    }
-    cluster.append(&dl);
-
     let more = Button::from_icon_name("view-more-symbolic");
     more.set_widget_name("remove");
     more.add_css_class("lx-row-more");
     more.set_valign(Align::Center);
     more.set_size_request(30, 30);
-    more.set_tooltip_text(Some("稍后播放、添加到歌单或移除"));
+    more.set_tooltip_text(Some("播放、下载、添加到歌单或移除"));
     if let Some(img) = more.child().and_downcast::<Image>() {
         img.set_pixel_size(14);
     }
@@ -390,7 +329,13 @@ pub(in crate::ui) fn setup_music_row(
             };
             let stored_list =
                 (*state.navigation.page.lock() == Page::List).then(|| list_id.borrow().clone());
-            library_actions::song_menu(button, state.clone(), music, stored_list);
+            let play_state = state.clone();
+            let play_list = songs.borrow().clone();
+            let play_id = list_id.borrow().clone();
+            let index = item.position() as usize;
+            library_actions::song_menu(button, state.clone(), music, stored_list, move || {
+                play_state.play_from_list(&play_id, play_list.clone(), index);
+            });
         });
     }
     cluster.append(&more);
@@ -445,12 +390,9 @@ pub(in crate::ui) fn setup_music_row(
                 artist,
                 album,
                 dur,
-                play,
                 fav,
-                download: dl,
                 more,
                 lead: style.lead,
-                more_size: style.more_size,
             },
         );
     }
@@ -581,19 +523,9 @@ pub(in crate::ui) fn bind_music_row(
         }
         None => parts.badge.set_visible(false),
     }
-    // Download task ids are UUIDs; song rows must query by song id instead.
-    let downloaded = state.db.has_completed_download(&music.id);
-    if downloaded {
-        parts.download.add_css_class("done");
-    } else {
-        parts.download.remove_css_class("done");
-    }
     set_fav(&parts.fav, state.db.has_in_list(LIST_LOVE, &music.id));
-    parts.play.set_visible(show_actions);
     parts.fav.set_visible(show_actions);
-    parts.download.set_visible(show_actions);
     parts.more.set_visible(show_actions);
-    let _ = parts.more_size;
 }
 
 /// 收藏 toggle: outline heart when not collected, filled red one when it is.
@@ -642,10 +574,7 @@ pub(in crate::ui) struct MusicRowParts {
     artist: Label,
     album: Option<Label>,
     dur: Label,
-    play: Button,
     fav: Button,
-    download: Button,
     more: Button,
     lead: Lead,
-    more_size: i32,
 }

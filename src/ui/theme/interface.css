@@ -1,0 +1,129 @@
+/* Warm paper / mint surfaces. Shared by native pages, dialogs and menus. */
+.lx-root, .lx-body, .lx-main { background: @CANVAS@; }
+.lx-root { font-size: 12px; }
+.lx-header { background: @CANVAS@; min-height: 60px; padding: 0 10px; }
+.lx-brand { background: @SURFACESOFT@; }
+.lx-app-title { font-size: 17px; font-weight: 700; }
+.lx-sidebar { min-width: 0; padding: 13px 10px 14px; background: @SURFACESOFT@; }
+.lx-nav button { min-height: 38px; border-radius: 8px; font-size: 12px; }
+.lx-sidebar-group-title { font-size: 10px; padding: 18px 10px 5px; }
+window.lx-compact .lx-sidebar { padding: 13px 6px 14px; }
+window.lx-compact .lx-nav button { min-width: 34px; margin: 3px 0; }
+window.lx-compact button.lx-sidebar-library { padding: 9px 6px; margin: 12px 0 0; }
+.lx-search-capsule { border-radius: 9px; min-width: 260px; min-height: 34px; background: @CARD@; }
+window.lx-compact .lx-search-capsule { min-width: 220px; }
+button.lx-header-pill { font-size: 11px; padding: 0 8px; }
+.lx-page { padding: 22px 26px 18px; }
+.lx-page-title { font-size: 28px; font-weight: 750; letter-spacing: -0.6px; }
+.lx-list-title { font-size: 24px; font-weight: 750; }
+.lx-section-title { font-size: 18px; font-weight: 700; }
+.lx-page-count { font-size: 11px; color: @MUTED@; }
+.lx-list-page { padding: 18px 10px 14px 18px; }
+.lx-playlist-card { background: @CARD@; border: 1px solid @BORDER@; border-radius: 10px; padding: 6px; }
+button.lx-playlist-item, button.lx-board-item { min-height: 33px; font-size: 11.5px; padding: 0 7px; }
+.lx-card-title { font-size: 10.5px; padding: 4px 6px; }
+paned.lx-library-split > separator { min-width: 8px; background: transparent; border: none; }
+paned.lx-library-split > separator:hover { background: @BORDER@; border-radius: 3px; }
+.lx-playlist-hero-art { min-width: 54px; min-height: 54px; border-radius: 10px; }
+.lx-music-list { background: @CARD@; border-radius: 10px; }
+.lx-music-table-head { padding: 0 8px; min-height: 34px; border-bottom: 1px solid @BORDER@; }
+.lx-row { border-radius: 5px; min-height: 52px; padding: 0 8px; margin: 0; }
+.lx-row-title { font-size: 12px; font-weight: 650; }
+.lx-row-sub { font-size: 10px; }
+.lx-row-artist, .lx-row-album, .lx-row-dur { font-size: 11px; }
+.lx-row-index { min-width: 0; }
+.lx-action-capsule { background: transparent; box-shadow: none; border: none; opacity: 1; }
+.lx-action-capsule button { box-shadow: none; }
+button.lx-pill-primary, button.lx-pill-white, button.lx-pill-soft { border-radius: 8px; font-size: 11.5px; min-height: 30px; }
+button.lx-tab, menubutton.lx-tab > button { border-radius: 8px; background: @CARD@; }
+button.lx-tab:checked { background: @SOFT@; color: @ACCENTINK@; border-color: @SOFTBORDER@; }
+.lx-source-selector { background: @CARD@; }
+.lx-source-selector button:checked { background: @SOFT@; color: @ACCENTINK@; box-shadow: none; }
+.lx-card-tile { background: transparent; border: none; border-radius: 10px; padding: 0; }
+.lx-tile-footer { padding: 8px 0; }
+.lx-tile-title { font-size: 12px; font-weight: 650; }
+.lx-tile-sub { font-size: 10px; color: @MUTED@; }
+.lx-discovery-hero { border-radius: 14px; }
+.lx-hero-copy { padding: 26px; }
+.lx-hero-kicker { color: #d3e9d9; font-size: 10px; font-weight: 700; }
+.lx-hero-title { color: #fffefa; font-size: 31px; font-weight: 700; }
+.lx-hero-sub { color: #dfebdf; font-size: 11px; }
+.lx-hero-copy button { background: #e7f3dc; color: #153b2e; border-radius: 8px; border: none; min-height: 32px; padding: 0 12px; }
+.lx-hero-copy button:hover { background: #ffffff; }
+.lx-songlist-heading { margin-bottom: 5px; }
+.lx-detail-heading { padding: 12px 0; }
+.lx-dock { background: @CARD@; min-height: 84px; }
+.lx-dock-title { font-size: 12px; }
+.lx-dock-sub, .lx-dock-lyric { font-size: 10px; }
+button.lx-dock-play { min-width: 36px; min-height: 36px; }
+.lx-dock-time, .lx-dock-time-sub { font-size: 9px; }
+.lx-dock-live { color: @ACCENTINK@; font-size: 10px; }
+.lx-queue-drawer { background: @CARD@; border-left: 1px solid @BORDER@; padding: 16px 12px; }
+.lx-page.lx-settings-page { padding: 20px 16px; }
+.lx-setting-nav-scroll { min-width: 150px; background: @CARD@; border: 1px solid @BORDER@; border-radius: 10px; }
+scrolledwindow.lx-setting-nav-scroll { min-width: 150px; border: 1px solid @BORDER@; }
+.lx-setting-nav { padding: 7px; }
+.lx-setting-nav-group { font-size: 10px; padding: 8px 6px 4px; }
+.lx-setting-nav button { min-height: 30px; padding: 0 8px; font-size: 11px; }
+.lx-setting-panel { padding: 0 16px; }
+.lx-setting-heading { font-size: 23px; font-weight: 700; margin-bottom: 16px; }
+.lx-setting-card { background: @CARD@; padding: 12px 14px; }
+.lx-setting-card-title { font-size: 13px; }
+.lx-setting-label { font-size: 11.5px; }
+.lx-setting-row { min-height: 46px; }
+.lx-setting-dropdown > button { min-width: 120px; }
+button.lx-setting-theme { min-width: 110px; font-size: 10.5px; }
+.lx-play-detail { padding: 20px 28px; }
+.lx-detail-cover-wrap { box-shadow: 0 12px 30px rgba(0,0,0,.16); border-radius: 13px; }
+.lx-detail-title { font-size: 25px; }
+.lx-detail-sub { font-size: 12px; }
+button:focus-visible, menubutton > button:focus-visible { outline: 2px solid @P@; outline-offset: 2px; }
+window.lx-lightweight .lx-detail-cover-wrap { box-shadow: none; }
+
+scrollbar slider { min-width: 8px; min-height: 8px; }
+
+scale.lx-dock-progress slider { min-width: 12px; min-height: 12px; margin: 0; padding: 0; }
+
+/* Shared page rhythm, surfaces and feedback for every native module. */
+.lx-module-heading { margin: 2px 8px 18px 0; }
+.lx-table-surface { background: @CARD@; border: 1px solid @BORDER@; border-radius: 11px; }
+.lx-table-surface .lx-row { border-bottom: 1px solid @BORDER@; border-radius: 0; }
+.lx-page-state { padding: 28px; }
+.lx-state-icon { color: @SUBTLE@; margin-bottom: 4px; }
+.lx-state-title { color: @FONT@; font-size: 16px; font-weight: 650; }
+.lx-state-detail, .lx-inline-state { color: @MUTED@; font-size: 12px; }
+.lx-inline-state { padding: 18px; background: @SURFACESOFT@; border-radius: 10px; }
+.lx-download-head, .lx-download-row { padding: 0 12px; }
+.lx-download-row { min-height: 72px; }
+progressbar.lx-download-progress trough { min-height: 5px; background: @TRACK@; border-radius: 4px; border: none; }
+progressbar.lx-download-progress progress { min-width: 0; min-height: 5px; margin: 0; background: @P@; border-radius: 4px; border: none; }
+.lx-download-actions button { min-width: 30px; min-height: 30px; padding: 0; border: none; background: transparent; box-shadow: none; }
+.lx-download-actions button:hover { background: @SOFT@; color: @ACCENTINK@; }
+menubutton.lx-pill-primary > button, menubutton.lx-pill-white > button, menubutton.lx-pill-soft > button { border-radius: 8px; }
+.lx-status { font-size: 10px; padding: 4px 6px; border-radius: 6px; }
+.lx-status.done { color: @ACCENTINK@; background: @SOFT@; }
+.lx-status.error { color: @DANGERFG@; background: @DANGERBG@; }
+.lx-status.paused { color: @WARNINGFG@; background: @WARNINGBG@; }
+.lx-status.running { color: @INFOFG@; background: @INFOBG@; }
+.lx-radio-tabs > flowboxchild { padding: 0; background: transparent; }
+.lx-radio-tabs button { padding: 5px 10px; min-height: 24px; }
+.lx-radio-row { min-height: 68px; border-bottom: 1px solid @BORDER@; }
+.lx-radio-row.active { background: @SOFT@; color: @ACCENTINK@; }
+.lx-board-page .lx-music-table-head { margin-top: 14px; }
+.lx-setting-card { border: 1px solid @BORDER@; border-radius: 11px; margin-bottom: 14px; }
+.lx-setting-card-title { color: @FONT@; }
+.lx-setting-row + .lx-setting-row { border-top: none; }
+window.lx-compact .lx-page { padding: 18px 16px; }
+window.lx-compact .lx-list-page { padding: 18px 10px 14px; }
+window.lx-compact .lx-setting-panel { padding: 0 6px; }
+window.lx-compact .lx-page-title { font-size: 25px; }
+window.lx-compact .lx-play-detail { padding: 18px; }
+.lx-dialog-header { background: @SURFACESOFT@; border-bottom: 1px solid @BORDER@; }
+.lx-dialog-content { background: @CANVAS@; }
+.lx-command-results { background: @CARD@; border: 1px solid @BORDER@; border-radius: 10px; }
+.lx-command-tabs { padding: 0 0 4px; }
+.lx-dialog button.lx-command-tab.active { background: @SOFT@; color: @ACCENTINK@; }
+.lx-queue-drawer { border-radius: 12px 0 0 12px; }
+.lx-queue-item { border-bottom: 1px solid @BORDER@; padding: 4px 0; }
+button.lx-queue-action { min-width: 26px; min-height: 28px; padding: 0; border: none; background: transparent; color: @MUTED@; box-shadow: none; }
+button.lx-queue-action:hover { background: @SOFT@; color: @ACCENTINK@; }

@@ -25,6 +25,8 @@ pub(in crate::ui) fn build_search_page(state: &Arc<AppState>) -> GtkBox {
 
     let title = Label::new(Some("搜索音乐"));
     title.add_css_class("lx-page-title");
+    title.set_ellipsize(EllipsizeMode::End);
+    title.set_max_width_chars(22);
     title.set_valign(Align::End);
     let status = Label::new(Some("输入关键词开始搜索"));
     status.add_css_class("lx-page-count");
@@ -32,7 +34,8 @@ pub(in crate::ui) fn build_search_page(state: &Arc<AppState>) -> GtkBox {
     status.set_margin_bottom(3);
     status.set_valign(Align::End);
     status.set_ellipsize(EllipsizeMode::End);
-    status.set_max_width_chars(26);
+    status.set_max_width_chars(1);
+    status.set_hexpand(true);
     head.append(&title);
     head.append(&status);
 
@@ -73,7 +76,9 @@ pub(in crate::ui) fn build_search_page(state: &Arc<AppState>) -> GtkBox {
         });
         kinds.append(&btn);
     }
-    head.append(&kinds);
+    let filters = GtkBox::new(Orientation::Horizontal, 10);
+    filters.set_margin_bottom(12);
+    filters.append(&kinds);
 
     let segmented = GtkBox::new(Orientation::Horizontal, 0);
     segmented.add_css_class("lx-segmented");
@@ -143,8 +148,12 @@ pub(in crate::ui) fn build_search_page(state: &Arc<AppState>) -> GtkBox {
     more.set_popover(Some(&pop));
     segmented.append(&more);
 
-    head.append(&segmented);
+    let filter_gap = GtkBox::new(Orientation::Horizontal, 0);
+    filter_gap.set_hexpand(true);
+    filters.append(&filter_gap);
+    filters.append(&segmented);
     page.append(&head);
+    page.append(&filters);
 
     let (list_view, store, songs, list_id) = virtual_music_view(state);
     *list_id.borrow_mut() = LIST_DEFAULT.into();
@@ -174,6 +183,11 @@ pub(in crate::ui) fn build_search_page(state: &Arc<AppState>) -> GtkBox {
     results.set_vexpand(true);
     results.add_named(&music_page, Some("music"));
     results.add_named(&songlist_scroll, Some("songlists"));
+    let empty = components::page_state::PageState::new("system-search-symbolic");
+    let overlay = gtk::Overlay::new();
+    overlay.set_vexpand(true);
+    overlay.set_child(Some(&results));
+    overlay.add_overlay(&empty.widget);
 
     let store_c = store.clone();
     let songs_c = songs.clone();
@@ -219,6 +233,7 @@ pub(in crate::ui) fn build_search_page(state: &Arc<AppState>) -> GtkBox {
             &search_pending,
             &last_search,
             &pager_c,
+            &empty,
         );
     });
     MAIN_UI.with(|slot| {
@@ -228,7 +243,7 @@ pub(in crate::ui) fn build_search_page(state: &Arc<AppState>) -> GtkBox {
     });
     refresh();
 
-    page.append(&results);
+    page.append(&overlay);
     page.append(&pager);
     page
 }
@@ -340,6 +355,7 @@ pub(in crate::ui) fn refresh_search_view(
     pending: &Arc<SyncMutex<Option<(u64, SearchPayload)>>>,
     last_key: &Rc<RefCell<Option<SearchKey>>>,
     pager: &GtkBox,
+    empty: &components::page_state::PageState,
 ) {
     let keyword = state.navigation.search_text.lock().clone();
     let source = state.navigation.search_source.lock().clone();
@@ -369,6 +385,7 @@ pub(in crate::ui) fn refresh_search_view(
                     Ok(lists) => lists,
                     Err(error) => {
                         status.set_text(&format!("歌单搜索失败: {error}"));
+                        empty.show("歌单搜索失败", "请切换平台或调整关键词后重试。");
                         return;
                     }
                 };
@@ -377,10 +394,12 @@ pub(in crate::ui) fn refresh_search_view(
                     results.set_visible_child_name("songlists");
                 }
                 if lists.is_empty() {
+                    empty.show("没有找到匹配的歌单", "换个关键词，或试试其他音乐平台。");
                     status.set_text(
                         "没有歌单结果。可切换平台或检查网络；也可在设置中配置 HTTP 源扩展搜索。",
                     );
                 } else {
+                    empty.hide();
                     status.set_text(&format!("歌单结果 {} 条", lists.len()));
                 }
                 set_online_songlists(songlist_store, songlist_items, Arc::from(lists));
@@ -412,7 +431,9 @@ pub(in crate::ui) fn refresh_search_view(
                         format!("没有搜索结果（{source}）")
                     };
                     status.set_text(&tip);
+                    empty.show(&tip, "换个关键词，或切换音乐平台后重试。");
                 } else {
+                    empty.hide();
                     let next = state.player.stash_and_slim(&list);
                     if total > 0 {
                         status.set_text(&format!("找到 {total} 首单曲"));
@@ -437,6 +458,10 @@ pub(in crate::ui) fn refresh_search_view(
             results.set_visible_child_name("music");
         }
         status.set_text("输入关键词开始搜索");
+        empty.show(
+            "发现下一首喜欢的音乐",
+            "在顶栏输入歌名、歌手或专辑，按 Enter 开始搜索。",
+        );
         rebuild_search_pager(pager, &state, 0, 1);
         return;
     }
@@ -456,6 +481,7 @@ pub(in crate::ui) fn refresh_search_view(
         results.set_visible_child_name("music");
     }
     status.set_text("搜索中…");
+    empty.show("正在搜索", "正在获取当前平台的搜索结果…");
     let state_w = state.clone();
     spawn_fetch(
         "lx-search",

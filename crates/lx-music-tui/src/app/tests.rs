@@ -94,6 +94,81 @@ fn finish_tools(app: &mut App, rx: &Receiver<AsyncMsg>) {
 }
 
 #[test]
+fn radio_catalog_switching_discards_stale_results_and_keeps_search_scoped() {
+    use lx_music_core::radio::{RadioCategory, RadioPage, RadioStation};
+    with_app(|app, rx| {
+        let stations = [
+            RadioStation {
+                uuid: "cnr".into(),
+                name: "CNR 中国之声".into(),
+                country_code: "CN".into(),
+                is_domestic: true,
+                ..Default::default()
+            },
+            RadioStation {
+                uuid: "bbc".into(),
+                name: "BBC News".into(),
+                country: "United Kingdom".into(),
+                ..Default::default()
+            },
+        ];
+        app.state
+            .radio
+            .store()
+            .unwrap()
+            .replace_synced(&stations, 1)
+            .unwrap();
+        app.tab = Tab::Radio;
+        assert_eq!(app.radio.category(), RadioCategory::Domestic);
+        app.refresh_radio();
+        let old_generation = app.radio_gen.load(Ordering::Relaxed);
+        app.radio.page = 3;
+        app.handle_radio_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.radio.category(), RadioCategory::Foreign);
+        assert_eq!(app.radio.page, 1);
+        app.on_async(AsyncMsg::RadioLoaded {
+            gen: old_generation,
+            cat: RadioCategory::Domestic,
+            group: "央广".into(),
+            online: false,
+            groups: Vec::new(),
+            result: Ok(RadioPage {
+                stations: vec![stations[0].clone()],
+                total: 1,
+                has_more: false,
+            }),
+        });
+        assert!(app.radio.loading);
+        let finish_radio = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.radio.loading {
+                app.on_async(
+                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .unwrap(),
+                );
+            }
+        };
+        finish_radio(app);
+        assert_eq!(app.radio.stations[0].uuid, "bbc");
+        app.radio.query = "CNR".into();
+        app.refresh_radio();
+        finish_radio(app);
+        assert!(app.radio.stations.is_empty());
+        app.radio.query.clear();
+        for _ in 0..4 {
+            app.handle_radio_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        }
+        finish_radio(app);
+        assert_eq!(app.radio.category(), RadioCategory::Recommended);
+        assert!(app.radio.stations.is_empty());
+        for (width, height) in [(48, 16), (100, 30)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        }
+    });
+}
+
+#[test]
 fn command_tools_cancel_stale_results_and_require_history_clear_confirmation() {
     use lx_music_core::{
         application::commands::{ToolPage, ToolRequest},

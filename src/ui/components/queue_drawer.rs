@@ -57,7 +57,7 @@ pub(in crate::ui) fn build_queue_drawer(state: &Arc<AppState>) -> Revealer {
 
     let panel = GtkBox::new(Orientation::Vertical, 8);
     panel.add_css_class("lx-queue-drawer");
-    panel.set_size_request(300, -1);
+    panel.set_size_request(340, -1);
     panel.set_vexpand(true);
 
     let header = GtkBox::new(Orientation::Horizontal, 8);
@@ -74,6 +74,8 @@ pub(in crate::ui) fn build_queue_drawer(state: &Arc<AppState>) -> Revealer {
     let save_row = GtkBox::new(Orientation::Horizontal, 4);
     let name = gtk::Entry::builder()
         .placeholder_text("保存为新歌单")
+        .width_chars(8)
+        .max_width_chars(16)
         .max_length(128)
         .hexpand(true)
         .build();
@@ -182,8 +184,10 @@ pub(in crate::ui) fn build_queue_drawer(state: &Arc<AppState>) -> Revealer {
                     row.add_css_class("lx-queue-row");
                     let title = Label::new(Some(&song.display_title()));
                     title.set_ellipsize(EllipsizeMode::End);
-                    title.set_max_width_chars(24);
-                    title.set_halign(Align::Start);
+                    title.set_max_width_chars(1);
+                    title.set_halign(Align::Fill);
+                    title.set_xalign(0.0);
+                    title.set_tooltip_text(Some(&song.display_title()));
                     title.set_hexpand(true);
                     row.append(&title);
                     let key = snapshot.key(QueueSection::Later, idx);
@@ -225,8 +229,10 @@ pub(in crate::ui) fn build_queue_drawer(state: &Arc<AppState>) -> Revealer {
                 }
                 let lbl = Label::new(Some(&format!("{}. {}", idx + 1, song.display_title())));
                 lbl.set_ellipsize(EllipsizeMode::End);
-                lbl.set_max_width_chars(28);
-                lbl.set_halign(Align::Start);
+                lbl.set_max_width_chars(1);
+                lbl.set_halign(Align::Fill);
+                lbl.set_hexpand(true);
+                lbl.set_tooltip_text(Some(&song.display_title()));
                 lbl.set_xalign(0.0);
                 btn.set_child(Some(&lbl));
                 let state_p = state.clone();
@@ -239,7 +245,8 @@ pub(in crate::ui) fn build_queue_drawer(state: &Arc<AppState>) -> Revealer {
                         }
                     });
                 });
-                let row = GtkBox::new(Orientation::Vertical, 2);
+                let row = GtkBox::new(Orientation::Horizontal, 4);
+                row.add_css_class("lx-queue-item");
                 row.append(&btn);
                 row.append(&controls(&state, key, total, idx == current_idx));
                 enable_drag(&row, &state, key);
@@ -289,14 +296,16 @@ pub(in crate::ui) fn build_queue_drawer(state: &Arc<AppState>) -> Revealer {
 
 fn controls(state: &Arc<AppState>, key: QueueKey, len: usize, current: bool) -> GtkBox {
     let row = GtkBox::new(Orientation::Horizontal, 3);
-    for (label, action, enabled) in [
-        ("↑", 0, key.index > 0),
-        ("↓", 1, key.index + 1 < len),
-        ("下一首", 2, true),
-        ("移除", 3, !current),
+    row.set_valign(Align::Center);
+    for (icon, label, action, enabled) in [
+        ("go-up-symbolic", "上移", 0, key.index > 0),
+        ("go-down-symbolic", "下移", 1, key.index + 1 < len),
+        ("media-skip-forward-symbolic", "下一首播放", 2, true),
+        ("window-close-symbolic", "从队列移除", 3, !current),
     ] {
-        let button = Button::with_label(label);
-        button.add_css_class("lx-secondary");
+        let button = Button::from_icon_name(icon);
+        button.add_css_class("lx-queue-action");
+        button.set_tooltip_text(Some(label));
         button.set_sensitive(enabled);
         let state = state.clone();
         button.connect_clicked(move |_| {

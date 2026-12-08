@@ -236,6 +236,10 @@ impl Db {
         Ok(())
     }
 
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
     pub fn subscribe(
         &self,
         listener: impl Fn(crate::core::events::DataEvent) + Send + Sync + 'static,

@@ -4,8 +4,8 @@ use crate::ui::bus::{self, UiWake};
 use crate::ui::*;
 use gtk::prelude::*;
 use gtk::{
-    Align, ApplicationWindow, Box as GtkBox, Button, Entry, Image, Label, ListBox, MenuButton,
-    Orientation, Popover, ScrolledWindow,
+    Align, ApplicationWindow, Box as GtkBox, Button, Entry, Label, ListBox, MenuButton,
+    Orientation, PolicyType, Popover, ProgressBar, ScrolledWindow,
 };
 use pango::EllipsizeMode;
 use parking_lot::Mutex as SyncMutex;
@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 pub(in crate::ui) fn build_download_page(state: &Arc<AppState>) -> GtkBox {
     let page = page_shell();
+    page.add_css_class("lx-download-page");
     page.set_spacing(0);
 
     // Title · count · 全部 / 正在下载 / 已完成
@@ -62,19 +63,42 @@ pub(in crate::ui) fn build_download_page(state: &Arc<AppState>) -> GtkBox {
         });
         segmented.append(&btn);
     }
-    head.append(&segmented);
+    let open_folder = Button::with_label("打开下载目录");
+    open_folder.add_css_class("lx-pill-white");
+    let state_open = state.clone();
+    open_folder.connect_clicked(move |_| {
+        let path = state_open.settings.read().download_save_path.clone();
+        if let Err(error) = open::that(path) {
+            state_open.toast(format!("无法打开下载目录：{error}"));
+        }
+    });
+    head.append(&open_folder);
     page.append(&head);
+    segmented.set_halign(Align::Start);
+    segmented.set_margin_bottom(14);
+    page.append(&segmented);
 
-    page.append(&download_table_head());
+    let table = GtkBox::new(Orientation::Vertical, 0);
+    table.add_css_class("lx-table-surface");
+    table.set_vexpand(true);
+    table.append(&download_table_head());
 
     let list = GtkBox::new(Orientation::Vertical, 0);
     list.set_hexpand(true);
     let scroll = ScrolledWindow::builder()
         .hexpand(true)
         .vexpand(true)
+        .hscrollbar_policy(PolicyType::Never)
         .child(&list)
         .build();
-    page.append(&scroll);
+    let empty = components::page_state::PageState::new("folder-download-symbolic");
+    empty.show("正在读取下载任务", "已保存的音乐和下载进度会显示在这里");
+    let overlay = gtk::Overlay::new();
+    overlay.set_vexpand(true);
+    overlay.set_child(Some(&scroll));
+    overlay.add_overlay(&empty.widget);
+    table.append(&overlay);
+    page.append(&table);
 
     let state_l = state.clone();
     let list_c = list.clone();
@@ -100,7 +124,7 @@ pub(in crate::ui) fn build_download_page(state: &Arc<AppState>) -> GtkBox {
             let tasks = match tasks {
                 Ok(tasks) => tasks,
                 Err(error) => {
-                    state_l.toast(format!("读取下载列表失败: {error}；可点击刷新重试"));
+                    empty.show("下载列表读取失败", &format!("{error}；点击顶栏刷新重试"));
                     return;
                 }
             };
@@ -127,6 +151,18 @@ pub(in crate::ui) fn build_download_page(state: &Arc<AppState>) -> GtkBox {
                 list_c.append(&download_row(&state_l, &task, shown));
             }
             count_c.set_text(&format!("共 {shown} 首"));
+            if shown == 0 {
+                empty.show(
+                    match tab.as_str() {
+                        "completed" => "还没有已完成的下载",
+                        "run" => "当前没有正在下载的任务",
+                        _ => "还没有下载任务",
+                    },
+                    "在歌曲的更多菜单中选择下载，保存喜欢的音乐。",
+                );
+            } else {
+                empty.hide();
+            }
             *last_downloads_c.borrow_mut() = (tab, revision);
         }
         let tab = state_l.navigation.download_tab.lock().clone();
@@ -158,30 +194,20 @@ pub(in crate::ui) fn build_download_page(state: &Arc<AppState>) -> GtkBox {
     page
 }
 
-/// Header strip of the download table (930px row metrics).
+/// Flexible title and fixed progress/status/action columns, shared with task rows.
 pub(in crate::ui) fn download_table_head() -> GtkBox {
     let head = GtkBox::new(Orientation::Horizontal, 0);
     head.add_css_class("lx-table-head");
+    head.add_css_class("lx-download-head");
     head.set_size_request(-1, 32);
-    head.set_margin_bottom(8);
-
-    let idx = Label::new(Some("#"));
-    idx.add_css_class("lx-col-head");
-    idx.set_margin_start(18);
-    head.append(&cell_wrap(&idx, 48));
-
     let name = Label::new(Some("歌曲名称"));
     name.add_css_class("lx-col-head");
-    name.set_margin_start(8);
-    head.append(&cell_wrap(&name, 324));
-    head.append(&head_cell("歌手", 200));
-    head.append(&head_cell("大小", 110));
+    name.set_xalign(0.0);
+    name.set_hexpand(true);
+    head.append(&name);
+    head.append(&head_cell("下载进度", 160));
     head.append(&head_cell("状态", 80));
-
-    let spacer = GtkBox::new(Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-    head.append(&spacer);
-    head.append(&head_cell("操作", 40));
+    head.append(&head_cell("操作", 72));
     head
 }
 
@@ -204,48 +230,71 @@ pub(in crate::ui) fn downloaded_music(task: &DownloadTask) -> anyhow::Result<Mus
 pub(in crate::ui) fn download_row(
     state: &Arc<AppState>,
     task: &DownloadTask,
-    index: usize,
+    _index: usize,
 ) -> GtkBox {
     let row = GtkBox::new(Orientation::Horizontal, 0);
     row.add_css_class("lx-row");
+    row.add_css_class("lx-download-row");
     row.set_hexpand(true);
-
-    let idx = Label::new(Some(&format!("{:02}", index)));
-    idx.add_css_class("lx-row-index");
-    idx.set_margin_start(18);
-    idx.set_valign(Align::Center);
-    row.append(&cell_wrap(&idx, 48));
 
     let cover = CoverView::new(44, 8);
     cover.set_music(&task.music);
     row.append(cover.widget());
 
     let meta = GtkBox::new(Orientation::Vertical, 1);
-    meta.set_size_request(320, -1);
+    meta.set_hexpand(true);
+    meta.set_size_request(70, -1);
     meta.set_margin_start(8);
+    meta.set_margin_end(12);
     meta.set_valign(Align::Center);
     let title = Label::new(Some(&task.music.name));
     title.add_css_class("lx-row-title");
     title.set_xalign(0.0);
     title.set_ellipsize(EllipsizeMode::End);
-    title.set_max_width_chars(15);
+    title.set_max_width_chars(1);
+    title.set_tooltip_text(Some(&task.music.name));
     let sub = Label::new(Some(&row_subtitle(&task.music)));
     sub.add_css_class("lx-row-sub");
     sub.set_xalign(0.0);
     sub.set_ellipsize(EllipsizeMode::End);
+    sub.set_max_width_chars(1);
     meta.append(&title);
     meta.append(&sub);
     row.append(&meta);
 
-    let (artist_cell, _) = column_label(200, "lx-row-artist");
-    if let Some(label) = artist_cell.first_child().and_downcast::<Label>() {
-        label.set_text(&task.music.singer);
-    }
-    row.append(&artist_cell);
-
-    let (size_cell, size) = column_label(110, "lx-row-album");
-    size.set_text(&format_bytes(task.total));
-    row.append(&size_cell);
+    let progress_box = GtkBox::new(Orientation::Vertical, 6);
+    progress_box.set_size_request(160, -1);
+    progress_box.set_valign(Align::Center);
+    let progress = ProgressBar::new();
+    progress.add_css_class("lx-download-progress");
+    progress.set_margin_end(16);
+    let completed = matches!(task.status, crate::core::models::DownloadStatus::Completed);
+    let fraction = if completed {
+        1.0
+    } else if task.total > 0 {
+        (task.downloaded as f64 / task.total as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    progress.set_fraction(fraction);
+    let size = Label::new(Some(&if task.total > 0 {
+        format!(
+            "{} / {} · {:.0}%",
+            format_bytes(task.downloaded),
+            format_bytes(task.total),
+            fraction * 100.0
+        )
+    } else {
+        format!("{} · 大小未知", format_bytes(task.downloaded))
+    }));
+    size.add_css_class("lx-row-sub");
+    size.set_xalign(0.0);
+    size.set_max_width_chars(1);
+    size.set_ellipsize(EllipsizeMode::End);
+    size.set_tooltip_text(Some(&size.text()));
+    progress_box.append(&progress);
+    progress_box.append(&size);
+    row.append(&progress_box);
 
     let status_cell = GtkBox::new(Orientation::Horizontal, 0);
     status_cell.set_size_request(80, -1);
@@ -258,25 +307,14 @@ pub(in crate::ui) fn download_row(
         _ => badge.add_css_class("running"),
     }
     badge.set_valign(Align::Center);
+    badge.set_tooltip_text(Some(&task.status_text));
     status_cell.append(&badge);
     row.append(&status_cell);
 
-    let spacer = GtkBox::new(Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-    row.append(&spacer);
-
-    let play = Button::new();
-    play.add_css_class("lx-btn-play-pill");
-    play.set_size_request(76, 32);
-    play.set_child(Some(&{
-        let content = GtkBox::new(Orientation::Horizontal, 4);
-        content.set_halign(Align::Center);
-        let icon = Image::from_icon_name("media-playback-start-symbolic");
-        icon.set_pixel_size(11);
-        content.append(&icon);
-        content.append(&Label::new(Some("播放")));
-        content
-    }));
+    let play = Button::from_icon_name("media-playback-start-symbolic");
+    play.add_css_class("lx-icon-btn");
+    play.set_valign(Align::Center);
+    play.set_tooltip_text(Some("播放已下载的音乐"));
     {
         let state_p = state.clone();
         let task = task.clone();
@@ -289,15 +327,17 @@ pub(in crate::ui) fn download_row(
             Err(error) => state_p.toast(format!("无法播放下载文件: {error}")),
         });
     }
-    row.append(&play);
+    let actions = GtkBox::new(Orientation::Horizontal, 4);
+    actions.add_css_class("lx-download-actions");
+    actions.set_size_request(72, -1);
+    actions.set_valign(Align::Center);
+    actions.append(&play);
 
     // Overflow menu: pause / resume / remove.
     let more = MenuButton::new();
     more.set_icon_name("view-more-symbolic");
     more.add_css_class("lx-row-more");
     more.set_valign(Align::Center);
-    more.set_margin_start(8);
-    more.set_margin_end(8);
     let pop = Popover::new();
     let pop_box = GtkBox::new(Orientation::Vertical, 2);
     let add_action = |text: &str| {
@@ -360,7 +400,8 @@ pub(in crate::ui) fn download_row(
     }
     pop.set_child(Some(&pop_box));
     more.set_popover(Some(&pop));
-    row.append(&more);
+    actions.append(&more);
+    row.append(&actions);
     row
 }
 

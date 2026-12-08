@@ -121,6 +121,7 @@ impl CoverView {
     pub(in crate::ui) fn new(size: i32, radius: i32) -> Self {
         let area = gtk::DrawingArea::new();
         area.set_size_request(size, size);
+        area.set_valign(Align::Center);
         area.set_content_width(size);
         area.set_content_height(size);
         let pixbuf: Rc<RefCell<Option<gtk::gdk_pixbuf::Pixbuf>>> = Rc::new(RefCell::new(None));
@@ -228,9 +229,21 @@ pub(in crate::ui) fn cover_palette(
     ];
     let (start, end, disc) = PALETTE[(seed as usize) % PALETTE.len()];
     (
-        (start.0 as f64 / 255.0, start.1 as f64 / 255.0, start.2 as f64 / 255.0),
-        (end.0 as f64 / 255.0, end.1 as f64 / 255.0, end.2 as f64 / 255.0),
-        (disc.0 as f64 / 255.0, disc.1 as f64 / 255.0, disc.2 as f64 / 255.0),
+        (
+            start.0 as f64 / 255.0,
+            start.1 as f64 / 255.0,
+            start.2 as f64 / 255.0,
+        ),
+        (
+            end.0 as f64 / 255.0,
+            end.1 as f64 / 255.0,
+            end.2 as f64 / 255.0,
+        ),
+        (
+            disc.0 as f64 / 255.0,
+            disc.1 as f64 / 255.0,
+            disc.2 as f64 / 255.0,
+        ),
     )
 }
 
@@ -325,7 +338,7 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
     // Title/status stay clean on the left; scrubber spans the full top edge.
     let info = GtkBox::new(Orientation::Vertical, 2);
     info.set_valign(Align::Center);
-    info.set_size_request(210, -1);
+    info.set_size_request(150, -1);
     let title = Label::new(Some("未在播放"));
     title.add_css_class("lx-dock-title");
     title.set_halign(Align::Start);
@@ -458,6 +471,13 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
     });
     let state_a = state.clone();
     add.connect_clicked(move |btn| {
+        if let Some(station) = state_a.player.current_radio() {
+            if let Ok(loved) = state_a.radio.toggle_favorite(&station) {
+                set_fav(btn, loved);
+                bus::emit(UiWake::Data);
+            }
+            return;
+        }
         let Some(m) = state_a.player.current() else {
             return;
         };
@@ -656,12 +676,12 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
     toggle_src.add_css_class("lx-dock-ctrl");
     toggle_src.add_css_class("lx-dock-ctrl-sm");
 
-    // Tier 1: full-width slim scrubber strip along the top edge of the dock.
+    // Progress lives below the centered transport controls.
     let scrub = GtkBox::new(Orientation::Horizontal, 10);
     scrub.set_valign(Align::Center);
     scrub.set_hexpand(true);
-    scrub.set_margin_start(16);
-    scrub.set_margin_end(16);
+    scrub.set_margin_start(0);
+    scrub.set_margin_end(0);
     scrub.set_margin_top(4);
     scrub.append(&time_pos);
     scrub.append(&progress);
@@ -711,7 +731,20 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
     transport.append(&prev);
     transport.append(&play);
     transport.append(&next);
-    center_row.set_center_widget(Some(&transport));
+    let center_controls = GtkBox::new(Orientation::Vertical, 2);
+    center_controls.set_valign(Align::Center);
+    center_controls.set_hexpand(false);
+    center_controls.set_halign(Align::Center);
+    transport.set_halign(Align::Center);
+    center_controls.set_size_request(300, -1);
+    center_controls.append(&transport);
+    center_controls.append(&scrub);
+    let live_state = Label::new(None);
+    live_state.add_css_class("lx-dock-live");
+    live_state.set_visible(false);
+    live_state.set_margin_top(6);
+    center_controls.append(&live_state);
+    center_row.set_center_widget(Some(&center_controls));
 
     let queue_btn = Button::from_icon_name("media-playlist-consecutive-symbolic");
     queue_btn.add_css_class("lx-dock-ctrl");
@@ -733,12 +766,13 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
     let full_only = [
         mode.clone().upcast::<gtk::Widget>(),
         add.clone().upcast(),
-        toggle_src.upcast(),
+        toggle_src.clone().upcast(),
         queue_btn.upcast(),
         extras.upcast(),
     ]
     .map(|widget| widget.downgrade());
     let info_weak = info.downgrade();
+    let controls_weak = center_controls.downgrade();
     let title_weak = title.downgrade();
     let status_weak = status.downgrade();
     let lyric_weak = lyric_line.downgrade();
@@ -750,7 +784,10 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
             }
         }
         if let Some(info) = info_weak.upgrade() {
-            info.set_size_request(if mini { 120 } else { 210 }, -1);
+            info.set_size_request(if mini { 100 } else { 150 }, -1);
+        }
+        if let Some(controls) = controls_weak.upgrade() {
+            controls.set_size_request(if mini { 240 } else { 300 }, -1);
         }
         for (label, normal_chars) in [(&title_weak, 20), (&status_weak, 22), (&lyric_weak, 24)] {
             if let Some(label) = label.upgrade() {
@@ -759,7 +796,6 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
         }
     });
 
-    outer.append(&scrub);
     outer.append(&center_row);
 
     let state_tick = state.clone();
@@ -804,6 +840,8 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
         let vol_btn_c = vol_btn_c.clone();
         let cover_c = cover_c.clone();
         let mode_c = mode_c.clone();
+        let toggle_src_c = toggle_src.clone();
+        let progress_meta_c = progress.clone();
         let add_c = add.clone();
         let last_fav = Rc::new(RefCell::new((String::new(), false)));
         let last_playbar_meta = last_playbar_meta.clone();
@@ -813,23 +851,46 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
         let cover_gen = cover_gen.clone();
         let cached_queue_len = cached_queue_len.clone();
         Rc::new(move || {
-            let playing = state_tick.player.is_playing();
+            let snap = state_tick.player.now_playing_snapshot();
+            let playing = snap.is_playing;
             let muted = state_tick.player.is_muted();
             let vol = state_tick.player.volume();
             let mode_icon = state_tick.player.mode().icon();
             let mut title = String::new();
             let mut subtitle = String::from("空闲");
-            // Keep the docked 收藏 heart in step with the current track.
+            progress_meta_c.set_sensitive(!snap.is_live);
+            scrub.set_visible(!snap.is_live);
+            live_state.set_visible(snap.is_live);
+            if snap.is_live {
+                live_state.set_text(if snap.is_buffering {
+                    "● 直播 · 正在缓冲"
+                } else if snap.is_loading {
+                    "● 直播 · 正在连接"
+                } else if playing {
+                    "● 直播 · 正在收听"
+                } else {
+                    "直播 · 已停止"
+                });
+            }
+            mode_c.set_sensitive(!snap.is_live);
+            toggle_src_c.set_sensitive(!snap.is_live);
+            // Keep the docked 收藏 heart in step with the current track or radio station.
             {
-                let (track_id, loved) = match state_tick.player.current() {
-                    Some(m) => (
+                let (track_id, loved) = if let Some(station) = snap.station.as_ref() {
+                    (
+                        format!("radio:{}", station.uuid),
+                        state_tick.radio.is_favorite(&station.uuid),
+                    )
+                } else if let Some(m) = snap.track.as_ref() {
+                    (
                         m.id.clone(),
                         state_tick
                             .db
                             .try_has_in_list(LIST_LOVE, &m.id)
                             .unwrap_or(false),
-                    ),
-                    None => (String::new(), false),
+                    )
+                } else {
+                    (String::new(), false)
                 };
                 let changed = {
                     let mut cache = last_fav.borrow_mut();
@@ -844,21 +905,53 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
                     set_fav(&add_c, loved);
                 }
             }
-            if let Some(m) = state_tick.player.current() {
-                title = m.name.clone();
-                subtitle = if m.album.is_empty() {
-                    m.singer.clone()
+            if let Some(station) = snap.station.as_ref() {
+                title = snap.title.clone();
+                subtitle = if snap.is_buffering {
+                    format!("缓冲中 · {}", snap.subtitle)
                 } else {
-                    format!("{} · {}", m.singer, m.album)
+                    format!("● LIVE · {}", snap.subtitle)
                 };
+                let id = format!("radio:{}", station.uuid);
+                if last_music_id.borrow().as_deref() != Some(id.as_str()) {
+                    cover_c.set_seed(seed_of(&station.name));
+                    cover_c.set_pixbuf(None);
+                    *last_music_id.borrow_mut() = Some(id);
+                    *cached_queue_len.borrow_mut() = 1;
+                    let my_gen = cover_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    if !state_tick.policy().lightweight && !station.favicon.trim().is_empty() {
+                        let url = station.favicon.clone();
+                        let http = state_tick.sources.http().clone();
+                        let gen_w = cover_gen.clone();
+                        crate::core::worker::spawn_work(move || {
+                            let bytes = fetch_cover_bytes(&http, &url);
+                            if gen_w.load(Ordering::Relaxed) != my_gen {
+                                return;
+                            }
+                            let _ = glib::idle_add_once(move || {
+                                if UI_GENERATION.load(Ordering::Relaxed) != ui_generation {
+                                    return;
+                                }
+                                COVER_APPLY.with(|slot| {
+                                    if let Some(apply) = slot.borrow().clone() {
+                                        apply(my_gen, bytes);
+                                    }
+                                });
+                            });
+                        });
+                    }
+                }
+            } else if let Some(m) = snap.track.as_ref() {
+                title = m.name.clone();
+                subtitle = snap.subtitle.clone();
                 let id = m.id.clone();
                 if last_music_id.borrow().as_deref() != Some(id.as_str()) {
-                    cover_c.set_music(&m);
-                    *last_music_id.borrow_mut() = Some(id.clone());
+                    cover_c.set_music(m);
+                    *last_music_id.borrow_mut() = Some(id);
                     *cached_queue_len.borrow_mut() = state_tick.player.queue_len().max(1);
                     let my_gen = cover_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     let state_w = state_tick.clone();
-                    let music = (*m).clone();
+                    let music = (**m).clone();
                     let gen_w = cover_gen.clone();
                     crate::core::worker::spawn_work(move || {
                         let bytes = fetch_track_cover_bytes(&state_w, &music);
@@ -890,18 +983,33 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
             } else {
                 subtitle
             };
-            let lyric_text = playbar_lyric_line(&state_tick);
-            let play_icon = if playing {
+            let lyric_text = if snap.is_live {
+                String::new()
+            } else {
+                playbar_lyric_line(&state_tick)
+            };
+            let play_icon = if snap.is_live && (playing || snap.is_loading) {
+                "media-playback-stop-symbolic"
+            } else if playing {
                 "media-playback-pause-symbolic"
             } else {
                 "media-playback-start-symbolic"
             };
+            play_c.set_tooltip_text(Some(if snap.is_live {
+                if playing || snap.is_loading {
+                    "停止收听"
+                } else {
+                    "收听电台"
+                }
+            } else {
+                "播放 / 暂停"
+            }));
             let vol_icon = volume_icon_name(muted, if muted { 0.0 } else { vol });
             let meta = format!("{mode_icon}\n{title}\n{lyric_text}\n{status}");
             if *last_playbar_meta.borrow() != meta {
                 mode_c.set_icon_name(mode_icon);
                 title_c.set_text(&title);
-                let show_lyric = state_tick.settings.read().status_bar_lyric;
+                let show_lyric = !snap.is_live && state_tick.settings.read().status_bar_lyric;
                 let lyric = if show_lyric { &lyric_text } else { "" };
                 lyric_line_c.set_text(lyric);
                 lyric_line_c.set_visible(!lyric.is_empty());
@@ -934,6 +1042,20 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
         let last_music_id = last_music_id.clone();
         Rc::new(move || {
             let pos_ms = state_tick.player.position_ms();
+            if state_tick.player.is_live() {
+                if !*seeking_tick.borrow() && *last_progress_milli.borrow() != 0 {
+                    progress_c.set_value(0.0);
+                    *last_progress_milli.borrow_mut() = 0;
+                }
+                let time = format!("{}|LIVE", format_interval(pos_ms));
+                if *last_time.borrow() != time {
+                    let (pos, dur) = time.split_once('|').unwrap_or(("00:00", "LIVE"));
+                    time_pos_c.set_text(pos);
+                    time_dur_c.set_text(dur);
+                    *last_time.borrow_mut() = time;
+                }
+                return;
+            }
             let dur_ms = state_tick.player.duration_ms();
             let progress = state_tick.player.progress();
             if !*seeking_tick.borrow() {

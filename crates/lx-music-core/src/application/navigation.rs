@@ -3,8 +3,9 @@ use crate::core::{
     models::{OnlineSongList, Page, SettingTab},
     settings::Settings,
 };
+use crate::radio::models::RadioCategory;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 pub struct NavigationState {
     pub page: Mutex<Page>,
@@ -29,6 +30,11 @@ pub struct NavigationState {
     pub board_source: Mutex<String>,
     pub selected_board_id: Mutex<String>,
     pub download_tab: Mutex<String>,
+    pub radio_category: Mutex<RadioCategory>,
+    pub radio_group: Mutex<String>,
+    pub radio_query: Mutex<String>,
+    pub radio_online: AtomicBool,
+    pub radio_page: AtomicU32,
 }
 
 impl NavigationState {
@@ -52,6 +58,11 @@ impl NavigationState {
             board_source: Mutex::new(settings.last_leaderboard_source.clone()),
             selected_board_id: Mutex::new(settings.last_leaderboard_id.clone()),
             download_tab: Mutex::new("all".into()),
+            radio_category: Mutex::new(RadioCategory::Domestic),
+            radio_group: Mutex::new(String::new()),
+            radio_query: Mutex::new(String::new()),
+            radio_online: AtomicBool::new(false),
+            radio_page: AtomicU32::new(1),
         }
     }
 }

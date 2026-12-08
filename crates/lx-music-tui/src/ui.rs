@@ -4,6 +4,7 @@ use lx_music_core::{
     core::models::{
         format_interval, DownloadStatus, LyricLine, MusicInfo, OnlineSongList, LIST_LOVE,
     },
+    radio::models::RadioCategory,
     source::lyric::{current_line, line_word_progress, parse_lrc},
 };
 use ratatui::{
@@ -240,7 +241,207 @@ fn draw_main<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         Tab::Downloads => draw_downloads(frame, app, area),
         Tab::Lyrics => draw_lyrics(frame, app, area),
         Tab::Settings => draw_settings(frame, app, area),
+        Tab::Radio => draw_radio(frame, app, area),
     }
+}
+
+fn draw_radio<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
+    let th = app.theme();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(4), Constraint::Min(4)])
+        .split(area);
+
+    let cat = app.radio.category();
+    let sp = app.state.radio.sync_progress();
+    let title = if sp.active {
+        format!("网络电台 · {}", sp.message)
+    } else if app.radio.online {
+        format!(
+            "网络电台 [全球在线] · 第 {} 页 / 共 {} 台 · o 切换本地 · / 搜索",
+            app.radio.page, app.radio.total
+        )
+    } else {
+        format!(
+            "网络电台 · c 切换分类 · o 在线搜 · / 搜索 · s 全量同步 · S 国内同步 · a 添加 · f 收藏"
+        )
+    };
+    let bar_block = th.panel_block(title, app.input_mode == InputMode::RadioSearch);
+    let inner = bar_block.inner(chunks[0]);
+    frame.render_widget(bar_block, chunks[0]);
+    let bar_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(inner);
+
+    let mut cat_spans = vec![Span::styled(" 分类: ", Style::default().fg(th.subtle))];
+    for (idx, c) in RadioCategory::ALL.iter().enumerate() {
+        let lbl = format!(" {} ", c.short_label());
+        if idx == app.radio.cat_idx && !app.radio.online {
+            cat_spans.push(Span::styled(
+                lbl,
+                Style::default()
+                    .bg(th.accent)
+                    .fg(th.on_accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            cat_spans.push(Span::styled(lbl, Style::default().fg(th.muted)));
+        }
+        cat_spans.push(Span::raw(" "));
+    }
+    cat_spans.push(Span::styled(
+        if app.radio.online {
+            " [全球在线] "
+        } else {
+            " [本地资料库] "
+        },
+        Style::default()
+            .bg(th.accent_soft)
+            .fg(th.accent_ink)
+            .add_modifier(Modifier::BOLD),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(cat_spans)), bar_rows[0]);
+
+    let query_text = if app.input_mode == InputMode::RadioSearch {
+        format!(" 搜索: {}▏", app.input_buf)
+    } else if app.radio.query.is_empty() {
+        if app.radio.online {
+            " 按 / 全球搜索 (支持 tag: / country: 前缀)".to_string()
+        } else {
+            " 按 / 搜索当前分类或分组".to_string()
+        }
+    } else {
+        format!(" 筛选: {}  (Esc 清除)", app.radio.query)
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(query_text, Style::default().fg(th.text))),
+        bar_rows[1],
+    );
+
+    let has_rail = cat.has_groups() && !app.radio.online;
+    let station_area = if has_rail {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(26), Constraint::Percentage(74)])
+            .split(chunks[1]);
+        let items: Vec<ListItem> = app
+            .radio
+            .groups
+            .iter()
+            .map(|g| ListItem::new(format!("{} ({})", g.name, g.count)))
+            .collect();
+        let list = List::new(items)
+            .block(th.panel_block(cat.label(), !app.radio.focus_right))
+            .highlight_style(th.selected_row_style(!app.radio.focus_right))
+            .highlight_symbol("▸ ");
+        let mut st = ListState::default().with_selected(Some(app.radio.group_idx));
+        frame.render_stateful_widget(list, cols[0], &mut st);
+        cols[1]
+    } else {
+        chunks[1]
+    };
+
+    let active_uuid = app
+        .state
+        .player
+        .current_radio()
+        .map(|s| s.uuid.clone())
+        .unwrap_or_default();
+    let table_title = if app.radio.loading {
+        "电台列表 (加载中…)".to_string()
+    } else {
+        format!(
+            "电台列表 (第 {} 页 · {} 台)",
+            app.radio.page, app.radio.total
+        )
+    };
+    let block = th.panel_block(table_title, !has_rail || app.radio.focus_right);
+    if app.radio.stations.is_empty() {
+        let inner = block.inner(station_area);
+        frame.render_widget(block, station_area);
+        frame.render_widget(
+            Paragraph::new(match cat {
+                _ if app.radio.loading => "\n\n◉ 正在加载电台…",
+                _ if app.radio.online && app.radio.query.trim().is_empty() => {
+                    "\n\n◉ 按 / 输入关键词以搜索全球在线电台"
+                }
+                _ if app.radio.online => "\n\n◉ 没有找到匹配的在线电台，请尝试其他关键词",
+                RadioCategory::Recommended => "\n\n◉ 暂无推荐电台 — 按 c 浏览其他分类",
+                RadioCategory::Favorites => "\n\n◉ 暂无收藏 — 选择电台后按 f 收藏",
+                RadioCategory::Recent => "\n\n◉ 暂无收听记录",
+                _ => "\n\n◉ 暂无电台 — 按 s 同步资料库，或按 o 切换全球在线搜索",
+            })
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(th.subtle)),
+            inner,
+        );
+        return;
+    }
+
+    let rows: Vec<Row> = app
+        .radio
+        .stations
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let playing = s.uuid == active_uuid;
+            let fav = app.state.radio.is_favorite(&s.uuid);
+            let row_bg = if i % 2 == 1 { th.row_alt } else { th.surface };
+            let idx_cell = if playing {
+                Cell::from("▶").style(
+                    Style::default()
+                        .fg(th.accent_ink)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Cell::from(format!("{:>2}", i + 1)).style(Style::default().fg(th.subtle))
+            };
+            let fav_cell = if fav {
+                Cell::from("♥").style(Style::default().fg(th.heart))
+            } else {
+                Cell::from(" ")
+            };
+            Row::new(vec![
+                idx_cell,
+                fav_cell,
+                Cell::from(widgets::truncate_chars(&s.name, 28)).style(if playing {
+                    Style::default()
+                        .fg(th.accent_ink)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(th.text)
+                }),
+                Cell::from(widgets::truncate_chars(s.location_label(), 14))
+                    .style(Style::default().fg(th.muted)),
+                Cell::from(s.stream_badge()).style(Style::default().fg(th.accent)),
+                Cell::from(widgets::truncate_chars(&s.tags, 22))
+                    .style(Style::default().fg(th.subtle)),
+            ])
+            .style(Style::default().bg(row_bg))
+        })
+        .collect();
+    let table = Table::new(rows)
+        .widths(&[
+            Constraint::Length(3),
+            Constraint::Length(2),
+            Constraint::Percentage(38),
+            Constraint::Percentage(18),
+            Constraint::Length(12),
+            Constraint::Percentage(26),
+        ])
+        .header(
+            Row::new(vec!["#", " ", "电台", "地区", "编码", "标签"]).style(
+                Style::default()
+                    .fg(th.accent_ink)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        )
+        .block(block)
+        .highlight_style(th.selected_row_style(!has_rail || app.radio.focus_right))
+        .highlight_symbol("▸ ");
+    let mut tstate = TableState::default().with_selected(Some(app.radio.station_idx));
+    frame.render_stateful_widget(table, station_area, &mut tstate);
 }
 
 fn draw_search<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
@@ -1323,11 +1524,14 @@ fn draw_playbar<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(inner);
 
-    let cur = app.state.player.current();
-    let playing = app.state.player.is_playing();
-    let pos_ms = app.state.player.position_ms();
-    let dur_ms = app.state.player.duration_ms();
-    let ratio = if dur_ms > 0 {
+    let snap = app.state.player.now_playing_snapshot();
+    let cur = snap.track.clone();
+    let playing = snap.is_playing;
+    let pos_ms = snap.elapsed_ms;
+    let dur_ms = snap.duration_ms;
+    let ratio = if snap.is_live {
+        0.0
+    } else if dur_ms > 0 {
         pos_ms as f64 / dur_ms as f64
     } else {
         0.0
@@ -1359,17 +1563,27 @@ fn draw_playbar<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         .constraints([Constraint::Min(12), Constraint::Length(right_w)])
         .split(rows[0]);
 
-    let track_label = match &cur {
-        Some(m) => {
-            let max_w = info_cols[0].width.saturating_sub(4) as usize;
-            let combined = format!("{} - {}", m.name, m.singer);
-            format!(
-                "{} {}",
-                if playing { "▶" } else { "⏸" },
-                widgets::marquee_text(&combined, max_w, app.tick, playing && app.fx.fx_enabled)
-            )
+    let track_label = if snap.is_live {
+        let max_w = info_cols[0].width.saturating_sub(12) as usize;
+        let combined = format!("{} · {}", snap.title, snap.subtitle);
+        format!(
+            "{} [LIVE] {}",
+            if playing { "▶" } else { "⏸" },
+            widgets::marquee_text(&combined, max_w, app.tick, playing && app.fx.fx_enabled)
+        )
+    } else {
+        match &cur {
+            Some(m) => {
+                let max_w = info_cols[0].width.saturating_sub(4) as usize;
+                let combined = format!("{} - {}", m.name, m.singer);
+                format!(
+                    "{} {}",
+                    if playing { "▶" } else { "⏸" },
+                    widgets::marquee_text(&combined, max_w, app.tick, playing && app.fx.fx_enabled)
+                )
+            }
+            None => "⏹ 未播放 — 在歌单或搜索中按 Enter 播放".to_string(),
         }
-        None => "⏹ 未播放 — 在歌单或搜索中按 Enter 播放".to_string(),
     };
     frame.render_widget(
         Paragraph::new(Span::styled(
@@ -1381,11 +1595,23 @@ fn draw_playbar<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         info_cols[0],
     );
 
-    let source_badge = cur.as_ref().map(|m| m.source.short()).unwrap_or("无");
+    let source_badge = if let Some(station) = snap.station.as_ref() {
+        station.stream_badge()
+    } else {
+        cur.as_ref()
+            .map(|m| m.source.short())
+            .unwrap_or("无")
+            .to_string()
+    };
     let mut right_spans = Vec::new();
     if inner.width >= 96 {
+        let right_tag = if snap.is_live {
+            format!(" ● LIVE · {source_badge} ")
+        } else {
+            format!(" {source_badge} · {quality_badge} ")
+        };
         right_spans.push(Span::styled(
-            format!(" {source_badge} · {quality_badge} "),
+            right_tag,
             Style::default()
                 .bg(th.accent_soft)
                 .fg(th.accent_ink)
@@ -1449,7 +1675,11 @@ fn draw_playbar<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(bar), prog_cols[1]);
     frame.render_widget(
         Paragraph::new(Span::styled(
-            format!(" {}", format_interval(dur_ms)),
+            if snap.is_live {
+                " LIVE".to_string()
+            } else {
+                format!(" {}", format_interval(dur_ms))
+            },
             Style::default().fg(th.subtle),
         ))
         .alignment(Alignment::Right),
@@ -1491,6 +1721,34 @@ fn draw_toast_pill<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
 
 fn draw_popup<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     let th = app.theme();
+    if app.input_mode == InputMode::RadioAddName || app.input_mode == InputMode::RadioAddUrl {
+        let popup_area = centered_rect(58, 30, area);
+        frame.render_widget(Clear, popup_area);
+        let block = th.modal_block("添加自定义电台");
+        let inner = block.inner(popup_area);
+        frame.render_widget(block, popup_area);
+        let prompt = if app.input_mode == InputMode::RadioAddName {
+            "步骤 1/2 · 请输入电台名称 (Enter 下一步 / Esc 取消):"
+        } else {
+            "步骤 2/2 · 请输入流媒体地址 http(s):// (Enter 保存 / Esc 取消):"
+        };
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(prompt),
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("{}▏", app.input_buf),
+                    Style::default()
+                        .fg(th.accent_ink)
+                        .add_modifier(Modifier::BOLD),
+                )),
+            ])
+            .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+
     if app.input_mode == InputMode::CreatePlaylist || app.input_mode == InputMode::RenamePlaylist {
         let title = if app.input_mode == InputMode::CreatePlaylist {
             "新建歌单"
@@ -1534,7 +1792,7 @@ fn draw_popup<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
                         .fg(th.accent_ink)
                         .add_modifier(Modifier::BOLD),
                 )),
-                Line::from("  1 - 7          切换页面"),
+                Line::from("  1 - 8          切换页面 (8 为网络电台)"),
                 Line::from("  Space          播放 / 暂停"),
                 Line::from("  > / < (N / P)  下一首 / 上一首"),
                 Line::from("  ← / →          快退 / 快进 5 秒"),

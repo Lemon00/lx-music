@@ -36,6 +36,8 @@ pub(in crate::ui) fn build_header(
     search: &GtkBox,
 ) -> (gtk::WindowHandle, Button, Button) {
     let left = GtkBox::new(Orientation::Horizontal, 0);
+    left.add_css_class("lx-brand");
+    left.set_size_request(196, -1);
     left.set_valign(Align::Center);
 
     let mark = Label::new(Some("♪"));
@@ -159,7 +161,7 @@ pub(in crate::ui) fn build_header(
     if dark_now {
         theme_btn.add_css_class("active");
     }
-    theme_btn.set_tooltip_text(Some("一键切换星雾灰蓝 / 浅色皮肤"));
+    theme_btn.set_tooltip_text(Some("切换深色 / 浅色皮肤"));
     {
         let state = state.clone();
         theme_btn.connect_clicked(move |btn| {
@@ -275,10 +277,24 @@ pub(in crate::ui) fn build_header(
         }
     });
 
-    let center = gtk::CenterBox::new();
-    center.set_start_widget(Some(&left));
-    center.set_center_widget(Some(search));
-    center.set_end_widget(Some(&right));
+    let brand = left.downgrade();
+    let brand_title = title.downgrade();
+    window.connect_css_classes_notify(move |window| {
+        let compact = window.has_css_class("lx-compact") || window.has_css_class("lx-mini");
+        if let Some(brand) = brand.upgrade() {
+            brand.set_size_request(if compact { 44 } else { 196 }, -1);
+        }
+        if let Some(title) = brand_title.upgrade() {
+            title.set_visible(!compact);
+        }
+    });
+    let center = GtkBox::new(Orientation::Horizontal, 12);
+    center.append(&left);
+    center.append(search);
+    let spacer = GtkBox::new(Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    center.append(&spacer);
+    center.append(&right);
     center.set_hexpand(true);
     center.set_vexpand(true);
     center.set_valign(Align::Center);
@@ -315,6 +331,7 @@ pub(in crate::ui) fn build_sidebar(
                     "巅峰榜单",
                     "view-sort-descending-symbolic",
                 ),
+                (Page::Radio, "网络电台", "network-wireless-symbolic"),
                 (Page::Search, "搜索音乐", "system-search-symbolic"),
             ],
         ),
@@ -354,6 +371,7 @@ pub(in crate::ui) fn build_sidebar(
             icon.set_valign(Align::Center);
 
             let label = Label::new(Some(text));
+            label.add_css_class("lx-nav-text");
             label.set_halign(Align::Start);
             label.set_hexpand(true);
 
@@ -372,6 +390,7 @@ pub(in crate::ui) fn build_sidebar(
 
             let btn = Button::new();
             btn.set_child(Some(&content));
+            btn.set_tooltip_text(Some(text));
             btn.set_halign(Align::Fill);
             if is_active {
                 btn.add_css_class("active");
@@ -395,6 +414,7 @@ pub(in crate::ui) fn build_sidebar(
     dot.set_valign(Align::Center);
     content.append(&dot);
     let text = GtkBox::new(Orientation::Vertical, 2);
+    text.add_css_class("lx-nav-text");
     for (label, class) in [
         ("本地音乐", "lx-sidebar-library-title"),
         ("导入与管理歌曲", "lx-sidebar-library-sub"),
@@ -410,6 +430,33 @@ pub(in crate::ui) fn build_sidebar(
     library.connect_clicked(move |_| state.goto_page(Page::List));
     bar.append(&library);
     (bar, buttons)
+}
+
+pub(in crate::ui) fn set_compact_navigation(
+    window: &ApplicationWindow,
+    sidebar: &GtkBox,
+    compact: bool,
+) {
+    if compact {
+        window.add_css_class("lx-compact");
+    } else {
+        window.remove_css_class("lx-compact");
+    }
+    sidebar.set_size_request(if compact { 60 } else { 208 }, -1);
+    fn visit(widget: &gtk::Widget, compact: bool) {
+        if widget.has_css_class("lx-nav-text")
+            || widget.has_css_class("lx-sidebar-group-title")
+            || widget.has_css_class("lx-nav-badge")
+        {
+            widget.set_visible(!compact);
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            visit(&current, compact);
+            child = current.next_sibling();
+        }
+    }
+    visit(sidebar.upcast_ref(), compact);
 }
 
 pub(in crate::ui) fn pending_download_count(state: &Arc<AppState>) -> usize {

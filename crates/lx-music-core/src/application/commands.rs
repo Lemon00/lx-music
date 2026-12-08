@@ -9,6 +9,7 @@ use crate::core::{
     settings::LightweightMode,
 };
 use crate::player::queue::QueueSection;
+use crate::radio::models::RadioStation;
 use parking_lot::Mutex;
 use std::{
     path::PathBuf,
@@ -33,6 +34,7 @@ pub enum Command {
     Page(Page),
     Playlist(String),
     Play(MusicInfo),
+    Radio(RadioStation),
     Retry,
     Replace {
         expected: String,
@@ -100,6 +102,7 @@ pub fn query(
                 ),
                 ("打开搜索", Command::Page(Page::Search)),
                 ("打开歌单", Command::Page(Page::List)),
+                ("打开网络电台", Command::Page(Page::Radio)),
                 ("打开下载", Command::Page(Page::Download)),
                 ("打开设置", Command::Page(Page::Setting)),
                 ("打开歌词详情", Command::Page(Page::PlayDetail)),
@@ -146,6 +149,22 @@ pub fn query(
                             command: Some(Command::Play(music)),
                         }),
                 );
+                cancel.check()?;
+                page.rows
+                    .extend(
+                        state
+                            .radio
+                            .palette_search(&text, 20)?
+                            .into_iter()
+                            .map(|station| ToolRow {
+                                label: format!(
+                                    "电台 · {} ({})",
+                                    station.name,
+                                    station.location_label()
+                                ),
+                                command: Some(Command::Radio(station)),
+                            }),
+                    );
             }
         }
         ToolRequest::History(order, number) => {
@@ -322,6 +341,11 @@ pub fn execute(
             return Ok(CommandOutcome::Navigate(Page::List));
         }
         Command::Play(music) => state.player.play_music(music),
+        Command::Radio(station) => {
+            let name = station.name.clone();
+            state.player.play_radio(station.clone(), vec![station]);
+            return Ok(CommandOutcome::Done(format!("正在连接电台：{name}")));
+        }
         Command::Retry => {
             state.sources.reset_source_cooldown();
             state.player.retry_current()?;

@@ -15,8 +15,18 @@ use std::sync::Arc;
 
 pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     let page = page_shell();
+    let heading = GtkBox::new(Orientation::Horizontal, 12);
+    heading.add_css_class("lx-songlist-heading");
+    let page_title = Label::new(Some("歌单精选"));
+    page_title.add_css_class("lx-page-title");
+    page_title.set_halign(Align::Start);
+    page_title.set_hexpand(true);
+    heading.append(&page_title);
+    page.append(&heading);
     let source_bar = GtkBox::new(Orientation::Horizontal, 0);
     source_bar.add_css_class("lx-segmented");
+    source_bar.add_css_class("lx-source-selector");
+    let source_buttons = Rc::new(RefCell::new(Vec::<(Source, ToggleButton)>::new()));
     source_bar.set_valign(Align::Center);
     source_bar.set_halign(Align::End);
     let mut source_leader: Option<ToggleButton> = None;
@@ -39,9 +49,11 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                 bus::emit(UiWake::Data);
             }
         });
+        btn.set_tooltip_text(Some(&format!("浏览{}歌单", src.short())));
+        source_buttons.borrow_mut().push((src, btn.clone()));
         source_bar.append(&btn);
     }
-    // platform switch is placed on the tag row (mock-up 02 top-right)
+    heading.append(&source_bar);
 
     let sort_bar = GtkBox::new(Orientation::Horizontal, 0);
     sort_bar.add_css_class("lx-segmented");
@@ -105,19 +117,24 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     tag_popover.set_child(Some(&tag_scroll));
     more_btn.set_popover(Some(&tag_popover));
     tag_bar.append(&more_btn);
-    let tag_spacer = GtkBox::new(Orientation::Horizontal, 0);
-    tag_spacer.set_hexpand(true);
-    tag_bar.append(&tag_spacer);
-    tag_bar.append(&source_bar);
+
     page.append(&tag_bar);
 
     let list_header = GtkBox::new(Orientation::Horizontal, 8);
-    let list_title = Label::new(Some("热门推荐歌单"));
+    let list_title = Label::new(Some("浏览歌单"));
     list_title.add_css_class("lx-section-title");
     list_header.append(&list_title);
     let list_status = Label::new(Some("加载分类与歌单…"));
+    let discovery_state = components::page_state::PageState::new("view-grid-symbolic");
+    discovery_state.show(
+        "正在发现精选歌单",
+        "选择音乐平台和分类，找到适合此刻的音乐。",
+    );
     list_status.add_css_class("lx-page-count");
-    list_status.set_margin_start(12);
+    list_status.set_margin_start(8);
+    list_status.set_ellipsize(pango::EllipsizeMode::End);
+    list_status.set_max_width_chars(1);
+    list_status.set_hexpand(true);
     list_status.set_valign(Align::End);
     list_status.set_margin_bottom(2);
     list_header.append(&list_status);
@@ -131,6 +148,9 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     list_header.append(&sort_bar);
 
     // A FlowBox keeps the tiles compact without stretching their artwork.
+    let featured = crate::ui::components::playlist_feature::PlaylistFeature::new(state);
+    let featured_refresh = featured.clone();
+    let discovery_state_refresh = discovery_state.clone();
     let flow = gtk::FlowBox::new();
     flow.set_max_children_per_line(5);
     flow.set_min_children_per_line(1);
@@ -351,6 +371,24 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                 return;
             }
             let source_id = state_g.navigation.songlist_source.lock().clone();
+            // The provider is part of every request key; tags from another source
+            // must disappear immediately, including while the new request loads.
+            for (source, button) in source_buttons.borrow().iter() {
+                let active = source.id() == source_id;
+                if button.is_active() != active {
+                    button.set_active(active);
+                }
+            }
+            if last_tag_ui.borrow().0 != source_id {
+                rebuild_tag_ui(
+                    &SongListTags {
+                        hot: vec![],
+                        groups: vec![],
+                    },
+                    "",
+                );
+                *last_tag_ui.borrow_mut() = (source_id.clone(), String::new());
+            }
             let selected_tag = state_g.navigation.songlist_tag_id.lock().clone();
             if let Some((sid, tags)) =
                 take_if_current(&tags_pending, &tags_gen).filter(|(sid, _)| sid == &source_id)
@@ -405,11 +443,24 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                     Ok(lists) => lists,
                     Err(error) => {
                         list_status_c.set_text(&format!("歌单加载失败: {error}"));
+                        discovery_state_refresh
+                            .show("歌单加载失败", "请切换音乐平台，或点击刷新重试。");
                         return;
                     }
                 };
                 let count = lists.len();
-                render_songlist_tiles(&flow_c, &state_g, &lists, Page::SongList);
+                if count == 0 {
+                    discovery_state_refresh.show("这个分类还没有歌单", "试试其他分类或音乐平台。");
+                } else {
+                    discovery_state_refresh.hide();
+                }
+                featured_refresh.set(lists.first());
+                render_songlist_tiles(
+                    &flow_c,
+                    &state_g,
+                    lists.get(1..).unwrap_or(&[]),
+                    Page::SongList,
+                );
                 let tag_hint = if current.2.is_empty() {
                     String::new()
                 } else {
@@ -423,15 +474,26 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                 *requested_songlist.borrow_mut() = Some(key);
             }
             if *fetched_songlist_c.borrow() != Some(current.clone()) {
+                featured_refresh.set(None);
                 render_songlist_tiles(&flow_c, &state_g, &[], Page::SongList);
                 if *requested_songlist.borrow() != Some(current.clone()) {
+                    discovery_state_refresh.show("正在发现精选歌单", "正在获取当前分类的歌单…");
                     *requested_songlist.borrow_mut() = Some(current);
                     fetch_songlists();
                 }
             }
         }
     });
-    let scroll = ScrolledWindow::builder().vexpand(true).child(&flow).build();
+    let discovery = GtkBox::new(Orientation::Vertical, 18);
+    discovery.append(&featured.widget);
+    discovery.append(&list_header);
+    discovery.append(&discovery_state.widget);
+    discovery.append(&flow);
+    let scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vexpand(true)
+        .child(&discovery)
+        .build();
     scroll.set_hexpand(true);
 
     // Detail songs stay in the ListView template; coming back only rebinds labels.
@@ -481,6 +543,8 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     detail_status.add_css_class("lx-status");
     detail_status.set_halign(Align::Start);
     detail_status.set_hexpand(true);
+    detail_status.set_ellipsize(pango::EllipsizeMode::End);
+    detail_status.set_max_width_chars(1);
     detail_header.append(&detail_status);
     let detail_play = make_play_all_button(
         state.clone(),
@@ -528,20 +592,51 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
 
     let detail_scroll = ScrolledWindow::builder()
         .vexpand(true)
+        .hscrollbar_policy(PolicyType::Never)
         .child(&detail)
         .build();
     detail_scroll.set_hexpand(true);
+    let detail_state = components::page_state::PageState::new("audio-x-generic-symbolic");
+    let detail_overlay = gtk::Overlay::new();
+    detail_overlay.set_vexpand(true);
+    detail_overlay.set_child(Some(&detail_scroll));
+    detail_overlay.add_overlay(&detail_state.widget);
 
     let body = Stack::new();
     body.set_vexpand(true);
     body.set_hexpand(true);
     let list_box = GtkBox::new(Orientation::Vertical, 8);
-    list_box.append(&list_header);
     list_box.append(&scroll);
     body.add_named(&list_box, Some("list"));
     let detail_box = GtkBox::new(Orientation::Vertical, 8);
     detail_box.append(&detail_header);
-    detail_box.append(&detail_scroll);
+    let detail_heading = GtkBox::new(Orientation::Horizontal, 20);
+    detail_heading.add_css_class("lx-detail-heading");
+    let detail_cover = CoverView::new(108, 12);
+    detail_heading.append(detail_cover.widget());
+    let detail_meta = GtkBox::new(Orientation::Vertical, 8);
+    detail_meta.set_valign(Align::Center);
+    detail_meta.set_hexpand(true);
+    let detail_source = Label::new(None);
+    detail_source.add_css_class("lx-badge");
+    detail_source.set_halign(Align::Start);
+    let detail_name = Label::new(None);
+    detail_name.add_css_class("lx-list-title");
+    detail_name.set_xalign(0.0);
+    detail_name.set_ellipsize(pango::EllipsizeMode::End);
+    detail_name.set_max_width_chars(1);
+    let detail_author = Label::new(None);
+    detail_author.add_css_class("lx-sub");
+    detail_author.set_xalign(0.0);
+    detail_author.set_ellipsize(pango::EllipsizeMode::End);
+    detail_author.set_max_width_chars(1);
+    detail_meta.append(&detail_source);
+    detail_meta.append(&detail_name);
+    detail_meta.append(&detail_author);
+    detail_heading.append(&detail_meta);
+    detail_box.append(&detail_heading);
+    detail_box.append(&music_table_head(RowStyle::WIDE));
+    detail_box.append(&detail_overlay);
     detail_box.append(&detail_pager);
     body.add_named(&detail_box, Some("detail"));
     page.append(&body);
@@ -560,6 +655,8 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
             return;
         }
         let on_detail = *state_d.navigation.page.lock() == Page::SongListDetail;
+        heading.set_visible(!on_detail);
+        tag_bar.set_visible(!on_detail);
         let want = if on_detail { "detail" } else { "list" };
         if body_c.visible_child_name().as_deref() != Some(want) {
             body_c.set_visible_child_name(want);
@@ -578,11 +675,13 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
             detail_gen.fetch_add(1, Ordering::Relaxed);
             detail_pending.lock().take();
         }
-        if let Some((name, author, songs)) = take_if_current(&detail_pending, &detail_gen) {
+        if let Some((_name, author, songs)) = take_if_current(&detail_pending, &detail_gen) {
             let songs = match songs {
                 Ok(songs) => songs,
                 Err(error) => {
                     detail_status_c.set_text(&format!("歌单加载失败: {error}"));
+                    detail_state.show("歌单加载失败", "点击下方「重新加载」重试。");
+                    detail_play.set_sensitive(false);
                     previous.set_sensitive(current.2 > 1);
                     retry.set_sensitive(true);
                     return;
@@ -593,10 +692,13 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
             retry.set_sensitive(true);
             page_label.set_text(&format!("第 {} 页 · 每页最多 100 首", current.2));
             let songs: Arc<[MusicInfo]> = Arc::from(songs.songs);
+            detail_play.set_sensitive(!songs.is_empty());
             if songs.is_empty() {
+                detail_state.show("本页没有可显示的歌曲", "试试上一页，或返回选择其他歌单。");
                 detail_status_c.set_text("本页没有可显示的歌曲。");
             } else {
-                detail_status_c.set_text(&format!("{} · {} · {} 首", name, author, songs.len()));
+                detail_state.hide();
+                detail_status_c.set_text(&format!("{} 首 · {}", songs.len(), author));
             }
             set_virtual_music_list(
                 &state_d,
@@ -618,6 +720,8 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
         previous.set_sensitive(false);
         next_page.set_sensitive(false);
         retry.set_sensitive(false);
+        detail_play.set_sensitive(false);
+        detail_state.show("正在加载歌单", "正在获取当前页的歌曲…");
         page_label.set_text(&format!("正在加载第 {requested_page} 页…"));
         // Drop previous playlist immediately so the UI never shows the last songlist.
         set_virtual_music_list(
@@ -629,7 +733,12 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
             "",
         );
         if let Some(list) = state_d.navigation.selected_songlist.lock().clone() {
-            detail_status_c.set_text(&format!("加载中 · {} · {}", list.name, list.author));
+            detail_source.set_text(&format!("{} · 歌单", list.source.short()));
+            detail_name.set_text(&list.name);
+            detail_name.set_tooltip_text(Some(&list.name));
+            detail_author.set_text(&format!("{} · {} 首", list.author, list.total));
+            detail_cover.set_seed(seed_of(&list.name));
+            detail_status_c.set_text(&format!("{} · 加载中…", list.source.short()));
             let my_gen = detail_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let state_w = state_d.clone();
             spawn_fetch(

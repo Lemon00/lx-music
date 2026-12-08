@@ -82,6 +82,9 @@ fn main() -> anyhow::Result<()> {
             AppEvent::SettingsChanged => {
                 let _ = app_tx.send(AsyncMsg::SettingsChanged);
             }
+            AppEvent::RadioChanged => {
+                let _ = app_tx.send(AsyncMsg::RadioChanged);
+            }
             _ => {}
         }
     });

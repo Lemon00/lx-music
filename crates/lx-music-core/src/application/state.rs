@@ -2,7 +2,7 @@ use super::downloads::{DownloadService, EnqueueResult};
 use super::library::LibraryService;
 use super::navigation::NavigationState;
 use crate::core::db::Db;
-use crate::core::events::EventBus;
+use crate::core::events::{EventBus, Subscription};
 use crate::core::models::{MusicInfo, Page};
 use crate::core::runtime_settings::{
     fx_settings_for, EffectivePolicy, RuntimeHints, RuntimeSettings,
@@ -10,6 +10,7 @@ use crate::core::runtime_settings::{
 use crate::core::settings::{Settings, SettingsFile};
 use crate::player::Player;
 use crate::plugin::PluginSnapshot;
+use crate::radio::{RadioEvent, RadioService};
 use crate::source::SourceHub;
 use parking_lot::{Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,12 +24,14 @@ pub enum AppEvent {
     SourcesChanged,
     SettingsChanged,
     Notification,
+    RadioChanged,
 }
 
 pub struct AppState {
     pub events: EventBus<AppEvent>,
     pub downloads: DownloadService,
     pub library: LibraryService,
+    pub radio: Arc<RadioService>,
     pub tool_jobs: Arc<super::commands::ToolJobs>,
     pub db: Arc<Db>,
     pub player: Arc<Player>,
@@ -51,6 +54,7 @@ pub struct AppState {
     hints: Mutex<RuntimeHints>,
     plugin_statuses: RwLock<Vec<PluginSnapshot>>,
     manual_lyric_lock: Mutex<()>,
+    _radio_sub: Subscription<RadioEvent>,
     self_weak: Weak<AppState>,
     settings_file: SettingsFile,
 }
@@ -92,28 +96,54 @@ impl AppState {
             player.toggle_mute();
         }
         player.apply_playback_settings(&settings);
-        Arc::new_cyclic(|weak| Self {
-            events: EventBus::default(),
-            navigation: NavigationState::new(&settings),
-            downloads: DownloadService::new(db.clone(), sources.clone(), runtime_settings.clone()),
-            library: LibraryService::new(db.clone(), runtime_settings.clone()),
-            tool_jobs: Arc::new(super::commands::ToolJobs::default()),
-            db,
-            player,
-            sources,
-            settings: runtime_settings,
-            toast: Mutex::new(String::new()),
-            last_play_req: Mutex::new(None),
-            source_epoch: AtomicU64::new(0),
-            settings_ui_epoch: AtomicU64::new(0),
-            persist_scheduled: AtomicBool::new(false),
-            persist_dirty: AtomicBool::new(false),
-            persist_lock: Mutex::new(()),
-            hints: Mutex::new(RuntimeHints::default()),
-            plugin_statuses: RwLock::new(Vec::new()),
-            manual_lyric_lock: Mutex::new(()),
-            self_weak: weak.clone(),
-            settings_file,
+        let radio = Arc::new(RadioService::new(
+            db.path().with_file_name("radio.db"),
+            runtime_settings.clone(),
+        ));
+        {
+            let radio_resolve = radio.clone();
+            let radio_recent = radio.clone();
+            player.set_radio_hooks(
+                Arc::new(move |station| radio_resolve.resolve_candidates(station)),
+                Arc::new(move |station| radio_recent.record_recent(station)),
+            );
+        }
+        Arc::new_cyclic(|weak: &Weak<AppState>| {
+            let weak_radio = weak.clone();
+            let _radio_sub = radio.subscribe(move |_| {
+                if let Some(state) = weak_radio.upgrade() {
+                    state.events.emit(AppEvent::RadioChanged);
+                }
+            });
+            Self {
+                events: EventBus::default(),
+                navigation: NavigationState::new(&settings),
+                downloads: DownloadService::new(
+                    db.clone(),
+                    sources.clone(),
+                    runtime_settings.clone(),
+                ),
+                library: LibraryService::new(db.clone(), runtime_settings.clone()),
+                radio,
+                tool_jobs: Arc::new(super::commands::ToolJobs::default()),
+                db,
+                player,
+                sources,
+                settings: runtime_settings,
+                toast: Mutex::new(String::new()),
+                last_play_req: Mutex::new(None),
+                source_epoch: AtomicU64::new(0),
+                settings_ui_epoch: AtomicU64::new(0),
+                persist_scheduled: AtomicBool::new(false),
+                persist_dirty: AtomicBool::new(false),
+                persist_lock: Mutex::new(()),
+                hints: Mutex::new(RuntimeHints::default()),
+                plugin_statuses: RwLock::new(Vec::new()),
+                manual_lyric_lock: Mutex::new(()),
+                _radio_sub,
+                self_weak: weak.clone(),
+                settings_file,
+            }
         })
     }
 

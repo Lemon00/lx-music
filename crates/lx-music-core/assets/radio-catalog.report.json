@@ -1,0 +1,18 @@
+{
+  "bytes": 360443,
+  "report": {
+    "chinese_names": 999,
+    "duplicates": 0,
+    "excluded_arabic": 3,
+    "excluded_region": 5,
+    "missing_names": 0,
+    "rejected": [],
+    "rows": 4670,
+    "unknown_country": 3094,
+    "unknown_language": 4662,
+    "unmatched": 0,
+    "unsupported_urls": 0
+  },
+  "revision": "7d7a8012736fe1122251aa6c8d30fa395b73d79c73e5055e87cececf26c0f7cd",
+  "stations": 4662
+}

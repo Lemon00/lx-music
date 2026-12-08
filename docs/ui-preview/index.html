@@ -1,0 +1,1027 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LX Music · GTK 界面原型</title>
+<style>
+:root{color-scheme:light;--bg:#faf9f5;--rail:#f0f1e9;--surface:#fffefa;--ink:#1c2d27;--muted:#53665e;--quiet:#626f66;--line:#dfe4db;--soft:#e9efe7;--active:#dcecdf;--accent:#14624e;--accent-hover:#0d4c3d;--on-accent:#fff;--shadow:0 20px 52px #182d251f;--serif:'Noto Serif SC','Songti SC','SimSun',Georgia,serif;--sans:Inter,'Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif}
+[data-theme=dark]{color-scheme:dark;--bg:#171f1c;--rail:#1d2722;--surface:#202a25;--ink:#edf5ee;--muted:#b1c2b8;--quiet:#a1b1a6;--line:#35463e;--soft:#26352d;--active:#2a4337;--accent:#91d6b0;--accent-hover:#ace5c5;--on-accent:#12261c;--shadow:0 20px 52px #0005}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 var(--sans)}
+button,input,select{font:inherit;color:inherit}
+button,a,input,select{ -webkit-tap-highlight-color:transparent }
+button{cursor:pointer}
+a{color:inherit;text-decoration:none}
+button{border:0;background:none}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+button:disabled{opacity:.45;cursor:default}
+h1,h2,h3,p{margin:0}
+h1{font-size:36px;line-height:1.25;letter-spacing:-.055em}
+h2{font-size:21px;letter-spacing:-.025em}
+h3{font-size:15px}
+small,.muted{color:var(--muted)}
+kbd{font:11px var(--sans);color:var(--quiet);border:1px solid var(--line);border-radius:5px;padding:3px 5px;white-space:nowrap}
+svg{display:block;width:19px;height:19px;flex:none}
+input[type=range]{accent-color:var(--accent);cursor:pointer}
+input[type=search]::-webkit-search-cancel-button{display:none}
+[hidden]{display:none!important}
+.app{height:100vh;height:100dvh;display:grid;grid-template-columns:208px minmax(0,1fr);grid-template-rows:63px minmax(0,1fr) 85px;overflow:hidden}
+.brand{grid-area:1/1;display:flex;align-items:center;gap:10px;padding:0 19px;background:var(--rail);border-right:1px solid var(--line);font-size:19px;font-weight:800;letter-spacing:-.055em}
+.logo{height:33px;width:33px;border-radius:11px;background:#165646;color:#e3f1df;display:grid;place-items:center;box-shadow:inset 0 0 0 1px #ffffff26}
+.logo svg{width:22px;height:22px}
+.topbar{grid-area:1/2;display:flex;align-items:center;justify-content:space-between;gap:14px;padding:0 27px;border-bottom:1px solid var(--line);min-width:0}
+.top-left,.top-actions,.buttons,.inline{display:flex;align-items:center;gap:8px;min-width:0}
+.top-left{gap:12px;flex:1}
+.top-actions{flex:none}
+.top-actions .quiet-label{font-size:12px}
+.global-search,.field{display:flex;align-items:center;gap:9px;background:var(--surface);border:1px solid var(--line);border-radius:10px;height:37px;padding:0 11px;color:var(--muted);min-width:0}
+.global-search{width:min(100%,360px)}
+.global-search svg,.field svg{width:16px;height:16px}
+.global-search input,.field input{min-width:0;width:100%;border:0;background:none;outline:0;padding:0;color:var(--ink)}
+.global-search:focus-within,.field:focus-within{border-color:var(--accent)}
+::placeholder{color:var(--quiet);opacity:1}
+.sidebar{grid-area:2/1;background:var(--rail);border-right:1px solid var(--line);padding:13px 12px 16px;display:flex;flex-direction:column;overflow:auto;min-height:0}
+.side-section+ .side-section{margin-top:20px}
+.side-heading{color:var(--quiet);font-size:11px;font-weight:700;margin:0 10px 6px;letter-spacing:.09em}
+.nav-btn,.side-cta{display:flex;align-items:center;gap:10px;width:100%;height:39px;text-align:left;border-radius:9px;color:var(--muted);padding:0 10px;white-space:nowrap}
+.nav-btn.active,.nav-btn[aria-current=page]{background:var(--active);color:var(--accent);font-weight:760}
+.nav-btn:hover,.side-cta:hover,.icon:hover,.btn-quiet:hover,.filter-list button:hover{background:var(--soft);color:var(--ink)}
+.nav-btn.active:hover{background:var(--active);color:var(--accent)}
+.nav-count{margin-left:auto;background:var(--soft);border-radius:5px;padding:1px 5px;font:11px Inter,var(--sans)}
+.side-bottom{margin-top:auto;padding-top:20px}
+.side-cta{border:1px solid var(--line);background:var(--surface);height:50px}
+.side-cta span{display:grid}
+.side-cta small{font-size:10px;font-weight:400}
+.side-cta strong{font-size:12px}
+.hamburger{display:none!important}
+.work{grid-area:2/2;display:flex;min-height:0;min-width:0}
+.viewport{overflow:auto;scrollbar-gutter:stable;flex:1;min-width:0}
+.page{max-width:1510px;margin:0 auto;padding:24px 28px 34px;min-width:0}
+.page-head{display:flex;align-items:end;justify-content:space-between;gap:15px;margin-bottom:19px}
+.page-head .muted{margin-top:6px}
+.page-head .buttons{flex-wrap:wrap;justify-content:flex-end}
+.kicker{font-size:11px;letter-spacing:.16em;color:var(--accent);font-weight:750;margin-bottom:7px}
+.section-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:22px 0 12px}
+.section-head:first-child{margin-top:0}
+.section-head h2 .muted{font-weight:500;font-size:12px;margin-left:8px}
+.icon,.btn,.pill{display:inline-flex;align-items:center;justify-content:center;gap:7px;white-space:nowrap;border-radius:9px;min-height:33px;text-align:center;color:var(--ink)}
+.icon{width:33px;padding:0;color:var(--muted);flex:none}
+.icon svg{width:17px;height:17px}
+.btn{padding:0 12px;background:var(--surface);border:1px solid var(--line);font-size:13px;font-weight:650}
+.btn svg,.pill svg{width:15px;height:15px}
+.btn:hover,.pill:hover{background:var(--soft)}
+.btn-primary{background:var(--accent);color:var(--on-accent);border-color:transparent}
+.btn-primary:hover{background:var(--accent-hover)}
+.btn-quiet{border-color:transparent;background:none;color:var(--muted)}
+.btn-danger{color:#a13b42}
+.btn .count{color:var(--muted)}
+.pill{font-size:12px;padding:0 12px;border:1px solid var(--line);color:var(--muted);background:var(--surface);min-height:31px}
+.pill.active,.pill[aria-pressed=true]{background:var(--active);border-color:transparent;color:var(--accent);font-weight:740}
+.chips,.tabs{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.tabs{gap:20px;border-bottom:1px solid var(--line);margin:0 0 15px}
+.tab{padding:7px 2px 10px;border-bottom:2px solid transparent;font-weight:640;color:var(--muted);white-space:nowrap}
+.tab.active{color:var(--accent);border-color:var(--accent)}
+.tools-line{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:14px 0 9px;flex-wrap:wrap}
+.tools-line .field{width:min(250px,100%);height:33px}
+.tools-line .narrow-select{margin-bottom:0}
+.tag,.status{display:inline-flex;align-items:center;width:max-content;gap:6px;padding:3px 7px;font-size:11px;border-radius:6px;color:var(--muted);background:var(--soft);white-space:nowrap}
+.status.good,.tag.live{color:var(--accent);background:var(--active)}
+.status.warn{color:#875511;background:#f6e7cd}
+.status.bad{color:#a13945;background:#f7e1e0}
+.tag.live::before,.live-dot{content:'';width:6px;height:6px;border-radius:50%;display:inline-block;background:currentColor}
+.text-btn{padding:4px;color:var(--accent);font-size:12px;font-weight:700;display:inline-flex;align-items:center;gap:6px}
+.text-btn svg{width:14px;height:14px}
+.select,input:not([type]):not(.search-input){border:1px solid var(--line);background:var(--surface);border-radius:8px;padding:6px 9px}
+.select{max-width:100%;height:34px}
+.cover{display:block;object-fit:cover;background:var(--soft);flex:none;border-radius:8px}
+.cover-xs{width:38px;height:38px}
+.cover-sm{width:48px;height:48px}
+.ellipsize{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.stack-text{min-width:0;display:flex;flex-direction:column;gap:2px;text-align:left}
+.stack-text b,.stack-text small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stack-text small{font-size:11px}
+.current{color:var(--accent)}
+.hero{position:relative;isolation:isolate;overflow:hidden;border-radius:16px;min-height:258px;display:flex;align-items:end;color:#f8faed;background:#102a2a center 41%/cover no-repeat;margin-top:16px}
+.hero::before{content:'';position:absolute;inset:0;z-index:-1;background:linear-gradient(90deg,#0a2020ed 0%,#1029259c 42%,#0b1e2420 76%),linear-gradient(0deg,#081a20a8,transparent 64%)}
+.hero-copy{padding:24px 29px 25px;max-width:530px}
+.hero-copy .kicker{color:#d4ead5}
+.hero h2{font-family:var(--serif);font-size:44px;letter-spacing:-.04em;line-height:1.2}
+.hero p{color:#e0ebe1;font-size:13px;margin:9px 0 19px}
+.hero .btn{background:#e7f3dc;color:#153b2e;border-color:transparent}
+.hero .btn:hover{background:white}
+.hero .btn[data-action=trialSong]{background:#142c2c65;color:#fff;border-color:#fefefe55}
+.hero .btn[data-action=trialSong]:hover{background:#142c2c}
+.hero .hero-meta{position:absolute;right:19px;bottom:16px;display:flex;align-items:center;gap:7px;color:#eff0df;font-size:11px}
+.cards{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:14px}
+.card{display:block;min-width:0;text-align:left;padding:0 0 8px}
+.card .cover-box{position:relative;display:block}
+.card .cover{width:100%;aspect-ratio:1;max-height:195px;object-fit:cover;border-radius:11px}
+.card:hover .cover,.station-card:hover{filter:brightness(1.06)}
+.card b,.card small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card b{margin-top:8px;font-size:14px}
+.card small{margin-top:2px;font-size:11px}
+.surface{border:1px solid var(--line);background:var(--surface);border-radius:12px}
+.split{display:grid;grid-template-columns:158px minmax(0,1fr);gap:18px;align-items:start}
+.filter-list{padding:9px}
+.filter-list h3{font-size:12px;color:var(--muted);padding:5px 6px 8px}
+.filter-list button{display:flex;align-items:center;justify-content:space-between;width:100%;gap:7px;padding:7px 7px;border-radius:7px;text-align:left;color:var(--muted);font-size:12px}
+.filter-list button.active{background:var(--active);color:var(--accent);font-weight:730}
+.filter-list button small{font-size:10px;flex:none}
+.filter-list button span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.filter-list .field{height:31px;margin:0 0 7px}
+.narrow-select{display:none}
+.list-title{display:flex;gap:13px;align-items:center;min-width:0}
+.list-title .cover{width:64px;height:64px}
+.list-title h2{min-width:0}
+.playlist-head{display:flex;gap:21px;align-items:center;padding:12px 0 20px}
+.playlist-head .cover{width:145px;height:145px;border-radius:13px}
+.playlist-head h1{margin-bottom:7px}
+.playlist-head p{margin-bottom:12px}
+.song-table{min-width:0;border:1px solid var(--line);border-radius:11px;background:var(--surface);overflow:hidden}
+.song-grid{display:grid;grid-template-columns:28px minmax(135px,2.25fr) minmax(70px,1fr) minmax(68px,1fr) 46px 74px;gap:10px;align-items:center;padding:0 11px;min-height:53px}
+.song-grid+.song-grid{border-top:1px solid var(--line)}
+.song-grid.head{min-height:35px;color:var(--muted);font-size:11px;background:var(--bg)}
+.song-grid.song:hover{background:var(--soft)}
+.song-grid.current{background:var(--active)}
+.song-grid .row-number{color:var(--muted);text-align:center;font-variant-numeric:tabular-nums;padding:0;height:31px}
+.song-grid.current .row-number{color:var(--accent)}
+.song-grid .song-main{display:flex;align-items:center;gap:9px;min-width:0}
+.song-grid .song-main small{display:none}
+.song-grid .song-main b{font-size:13px}
+.song-grid .artist,.song-grid .album,.song-grid .time{color:var(--muted);font-size:12px}
+.song-grid .time{font-variant-numeric:tabular-nums}
+.song-grid .row-actions{display:flex;justify-content:flex-end}
+.row-actions .icon{width:29px;height:32px;min-height:32px}
+.row-actions .icon[aria-pressed=true],.icon[aria-pressed=true]{color:var(--accent)}
+.radio-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.station-card{padding:12px;min-height:83px;display:flex;align-items:center;gap:10px;text-align:left}
+.station-card small{display:block}
+.station-card .icon{margin-left:auto}
+.station-logo{display:grid;place-items:center;flex:none;width:43px;height:43px;border-radius:10px;background:var(--station-bg,#dcebe2);color:var(--station-ink,#24644d);font-weight:800;font-size:13px;letter-spacing:-.02em}
+.radio-row{display:grid;grid-template-columns:minmax(0,2fr) minmax(80px,.85fr) 65px 68px;gap:12px;align-items:center;padding:8px 12px;min-height:56px}
+.radio-row+.radio-row{border-top:1px solid var(--line)}
+.radio-row.current{background:var(--active)}
+.radio-row:hover{background:var(--soft)}
+.radio-row .row-actions{display:flex;justify-content:flex-end}
+.radio-row .station-logo{width:35px;height:35px;border-radius:8px;font-size:11px}
+.radio-banner{display:flex;align-items:center;justify-content:space-between;gap:15px;margin-bottom:16px;padding:15px 16px;border-radius:12px;background:var(--active);color:var(--accent)}
+.radio-banner svg{width:29px;height:29px}
+.radio-banner p{font-size:12px;margin-top:2px}
+.pager{margin-top:12px;display:flex;align-items:center;justify-content:flex-end;gap:8px}
+.pager small{margin-right:auto}
+.empty{padding:45px 18px;text-align:center;color:var(--muted)}
+.empty svg{margin:0 auto 10px;width:27px;height:27px;color:var(--accent)}
+.empty h3{color:var(--ink);margin-bottom:5px}
+.empty p{margin-bottom:12px}
+.board-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:18px}
+.board-card{padding:12px;display:flex;align-items:center;gap:10px;text-align:left;min-width:0}
+.board-card.active{border-color:var(--accent);background:var(--active)}
+.board-card .cover{width:45px;height:45px}
+.download-row{padding:13px;display:grid;grid-template-columns:minmax(120px,1.55fr) minmax(115px,1fr) 95px 72px;gap:10px;align-items:center}
+.download-row+.download-row{border-top:1px solid var(--line)}
+.meter{height:5px;background:var(--soft);border-radius:10px;overflow:hidden}
+.meter span{display:block;border-radius:10px;background:var(--accent);height:100%}
+.progress-label{display:flex;justify-content:space-between;gap:4px;margin-top:3px}
+.settings-split{grid-template-columns:150px minmax(0,1fr)}
+.settings-nav{max-height:calc(100dvh - 270px);overflow:auto}
+.settings-nav h3:not(:first-child){margin-top:9px}
+.setting-card{margin-top:12px;padding:3px 14px}
+.setting-card h3{padding:11px 0 8px}
+.setting-row{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:54px;padding:8px 0;border-top:1px solid var(--line)}
+.setting-row b{display:block;font-size:13px}
+.setting-row small{font-size:11px}
+.setting-row .select{flex:none;max-width:46%}
+.switch{display:inline-block;width:36px;height:21px;background:var(--line);border-radius:999px;position:relative;flex:none}
+.switch::after{content:'';display:block;position:absolute;top:3px;left:3px;width:15px;height:15px;border-radius:50%;background:var(--surface);box-shadow:0 1px 3px #0002}
+.switch[aria-checked=true]{background:var(--accent)}
+.switch[aria-checked=true]::after{left:18px;background:var(--on-accent)}
+.theme-pick{display:flex;gap:8px;flex-wrap:wrap;padding:8px 0 13px}
+.theme-sample{min-width:110px;padding:8px;display:flex;gap:7px;align-items:center;border:1px solid var(--line);border-radius:8px;color:var(--muted);font-size:12px}
+.theme-sample.active{border-color:var(--accent);color:var(--accent);background:var(--active)}
+.theme-sample i{display:inline-block;width:19px;height:19px;border-radius:50%;background:var(--sample);border:1px solid #0002}
+.player{grid-area:3/1/4/3;border-top:1px solid var(--line);background:var(--surface);z-index:2;display:grid;grid-template-columns:minmax(155px,1fr) minmax(220px,1.25fr) minmax(130px,1fr);align-items:center;gap:16px;padding:9px 22px}
+.now{display:flex;align-items:center;gap:10px;text-align:left;min-width:0;padding:0}
+.now .stack-text{flex:1}
+.now small{color:var(--muted)}
+.transport{display:grid;gap:4px;max-width:530px;width:100%;justify-self:center}
+.transport .buttons{justify-content:center;gap:11px}
+.big-play{background:var(--accent);color:var(--on-accent);width:36px;height:36px;border-radius:50%}
+.big-play:hover{background:var(--accent-hover);color:var(--on-accent)}
+.scrub{display:grid;grid-template-columns:32px minmax(0,1fr) 32px;align-items:center;gap:7px;color:var(--muted);font-size:10px;font-variant-numeric:tabular-nums}
+.scrub input{width:100%;height:5px;margin:0}
+.live-state{display:flex;justify-content:center;align-items:center;gap:7px;font-size:11px;color:var(--accent)}
+.player-extra{display:flex;justify-content:end;align-items:center;gap:3px}
+.player-extra input{width:64px;height:5px}
+.player-extra .icon.active{background:var(--active);color:var(--accent)}
+.queue{width:304px;flex:none;border-left:1px solid var(--line);background:var(--surface);overflow:auto;padding:16px 13px}
+.queue .section-head{margin:0 0 10px}
+.queue .section-head h2{font-size:17px}
+.queue-row,.tool-row{min-height:49px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:9px;padding:6px 5px}
+.queue-row .stack-text,.tool-row .stack-text{flex:1}
+.queue-row .cover{width:34px;height:34px}
+.queue-row>.now{flex:1}
+.queue-row.current{background:var(--active);border-radius:7px}
+.playing-panel{min-height:570px;display:grid;grid-template-columns:minmax(165px,.85fr) minmax(0,1.2fr);gap:37px;align-items:center;padding:28px 35px;background:linear-gradient(145deg,var(--active),var(--surface) 65%);border-radius:16px}
+.playing-art{width:min(100%,294px);margin:0 auto}
+.playing-art .cover{width:100%;aspect-ratio:1;border-radius:13px;box-shadow:var(--shadow)}
+.playing-art h1{font-family:var(--serif);font-size:31px;margin:16px 0 7px;overflow-wrap:anywhere}
+.playing-art .buttons{margin-top:13px}
+.lyrics{min-width:0;display:grid;gap:21px}
+.lyric-line{font-size:clamp(13px,2vw,21px);font-family:var(--serif);color:var(--muted)}
+.lyric-line.active{font-size:clamp(19px,3vw,31px);line-height:1.35;color:var(--ink);font-weight:700}
+.lyric-line small{font:12px var(--sans);display:block;margin-top:5px}
+.radio-playing .playing-art .station-logo{width:100%;height:auto;aspect-ratio:1;font-size:36px;border-radius:15px}
+.radio-playing .lyrics{font-family:var(--sans)}
+.overlay{border:1px solid var(--line);border-radius:15px;background:var(--surface);color:var(--ink);box-shadow:var(--shadow);width:min(535px,calc(100% - 32px));padding:0;max-height:calc(100dvh - 34px);overflow:auto}
+.overlay.wide{width:min(700px,calc(100% - 32px))}
+.overlay::backdrop{background:#18282278}
+.dialog-head{position:sticky;top:0;background:var(--surface);z-index:1;display:flex;align-items:center;justify-content:space-between;gap:9px;padding:14px 18px;border-bottom:1px solid var(--line)}
+.dialog-head h2{font-size:18px}
+.dialog-body{padding:16px 18px 18px}
+.dialog-body .tools-line{margin:0 0 12px}
+.dialog-body .tools-line .field{width:100%}
+.dialog-body>.buttons:last-child{justify-content:flex-end;margin-top:16px}
+.form-grid{display:grid;gap:11px}
+.form-grid label{display:grid;gap:5px;color:var(--muted);font-size:12px}
+.form-grid input,.form-grid select{width:100%;height:36px;padding:6px 9px;border:1px solid var(--line);background:var(--bg);border-radius:8px}
+.tool-row:first-child{border-top:1px solid var(--line)}
+.tool-row button{text-align:left}
+.eq{display:flex;align-items:end;justify-content:space-between;gap:7px;padding:12px 4px}
+.eq label{display:grid;justify-items:center;gap:7px;min-width:0;font-size:9px;color:var(--muted)}
+.eq input{writing-mode:vertical-lr;direction:rtl;width:13px;height:90px}
+.tool-list{max-height:330px;overflow:auto}
+.preview-index{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+.preview-index .btn{justify-content:flex-start;white-space:normal;text-align:left;min-height:40px}
+.index-block+.index-block{margin-top:17px}
+.index-block h3{margin-bottom:8px;color:var(--muted)}
+.toast{z-index:9;position:fixed;bottom:100px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:8px;max-width:90vw;padding:9px 13px;border-radius:11px;background:#19382d;color:#fff;font-size:12px;box-shadow:var(--shadow);pointer-events:none}
+.desktop-lyrics{position:fixed;z-index:5;left:50%;bottom:95px;transform:translateX(-50%);width:min(600px,calc(100% - 20px));text-align:center;background:#172a23dd;color:#e2f6dc;padding:11px 35px;border-radius:12px;box-shadow:var(--shadow)}
+.desktop-lyrics b{display:block;font-family:var(--serif);font-size:21px}
+.desktop-lyrics small{color:#d1e5d6}
+.desktop-lyrics .icon{position:absolute;right:4px;top:3px;color:#fff}
+.mini-stage{display:grid;place-items:center;min-height:56vh;background:var(--rail);border:1px solid var(--line);border-radius:13px;padding:18px}
+.mini-frame{width:min(460px,100%);border-radius:13px;background:var(--surface);border:1px solid var(--line);overflow:hidden;box-shadow:var(--shadow)}
+.mini-frame .mini-header{display:flex;align-items:center;justify-content:space-between;gap:8px;border-bottom:1px solid var(--line);padding:7px 11px;font-size:12px}
+.mini-frame .mini-content{padding:12px}
+.mini-frame .mini-content>.inline{justify-content:space-between;margin-bottom:9px}
+.mini-frame .mini-content .cover{width:44px;height:44px}
+.is-lite .hero,.is-lite .playing-panel,.is-lite .overlay,.is-lite .mini-frame,.is-lite .playing-art .cover{box-shadow:none}
+.is-lite .playing-panel{background:var(--surface)}
+@media(max-width:1180px){.queue{position:absolute;z-index:3;right:0;top:63px;bottom:85px;width:min(300px,90vw);box-shadow:var(--shadow)}
+.cards{grid-template-columns:repeat(4,minmax(0,1fr))}
+.song-grid{grid-template-columns:24px minmax(99px,2fr) minmax(76px,1fr) 44px 63px;gap:8px}
+.song-grid .album{display:none}
+}
+@media(max-width:1040px){.app{grid-template-columns:60px minmax(0,1fr)}
+.brand{justify-content:center;padding:0}
+.brand>span:last-child,.sidebar .nav-text,.sidebar .nav-count,.sidebar .side-heading,.sidebar .side-cta>span{display:none}
+.sidebar{padding:12px 7px}
+.nav-btn,.side-cta{justify-content:center;padding:0}
+.side-section+.side-section{margin-top:15px}
+.page{padding:21px 23px 27px}
+.queue{position:absolute;z-index:3;right:0;top:63px;bottom:85px;width:min(300px,90vw);box-shadow:var(--shadow)}
+.topbar{padding:0 20px}
+}
+@media(max-width:900px){.top-actions .quiet-label,.top-actions .compact-hide{display:none}
+.split{grid-template-columns:minmax(0,1fr)}
+.split>.filter-list{display:none}
+.narrow-select{display:inline-block;margin-bottom:8px}
+.playlist-head .cover{width:115px;height:115px}
+.radio-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+.player{padding-inline:13px;gap:9px}
+}
+@media(max-width:650px){.app{grid-template-columns:minmax(0,1fr);grid-template-rows:55px minmax(0,1fr) 67px}
+.brand{display:none}
+.topbar{grid-area:1/1;padding:0 9px;gap:5px}
+.global-search{height:32px;padding:0 8px}
+.global-search kbd,.top-actions .mobile-hide,.topbar .back-btn{display:none}
+.top-actions,.top-left{gap:3px}
+.hamburger{display:inline-flex!important}
+.sidebar{display:none;position:absolute;z-index:4;left:0;top:55px;bottom:67px;width:180px;box-shadow:var(--shadow)}
+.sidebar.open{display:flex}
+.sidebar.open .nav-text,.sidebar.open .side-heading,.sidebar.open .side-cta>span{display:block}
+.sidebar.open .nav-btn,.sidebar.open .side-cta{justify-content:start;padding-inline:9px}
+.work{grid-area:2/1}
+.page{padding:15px 12px 25px}
+.page-head{align-items:start;flex-direction:column;gap:9px;margin-bottom:13px}
+.page-head .buttons{justify-content:start}
+.hero{min-height:218px;border-radius:12px}
+.hero-copy{padding:15px}
+.hero h2{font-size:32px}
+.hero .hero-meta{display:none}
+.hero p{margin:6px 0 12px}
+.cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.card .cover{max-height:none}
+.section-head{margin-top:16px}
+h1{font-size:28px}
+h2{font-size:18px}
+.list-title .cover{width:43px;height:43px}
+.tabs{gap:10px}
+.tab{font-size:12px}
+.song-grid{grid-template-columns:18px minmax(0,1fr) 34px 58px;gap:4px;padding:0 5px}
+.song-grid .artist{display:none}
+.song-grid .song-main small{display:block}
+.song-grid .cover-xs{width:29px;height:29px}
+.song-grid .song-main{gap:5px}
+.song-grid .row-actions .icon{width:26px}
+.song-grid .time{font-size:10px}
+.radio-grid{gap:7px}
+.station-card{padding:7px;min-height:65px;gap:6px}
+.station-card .station-logo{width:31px;height:31px;font-size:10px}
+.station-card .icon{width:23px}
+.radio-row{grid-template-columns:minmax(0,1fr) 41px 55px;gap:5px;padding:7px}
+.radio-row>.station-type{display:none}
+.board-grid{gap:6px}
+.board-card{padding:6px;display:grid;gap:6px}
+.board-card .cover{width:35px;height:35px}
+.playlist-head .cover{width:78px;height:78px}
+.playlist-head{gap:10px;align-items:start}
+.playlist-head .buttons{flex-wrap:wrap}
+.playing-panel{padding:15px;min-height:0;gap:23px;grid-template-columns:1fr}
+.playing-art{width:min(73%,235px)}
+.lyrics{gap:12px}
+.download-row{padding:8px;grid-template-columns:minmax(80px,1fr) minmax(57px,1fr) 58px 32px;gap:5px}
+.download-row .cover{display:none}
+.download-row .icon{width:29px}
+.download-row .row-actions .icon:last-child{display:none}
+.player{grid-area:3/1;grid-template-columns:minmax(80px,1fr) auto auto;padding:6px 7px;gap:6px}
+.player .now .cover{width:32px;height:32px}
+.player .now{gap:5px}
+.player .now b{font-size:11px}
+.player .now small{font-size:9px}
+.player .transport{width:109px}
+.player .transport .buttons{gap:1px}
+.player .transport .buttons .mode,.player .transport .scrub,.player .player-extra input,.player .player-extra .hide-mobile{display:none}
+.player .player-extra .icon{width:26px}
+.player .big-play{height:32px;width:32px}
+.queue{top:55px;bottom:67px}
+.toast{bottom:76px}
+.desktop-lyrics{bottom:75px}
+.preview-index{grid-template-columns:1fr 1fr}
+.eq{gap:3px}
+.eq label{font-size:8px}
+}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important}
+}
+.global-search{position:relative}
+.suggestions{position:absolute;z-index:7;left:0;top:calc(100% + 6px);width:max(100%,232px);max-width:min(360px,80vw);padding:7px;background:var(--surface);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow)}
+.suggestions h3{color:var(--quiet);font-size:11px;margin:3px 7px 5px}
+.suggestions button{display:flex;align-items:center;gap:8px;text-align:left;width:100%;padding:7px;border-radius:6px;min-width:0}
+.suggestions button:hover,.suggestions button:focus-visible{background:var(--soft)}
+.suggestions button small{margin-left:auto;flex:none}
+.tray-stage{background:var(--rail);padding:13px;border-radius:10px}
+.tray-stage button{justify-content:flex-start}
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <a class="brand" href="#discover" aria-label="LX Music 首页"><span class="logo" id="brand-icon"></span><span>LX Music</span></a>
+  <header class="topbar">
+    <div class="top-left">
+      <button class="icon hamburger" data-action="nav" aria-label="打开导航" id="hamburger"></button>
+      <button class="icon back-btn" data-action="back" aria-label="返回上页" id="back"></button>
+      <form class="global-search" id="global-form" role="search"><span id="search-icon"></span><input id="global-search" type="search" aria-label="搜索音乐" placeholder="搜索歌曲、歌手或歌单" autocomplete="off"><kbd>Ctrl F</kbd><div id="suggestions" class="suggestions" hidden></div></form>
+    </div>
+    <div class="top-actions" id="top-actions"></div>
+  </header>
+  <nav class="sidebar" id="navigation" aria-label="主导航"></nav>
+  <div class="work"><main class="viewport" id="viewport"><div class="page" id="page"></div></main><aside class="queue" id="queue" aria-label="播放队列" hidden></aside></div>
+  <footer class="player" id="player" aria-label="播放栏"></footer>
+</div>
+<dialog class="overlay" id="dialog" aria-labelledby="dialog-title"></dialog>
+<div class="toast" id="toast" role="status" hidden></div>
+<div class="desktop-lyrics" id="desktop-lyrics" hidden></div>
+<script id="art-data" type="application/json">{"hero": "data:image/webp;base64,UklGRlogAABXRUJQVlA4IE4gAABQFAGdASpMBKkBPl0uk0ejpSilIbLpARALiWluUMVeD9jE//16r7D3lUmDjnOTx1kcPGJqIETT9o3fqyi7w5Mysv3DNXKW//R6Nf7HFxcJ//6FMA/8NmNLipI/Cv/J6v/XXRH5v0Xc7f0niZs5QEO81yvjVZSjDt8w/P/4Av4JvAH63AF/Sw5auaOSk4eyKrzb+1Az9UE9lSQ9p+g5hMvg5d/dnsulhtqLSq82/HAZos/D5xxKAWFohRI4vA0Jv6TT3dPsmCLdKKcmwGKDPS1he2rRaerKCgBl4p7XHT9AEVhvI5mHwOWBL7ag+XLjdoLfKWpvaBLfMzXibZjO8wM8SAcNMZIJ7BwX8Ah5RxRUDrKjcBCUhm12xo5G9yzyiXm65DLZ9JqDOuqRMKXPhhPf/eMtdB/NzgqH3eWFa1UOCMnA9xjVGeMsI9dlAdTM+lhrUYuOCoox2OBpdVRU+XslQA2pHdYwJFjs4wZESCDckjP8G0nQkR8VAWq1zLjL1L0TE0ikN9H7Sq+A8UQvZylVqvi6XizrH02h+mIC6w0qt/ilsUmfoHRDAkGKfx2LyO04c8FWwN59n4TyR6B4j4uUFFesgKZugWnqGxpdinQPRChcvwxlI19wmI3WiHI1aVw8nYb+W/GisPfEyBflSEhCls42RF+a/X5K44W1gQsSxiY5aQoZqIrJtDMC3UA5I5SJuvs8M6WEP/kaQcJdZreU3WyERBPTmc6jU6VdUBas+RBK6uzsGcN7D+wCW6uCEgP+HxPRUmYjl5fp4wB5ZVMtOo+34gJdLoAuHqSnM82jh47UenVHJFBaBjEeFuqSOmJtP8i1N1suHgdEJLJBbgXmj4fnZwrUgQjkl6lz+MOdzTJ3USC8lt3xZ99ZEOkqlNJwR4rzZWmXQnAdZkwXQZEG3t0LC0mdou2GB6A1idMhI1T6eQ363r8zFW2Xm0PgWeNGQgp1M/MK+LtSQI8qtY2pIrDn+jRQe7C+3112Q5p4aTg/7G+Y3fz99PfvN0Ox4efuGDpJQS18rUAdpiyKG56rp0HqeyIjlUAHWCMDkoVBHSWczXFewHRCqyC5mAOFUS/enjB9GpB0YUT2uVRp/p+RXJfoLphHlhgkOtgs+TdbT4qEZ/QYaIy7WViXLpD76DvG8zjVa4VAzdoj7YQSleLhSn+98XZzbJPnC+eWn0HwTl1V3bjS4RHrrcd7YXBMV9uU3TJDQllHFChAt5qfIT21d7h3hUrdEgAMmfRxS4Z06TK1+FRK/kCjTfm8TuqqflNU0zJ3b9WS7d8B+/Eg9Qrnw/PzDYqf8HOYInVBcytT7IHtKEsRygDsvmccoXZCpeBGQQMMNuy2c6rFFTN15CKjP5YNjjfUDv52Q2v9usWJ0dBl80Bctv56es54nObBeqjPagBc1/m16DIVUB3+lFm8GPQJNOnqgBlP3vMa8nzbshDH+WxtQUEay9QJpF3zaCOvJzC6SnVYCcQw+et6QDbgMeK/JVtIyAFensokXfFSEzIoIczfKl/fP+qa8k6yg67xug7ijsdhj0uYi2lVcSQ+h1GJBwRVG3mTtrlBdqPeHVLqZA1KwQrDc0kDo2h5RJuqxRkmmp2JpD8CMY0UmL74W1HTvWhwUyMbhWsSVhq5fKrvu3LC3wrEbzOYwz8yZMcJqc4Vvvu64t2gUmgAR8AGA9J6HiCUdp/vfSHvXkYW01zY0+veDkKyo/0dC+WmBqzaeMfIeoLnhZpOfghI0BWa4DKl1hFblV6DID6k8VG2MyFFTLSWLri/BYTEeeYrcNgq0nqRjGTnqUlT/Hx8E+dpPJgLT7PGLe+9bo06wgcJgzmEROBdZ9S8thCF2IRvUwwiSTu6QjJPtW039Q08P8b9WGysfzcINaVTyKvAfixlidy5UvMEOhE+uqUAUeVr9VcE8dWPqRYumhLlIvZBF8kcLZCxmC+pgP9ptkvo49GpE++oPBvWNez1IUOfDj7q9If18bQThOKxwboQMNzAZGFfTDNZAFOZOC/68MomUggm4wyHDdmkSHyS7lF0QI4h30G7XYkLPejj6M8qhrLb/S1n+whVn3Mr8B5+4jEefmNO45qZHbfMStgcLE1Ui29gcYXg5BG6uTLSwWvEYPCrLgvoaz/7KTJrmCNOLUbtNSpi8pZmiJiJjJXcglz4VnPxpcILTh8vAoeV7gs+jU3rP3MjS8EBlcLVdRcmpmpWfsoncIsQNhbIh61C591FryZff44yg/kkVlS2RcztUjimIzLAciR+eXoFnbYrV4hhOv7em5xguZR+KWSNgDCUMsAkEWeeJZV0P7vgd3YLNfV+0fviP5pWSqIOKinVmns7G4d8Tr1pyPtNHGf71xdPl3VHljn53OzLt4MdkB6C/EMlfo2vNKpkDw8NzIHGivr8c5ySD8lbuXYL8+pz3CoP6QRiWOy/0nc4TgcbxhmT+kM7fRI21TvT+xvB/7XUDFZyLEsz0X4P6WU6oHNZ6HsKj/G1wHrXdeUBqGMVLQCBFxefdxnNTgaynE67OWtFUX6DSV9Hxo3PvxtoKq/SyfsxWGuB2foZKBffmeGI3RKdnoOaHNFgg9ZXYJi3kpAOmKk+7Uqt1ZjT1RucW4qv3LEDtdHBwEGsxCnvo6bq41qEKFr8XL5op+eSp+lJxUaiqO29OtLHbAH0An5rgED9ZUz4gI83VVrX1uq+isC2D925nRKBby28G8gJHAlb+iUzOj0WfkbDyTRGJUQA1TvTw7n7mdbqj1B55L5YGtktCfk82/miw3HicEVT9KodlGxk7aI5Rr63UxFKxqheZBkPOMYqUaUz4Mx3qhllwIytTc2zstEjb+Ua23i+s+BrgxrwU/8nyf282Rwj2/PD4G5aIIDaLUO+N+4/C9v7FCGELDaMoJ4t9jmE+Yfj5HRHKpeb3deOTRiTykgp8f9wnPza7r94i2UITOVCHcfUBiKXqGqPcAD+7LKO71Kv+5fjt//Bvp75wD1i9THJ/WaXTsC8eswTy6UH0EL6MvpEIIBQxFIlp064AXrIarIOkn3j67JXNRRnMJiGqOi7DcpEgU0xf4oVnUpUEQb537g0DVoJwgOr+mslgUymxU33xwj3dwDE2g7yDiIjp4btQSEZkXdrQnVhuVePOTcbQQyNFhGxi8rgC5vGzodcoDGi3urqt2DzVwgrhZquZ8YowhYX8ZfA8kOdPPBF8fubpQf/2tH7ouuSDMOepe+oEJtPumW8orucAgI9oW2RuMWqXIjDRi3iBE4xogi+o17af6zpXJ2U6d1H9bNYRyop6dFCIfCXDw0qYH20ZUHUfaB+dkaUUbTYjn597A8mkZ1KguJeVUVHwQdMIi/2syPO8P5fHjK2VsBra+5D0h4T7EAXC/b55N0W4rnm0W91dVjld/XzjiDJn5MwIB3AAu7fnnHZf95iwlfHvgxwTtrUPlVX48SsKAQ3um/ZpeAfl4TL58ntr4c/1Bmz8v2gfuJH7GcXaYfekiBK4n8vYeQ309zYKh/cK7bR/v59XMM7l0M1HjZ3jCDtf0M1o3vZN4Nyslt2wAUfC3UHkJgpu3k7RGuZaepu0UeskVDawBQrVetH6Aee5LsjedUzO/Zp6oMoXjZPYM1c+O/R637H7/morDAY+2KX1zY1Vhe1fcDfaNwE1XmalKM8XHJ6NM3eRfFXp8klt+uozCXnWCzfuKy7I/t9ns6s73YcmaUy/fidMMjBHyuNzh95rY88PX/mXy65PXaBn7+MVqm6amkbbH4ABwHV6hjIaKfxfP2IMZ0yIVTN0hHTOVEw21ZpH7FAU31JZSwOCGBPx2xQez65QsL2vxBo/7HwMR3vK+iCtC/ejoGQUZAcLuALakg6TqmPeI9uLBZFlwPttD6ggdDxG11m0SAiRefqWY1Y/W8xbfYASrYKBpvyLMfVMYNxwAllQyWLN41e1z1swKKsdMiTNNvRlrsj0JtHFNoJUjQ+oBR1dTFFDVEcUXbFfK3mb1Y5ruLK/OFJx3rn+Ty/FXP6VZvuwt1fRjBST9po/Nc91PNBZ4KlKPKU/STlJGtwvCxTUgyhQQ5LoJjohhqlky8sDv2lDppmdX7se85PKB1weQ7NC8xpQvNyf3F95n8vPSN8Xdf0RBiXJrQKnuAg0/KXWhqW52GM8qzkh511Ls5BJvN6Q4UsDVwj7HRdz8EDVaBoiSYMto2Otb1qQz/xKqOAStCG+kgDJmBQOarTqKhgv3USD4R5hbL8u5Y7iP4cm0Qzc2Ru5LOg+yAqNZsna5AeEOGjAdDrJ5cBqJgFlDLE8hDl4ZT8K42WkWIGzBo8UEYimI/vbFATIQ2SgR7mHUv6k1fE6zlu/2n7nogXusdzZo1RElr4/rwcCzo4eBlw1mL+nX2gbSpKV4he7R1IqMiKWCtAg1LRGcIpxaXWqFS8dE3jfDV9kIanD7tXjv6K2AL/EbwR/ikXrgyunoGfD4tKPDR5sH1w4gOHgzH6m2/vcfHf+gZmAz7ouIiouPEP82ClBd+Ty9PT8gD67WjSoDBZuU4onUnSLm1CSK+6RO4Zj5lTnKrja66f9XHAAA7JyExBQFjvzWUgbUQbXV5/LayCs3L6wOygNStndJpRvKVrernrA53QKxAD2gA65ZhdjpdDKlJ4CMbpFPoWWeZQgMtTwZTgG25LoUG1nxjjsOrt1GB5BhnTDG1dD5ZAXw+WrenrrCdhPttdpdrTUAq90aAl27zCKQpit2cqMDVxWn9Sw6algO1X/aK7GJ7zklEcbEg1JWdlv4OBLyAfumdLFexhlgQ8h1Jbh8FtkwKhAxn6kjWtYQt+KvnlViLdnXo6FAUSpcLWFshQHOUaMBCQOmm77qzWZ0Ity8KCigeQYZOCFMdbZNY5Ppe4xJ7dBsq5fDNhVWsOAR106CrcG6tM/NXx+Xe/I+gPsCfEP9wAnJA6FMgX6/vZFWnVDOKfHj1VgQOoDmjFUADpKEyNdJLnG44+LJbUm6p2I/4IY858BJkBIqe/Jynx31EQQKjtHNEBlkpjqT/tsbyMYjOhuTvl3fKbJL1k3F+/I4uUzmEgckUR3AAIU1+uLEuBWyt7/3lu/mw83kIKBJo1A9uewWOsk/nRkpgI8IJPD5n7okAZARwGAVwhmcjuZbu81d1kg5+mSntl2G50m+zV52p/9mT7aHJrrPus/tF92f1YDqBVmdIo4MIkgZqVC5zFgWC2R72OwIYS3jxSrZzKryBa9GxS0g9n+pvyZjU8EOcxOFEEN50E42Jmvwj6tGKkfeJ0WOl0KFZ/xr8LfEKEsdsTYck5w2Vxf2GCSMJZTGakkczJk8tCpd3j+mgKFDS+vsM1aplPOCfznz+Alg5a2OyyOHmovtFlFSfScz6ezaflISXwrAZ/MO9834cqHqrZm6xmurMoqOMroppzCKVMVXoV5QfBGNhNxbXeyOnVQHQsPt+8OIAV4XY9ovtAYIfJldHvZZqnp5OepaX3uZKcZrw50m16DEFEvgtccCDai52HKf5MKWRh14juWY8mAh3zmtO7kzCV2RS6iB2MhCrJ2/8o59inP/diNcRVVn//CbD9jpjf6fP6ynAC7jLPyyKWFmeTt1xIA1dUb/8gm0Z378OQ5OCOgHpIaFZkVz/jdBQoqnOMRj2yS60WEpoGRx0T49Mpc1yKk3zs85gzffqvePlYMX5lqNmVkHxZlVUoMuK3gP8msS9YnNKE/UAFSMNSvaFeh879kGQp4Vd6zBKRPEnIaoWQOWyffBVfyt4LM/+BkplSIl830UwHiY9oOYwbN2JJv+itYnHrwbM7Dk48eNb2f5JLajxK32IMSNtqA2T45Qgvj7DTgYUbo4zuC/g01b19gRW0e6vcA8Qp/jeT67tq13uZX4pCu/8VPQiRGO89UOCJwjsolaOkCXAbEgou/AD0AGhsTUOxElY3nZde/jpZjUy+d1AkLKjuQ6K9j0E7qddFk7aBnZuPEHqyjzs5Y8vNa5XlYXfAjfMuzAdpjho5om2PJK53mqHYorhez7mBWRDmLlV9s3jt/ef/1ZWluhfWBqfNoxSOKul2ZDyjpLk+qJj3UBbd5hJSAJWV9ZLl/ZgDrKDyn9wfwZZNDmAbmzNbPNkY2HgD6BuCfmJk8UIAj6YKK8NYY4aIEz1LsD2CaQOdOr0a3WUMAixKANMc7CXPaLVjAT3M8CBfkKM2ohRCp95gmge96X9It9C0yIapPmabxNrkOVssuDMoO/myioxj1lBZ0YxmWBfM9hdabH/q7MSQUdT8QkqQYhVRqYBraqWc5AtQE7C436Ala1uDsIM4Ia+NodJUcD+xpdVlGfUw0Fx7iOdxzvW8pSZ20wsv0+Y9ADdFPy3QzQafacbn6M66P8IeDaw9HsQnQqyS95aztwDJmwuU5+nZPll4yq7kJzwly6OBTqdzrkXHutqy8TcZniTSm1iZAH4OMusAH4D/S1lEcKZSWj9Fk6mXLmQb+Zqs5oQ2NZQcVh5XFy3XriCMIEKsGLHftG4N2lEVTCDJ9TrjTe15+5JRvX29yTxwL9Cp8PiRc3Q9qgBlPpZApyyJcRZpmW8tiJfXzW5ZgZhKEFDMek40f+jiXe+uqh1pFhAhcQ2+RNKkZsKTJGtn3kpehwAqH46tn5xlgjdOKOHKxu85q0nPV40XVc6KL0v3Zarl79URmAhk1Kw0JjndscqO+Kvg8cVHYwwbnRvk5l4OnE8ODQ98/9z0DQL3vx1B/0Ra4amBIZBzc3/wxvdEr/8H30zRuB41Z9PP1PQeJdE2GfDX2shvwd1joLgBNjSfKzESrYL4vlKrWPmEjVa+WBELf44pdjBULfzpp1/Wm5De/KwUba223fvlmw/Nc0i+C9q7HLsARbWssmUvM4x9/qX0fe2OOB3B1wv9CANkd0jTrANbW17tk+1H7hef3HhpEq0wGiazD5+X3G0W7NOzdFCTFM/LsircCzd2IYDSQz52VEWrQjEJ7SV8qVuQk0TfqNQUEX+0g07at5/CligO6DzpX8DyLT2A6k6VxhRBDagwHSvoVQQy7YlP2zj610mHSRnVXsGR7KdEHaRPpadCUO5VCKQWxgm/yn+UkitoLe0WKpWCjIx3MTV3aIpWJ43OhCrC00tg0IC2DYAcxDJKKoKkzvt8YArIV8U7OXSUUYL4671McsoMf5rhfcNBbSZS+RtIGjGKuUheJmAxnNk4v/05fnxMDh3B9i2BxkIzspN8fS3af0rK7sNgi/bYBv0DnNPOIa1Eh6KmCXovIRjj8kbY5RAvzVwvoZSvP3ejvBUmyXeN4EWYPMptRX6LNvFbyp1Ab8E6OYhoC8hZNG95AykODgU9p0Bwy6gG6e4UO5h63FYMTm9jIAE+ZLMNrwA+sP1Nivq1icGSx71OgK6zH8r/mJSgetyOkSWNuwy8EluFjAUTz5NSy2toogOJ5xjmHl9ut6Obc6yFnldXzzDND8YG7pQ9m+9YO88w3rggyzlGeeoiz6FXHr9xKwe6ebO7y+N/tzINlDbjV1wZvpmp14y9ZmSSieBOQF4YFNko3BtOsZ2jOpmr2HX/OHIlb+XX6XhngzVNU3Wd8FrAgdrmrrbFZxlrVAumhXPuKa6s30mY+s0SL8vMeYsTgSUbnLV7K7cB86RpF/l9rwUll1qupuF8euuA14UZIoBnGFfBMM0xfkmsxhNWVh+Pwz4JwQhIiJQKq3Ga0oQE09w6JlpuAzMOlxKqWzdgVqrGkhOLW9h6tVL/mgYINIXEXikANiqmBjQfP4BdaucjLjRMz5j3Yd8arNVWHH8TClidQCA6eq5++cPFNZQxCSbRyc1/TAmt3mKrt0aFr1dZShnugHGS4eXKtYrcEUmfBC32OXnUim+zTsROFM09TYD2JeAvsaF5fRWoKoKHewpOKSglQMmIABycNsYL6BVsps6o8vSnAARTMTO7VlpWSerI9XdRxCKb2s//oRgch4lODrqzbmbnnnMqb7ixUzXhc0GRSytBcgM7iMTRZBz67vZAmcj/I1NA9Q446YuYdTFi8axDRwpw/0i6BKqbATJ8PYF9fk9SqNwTdf/tGLhWHDd5o0jJzwNxpbJgDt5pwKu5K82aD7VdQA0+q3Dj9kc/nR3VIdsF+TLHWlt2qOtAP5tWzGwPm6m3IMr5z3svFAAh1vW/PCnkODa3m+wJSwF+QS78sqfrN3N/wR/2z1NuYeKv0gmBmG4rO97E0Kd71z9r6ekdW+910mYWEsjYBCBOGeSYSubjxW4iCeWrPXKmJOpZYMVSstPSrnLZdC/sEAF0NJbr9ypb1Nqn+2TFJm0lK4/Dt3ZWZjOYdAj7hn7jaEwNVDfCmB7nfHGjkfOHLx7I4pAI98DLL9iauo0p3ojQdmnkm9jFcosaFZd+77RdVVEDIkZBJM5NN8D3AMtdoZLOEnxzpTFyJeBJSH4Bq8AAO5QcNGmUGNu1B8yYR4oJ6YEgsDAYo3wcnlbsXt4K7VFmHh/PYsCPEW8AnPYPSM+9J2zNnhvq0v6pjz3D3RY5Lc+Mzj/65DvXnAh1mFIqimIgbZHX8PkOT6gtMlcKsrcQBzzOXYpv5HtnKoDvpXKOvPthezKH6H1MdYle73BAz+rUBTy6pSUwzGefVZT55phKkTo2S7IEraGzaKMBMjlByrGWyUpOf8s5g5tPLrKm+eohzcFumaqz5vxA7v+n6lfpQtrmF/9txvuuThkwE0giGiE9Z1X0ylh78UnAv7lMvBFSH0KxzwPjiwpojpsUPmoeBrT6mmi3onFmkVwhanCbgaJYG3VinNhukaVMLoRLw9aYPCOYmlu93ZAONrai2wh2Tnq3bNgz7uumMxElX1l91hk82Uw73wbI9x7UqUOhGXNE1768U/T5Mfq7myxfszdFx8h2gPXWf6CrGp1UQnD8R7FLRyLBOg3Q+N3S8mTBp+ZmeV3Crqs2+tFM4gCxqulXAAoDsDk0wZwGVkgAADE4xgcqQ3l9Hrp3GWtLNChsu2dPzNfWGNn/WHA27e0KljlUxiTIlSWQJExE0mDMSdD3lVBim8aRSjym5s0akoKWFG5EX7XvFCnI5cceOPHHiHiSMQ9VI8W6Wg342sUBSL96fAE3g/q14GgU8RFGvPIIO14DeIQoARcxDRl8AIHJY+7lBtOrv/pbIOk+okcprtxf7ywSbEFDy3HRFUzjPo0q4aIruBiQKkuQHllt4K/C71nPJ+c43yAfkg+EeRv/4Lska/AkZsn+RNmS667gTVEoJYaeiNWdaDipRv5Eur3ruv/Xwv5/v38vt2DxaZNmTz+CmfJv9rSXFSoWbIIMCLzn05uMer45qZJfgcHEGhrC/s4eyn7oal6+0rWUzV77XmUcGE/vWdPcBKEEzSyBdlLW5FM1ne+I29BKqfbWR68W0VWPuD9ZKrx4ZQLjQdZVkyYDLE772MU0XLT0ny5qgxIQD5o2wVaWgA2v50BDFz69NRxKeTNh1XRTmsQ0D2omWkslairu2aKzfhurfycr5m/nET2wWw7fxB+QXW3gWr2P4gHzeJLnDRWQQGhhUAADwaQ/6vjsi0hMzf+hd04h22AyycgetB5BnnlqmUoi61zW1T0pAikUmM6DJIadohX8OcAItllWbVAr57xlPhcSuwcEUNLl5k0srVZnz5kVYjOKoJ4HVPEVGPBTH7VYBFkms1H+CaGgOErA0VSOQjsdn682e5n+XZRppOexeGyqymcfeChFd3nuem5C6pz+qak74AtPXudcIi+cP+g+0Oux1XC9nDpZUuaFsCdP9NUahCE/pLUU4GD5C3yS2utVUzjgHtWEUC7uwt6wybX6FzlE9pz/B9rPWBQ3IAlQesxMy5LVwXTy5XS2bajr77dt6H2r7w0MlE6JRM8hi6AygspE6KiSHy6I9vACK4UEqIqMLpHA4rbisBvVzD/Xp/R2myIMOjvhaPFYq+yCDbc6rGoFBYv4N51+Vst5RRf3QGppLu1zNTz7I5DxrMrjh+z1tAaZ+ijPQzimtDPa9w98DDhj5mRO+WUifcbm55Nl4UkiCX0qS+z1TovIT17YPMahGO2hKulCZJ18L+gDHN56uQT2PbRbGUUodfwLeqkze4gA6mIS8Q/w5FJxbuUUi0BDZeuawYdsTH721XmbvNkQzY3EinCS/czguI864wxONGMtNQPnmKht/+CAspQf4e/jfGjEH/21/QO2RErnD2I/M57Li0WT5hyybrrcRE8KIA+1pw/IG74WcMWV9A0EJaZGHpjN6nt6fk0xSfyYlOd3p/C14wINvyHNscZqXlFxqxpPoUdTzxiUiVOjWrEgrhzjFUR3gszQY4xJqV3JNoIP34rPqlYxeOpAKrGKNIh96CbQbzSCXrx/BeI/nOMram0qnl7WAxeDvFCVWi/3ZlDnIuJoS+5WyB0e1QPpWKCQIQuS5AMh3vaGRW4AHhUqjO5Gd7hyD03Ztk+vSTGsq6uFW2HfoplU7DOtPXnE3nFBbu5pChJxLMi71NmzsB8seNaO/fcQHVInu8W0o8lupqaE1yKqG2USaCa4XkhNt3iCb759t+02jr0B4/nATUz2/CO7Dm4ag09ZyLUgObtGOeHEWU3o7MR1In8qNTbczZhdb6tgwWhaxvPdwqjl9QhH3659FlZfdynDJkNaurgjafKfJj/FOzgKduqa2ts+HgfNdAR3xrKHLFTT3xj2KB6wiykWYJWzebjBmS8l6nlNXofFGjczHQZLj1WFCFCJNNbVm2vCira7ifQ1z8QWiHjY1JS2XGvg7bslLqzYZiHJiqYNZzAxKuwxYnslSIF4flXoMbaan2TtMHUAYOHNzlJSCyctWoJ+Wn3JcPrtXFpkM+Z7TbTE3caf1ZrEnlIhHvd9IqtPEs6RDUf7EKa8HfYgk+wQBsep75A6ef+YedEqWUm8yRXGRZ2kif6XhwWMlcb7amSTAssdGyiXIGRRW89jdTMr+ZL6DQ7xFuNg/HMVktcjmp93YDcEjckopbOU58RNNZ5/EjnrLe9d/BnkcaG6U3lXorNpJ0qrb147IxQxW378l2a8RAXcH45UMv8ube9+VQSJP0237wAAAA==", "dusk": "data:image/webp;base64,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", "moss": "data:image/webp;base64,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", "tide": "data:image/webp;base64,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", "ember": "data:image/webp;base64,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", "haze": "data:image/webp;base64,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", "grain": "data:image/webp;base64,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"}</script>
+<script>
+(() => {
+'use strict';
+const $ = (selector, root = document) => root.querySelector(selector);
+const icons = {
+  logo:'<path d="M3 13v-2m4 6V7m5 13V4m5 13V7m4 6v-2"/>', search:'<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>',
+  back:'<path d="m14 6-6 6 6 6"/>', next:'<path d="m10 6 6 6-6 6"/>', menu:'<path d="M4 6h16M4 12h16M4 18h16"/>',
+  grid:'<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/>',
+  chart:'<path d="M4 20h16M6 16v-5m6 5V5m6 11V8"/>', radio:'<circle cx="12" cy="12" r="1.6"/><path d="M8.4 8.5a5 5 0 0 0 0 7m7.2-7a5 5 0 0 1 0 7M5.5 5.5a9.2 9.2 0 0 0 0 13m13-13a9.2 9.2 0 0 1 0 13"/>',
+  heart:'<path d="M20.4 8.6c0 3.7-4 6.7-8.4 10.1-4.4-3.4-8.4-6.4-8.4-10.1a4.4 4.4 0 0 1 8.4-1.8 4.4 4.4 0 0 1 8.4 1.8Z"/>',
+  heartfill:'<path fill="currentColor" d="M20.4 8.6c0 3.7-4 6.7-8.4 10.1-4.4-3.4-8.4-6.4-8.4-10.1a4.4 4.4 0 0 1 8.4-1.8 4.4 4.4 0 0 1 8.4 1.8Z"/>',
+  download:'<path d="M12 4v11m-4-4 4 4 4-4M5 17v3h14v-3"/>', settings:'<circle cx="12" cy="12" r="3"/><path d="M9 4h6l.6 2.3 2 .9 2.1-.8 2 3.5-1.6 1.7v2l1.6 1.7-2 3.5-2.1-.8-2 .9-.6 2.1H9l-.6-2.1-2-.9-2.1.8-2-3.5 1.6-1.7v-2L2.3 9.9l2-3.5 2.1.8 2-.9L9 4Z"/>',
+  folder:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+  sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M19 5l-1.4 1.4M6.4 17.6 5 19"/>',
+  moon:'<path d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"/>', mini:'<rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="12" width="6" height="4" rx=".5"/>',
+  command:'<path d="M8 17a3 3 0 1 1-3-3h14a3 3 0 1 1-3 3V7a3 3 0 1 1 3 3H5a3 3 0 1 1 3-3Z"/>', more:'<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+  play:'<path fill="currentColor" d="m9 5 11 7-11 7Z"/>', pause:'<path d="M9 5v14m6-14v14" stroke-width="3"/>', stop:'<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>',
+  prev:'<path d="M5 5v14m14-13-9 6 9 6Z" fill="currentColor"/>', skip:'<path d="M19 5v14M5 6l9 6-9 6Z" fill="currentColor"/>', repeat:'<path d="m17 3 4 4-4 4m4-4H7a4 4 0 0 0-4 4m4 10-4-4 4-4m-4 4h14a4 4 0 0 0 4-4"/>',
+  shuffle:'<path d="M3 6h3c5 0 7 12 12 12h3m-3-3 3 3-3 3M3 18h3c5 0 7-12 12-12h3m-3-3 3 3-3 3"/>',
+  volume:'<path d="M3 9h4l4-4v14l-4-4H3zM15 9a4 4 0 0 1 0 6m2-9a8 8 0 0 1 0 12"/>', mute:'<path d="M3 9h4l4-4v14l-4-4H3zM16 10l4 4m0-4-4 4"/>',
+  queue:'<path d="M4 6h16M4 11h16M4 16h8m4-1 4 2-4 2Z"/>', lyrics:'<path d="M4 5h16v11H9l-5 3V5Zm4 4h8m-8 3h5"/>', plus:'<path d="M12 5v14M5 12h14"/>', x:'<path d="m6 6 12 12M18 6 6 18"/>',
+  check:'<path d="m5 12 4 4 10-10"/>', arrow:'<path d="M4 12h15m-6-6 6 6-6 6"/>', spark:'<path d="M12 2c0 6 4 10 10 10-6 0-10 4-10 10 0-6-4-10-10-10 6 0 10-4 10-10Z"/>',
+  user:'<circle cx="12" cy="8" r="3.5"/><path d="M5 20v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2"/>',
+  clock:'<circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/>', sync:'<path d="M20 8a8 8 0 0 0-14-2L3 9m0-5v5h5m-4 7a8 8 0 0 0 14 2l3-3m0 5v-5h-5"/>',
+  filter:'<path d="M4 6h16m-13 6h10m-7 6h4"/>', chevron:'<path d="m6 9 6 6 6-6"/>', music:'<path d="M9 18V6l11-2v12M9 8l11-2"/><ellipse cx="6.5" cy="18" rx="2.5" ry="1.8"/><ellipse cx="17.5" cy="16" rx="2.5" ry="1.8"/>',
+  sliders:'<path d="M5 4v16m7-16v16m7-16v16M3 10h4m3 4h4m3-6h4"/>', link:'<path d="m10 14 4-4m-7 7-2 2a3 3 0 0 1-4-4l5-5a3 3 0 0 1 4 0m4 4a3 3 0 0 0 4 0l5-5a3 3 0 0 0-4-4l-2 2" transform="translate(1 0) scale(.92)"/>', info:'<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5m0-8v.1"/>'
+};
+function icon(name) { return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || icons.info}</svg>`; }
+function safe(value) { return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function iconButton(symbol, label, action, extra = '') {
+  return `<button class="icon" type="button" data-action="${action}" aria-label="${safe(label)}" title="${safe(label)}" ${extra}>${icon(symbol)}</button>`;
+}
+function button(label, action, symbol = '', type = '', attrs = '') {
+  return `<button class="btn ${type ? 'btn-' + type : ''}" type="button" data-action="${action}" ${attrs}>${symbol ? icon(symbol) : ''}${safe(label)}</button>`;
+}
+function pill(label, action, selected = false, attrs = '') {
+  return `<button class="pill${selected ? ' active' : ''}" type="button" data-action="${action}" aria-pressed="${selected}" ${attrs}>${safe(label)}</button>`;
+}
+function field(label, id, value = '') {
+  return `<label class="field">${icon('search')}<input type="search" class="search-input" id="${id}" placeholder="${safe(label)}" aria-label="${safe(label)}" value="${safe(value)}"></label>`;
+}
+function select(label, values, current, attrs = '') {
+  return `<select class="select" aria-label="${safe(label)}" ${attrs}>${values.map(([key, text]) => `<option value="${safe(key)}" ${key === current ? 'selected' : ''}>${safe(text)}</option>`).join('')}</select>`;
+}
+function heading(title, description = '', actions = '', kicker = '') {
+  return `<header class="page-head"><div>${kicker ? `<div class="kicker">${kicker}</div>` : ''}<h1>${title}</h1>${description ? `<p class="muted">${description}</p>` : ''}</div>${actions ? `<div class="buttons">${actions}</div>` : ''}</header>`;
+}
+function section(title, actions = '') { return `<div class="section-head"><h2>${title}</h2>${actions}</div>`; }
+function empty(title, hint, symbol = 'music', action = '') {
+  return `<div class="empty">${icon(symbol)}<h3>${title}</h3><p>${hint}</p>${action}</div>`;
+}
+const artwork = JSON.parse($('#art-data').textContent);
+function cover(key, size = '') { return `<img class="cover ${size}" src="${artwork[key] || artwork.moss}" alt="">`; }
+const playlists = [
+  ['雾里有回声', '氛围电子 · 适合专心工作', 'hero'],
+  ['海边的旧磁带', '独立流行 · 18 首', 'dusk'],
+  ['森林慢行', '原声与器乐 · 24 首', 'moss'],
+  ['午夜蓝调', '爵士 · 16 首', 'tide'],
+  ['落日放映室', '电影配乐 · 22 首', 'ember'],
+  ['凌晨的电波', '氛围电子 · 28 首', 'haze'],
+  ['唱片店的星期天', '民谣 · 19 首', 'grain'],
+];
+const songs = [
+  ['雾岛来信','林间电台','雾里有回声','4:28','dusk'],
+  ['一站之前','余温岛','晚风班车','3:46','moss'],
+  ['海水退去以后','蓝色河流','潮声笔记','4:37','tide'],
+  ['背光的窗','岚与岛','城市边缘','3:59','ember'],
+  ['凌晨四点的云','漫游社','深夜信号','5:12','haze'],
+  ['去往北方的车','方街','纸上旅程','3:32','grain'],
+  ['北岸灯塔','蓝色河流','潮声笔记','4:08','tide'],
+  ['晴雨之间','林间电台','雾里有回声','3:39','moss'],
+];
+const stations = [
+  ['KEXP','独立音乐 · 西雅图','国外','美国','独立音乐','#eadfc9','#654627'],
+  ['BBC Radio 6 Music','另类音乐 · 英国','国外','英国','独立音乐','#e0e7f1','#344e73'],
+  ['SomaFM · Groove Salad','氛围电子 · 美国','国外','美国','电子','#e9e0f0','#645077'],
+  ['四川交通广播','交通路况 · 成都','国内','四川','资讯','#dfebf4','#305e79'],
+  ['音乐之声','流行音乐 · 北京','国内','北京','流行','#e0ece1','#23644e'],
+  ['上海动感 101','流行音乐 · 上海','国内','上海','流行','#f2e2da','#855330'],
+  ['东京 FM','音乐与文化 · 日本','国外','日本','流行','#f3e1e1','#833f54'],
+  ['Radio Swiss Jazz','爵士 · 瑞士','国外','瑞士','爵士','#e9e5da','#645231'],
+  ['广东电台音乐之声','音乐节目 · 广州','国内','广东','流行','#e0e9d5','#4c632b'],
+  ['北京新闻广播','新闻综合 · 北京','国内','北京','资讯','#e1e5f0','#4b527c'],
+  ['上海经典音乐广播','古典音乐 · 上海','国内','上海','古典','#ede4d6','#745842'],
+  ['SomaFM · Drone Zone','氛围音乐 · 美国','国外','美国','电子','#e0ebeb','#386161'],
+];
+const radioTabs = [['recommended','推荐'],['comprehensive','精选综合'],['domestic','国内电台'],['foreign','国外电台'],['genres','流派电台'],['recent','最近播放'],['favorites','电台收藏']];
+const radioGroups = {
+  comprehensive:['全部','音乐娱乐','新闻综合','交通城市'], domestic:['全部','北京','上海','四川','广东'],
+  foreign:['全部','美国','英国','日本','瑞士'], genres:['全部','流行','独立音乐','电子','爵士','古典','资讯'],
+};
+const libraryLists = [
+  ['收藏歌曲',[0,1,2,3,4,5,6]],['试听与缓存',[0,2,4]],['本地音乐',[1,4,7]],
+  ['下载歌曲',[1,5]],['临时列表',[]],['下班路上',[0,3,5,6]],['只听器乐',[2,4,7]],
+];
+const boards = [['热歌榜','每周更新','ember'],['新歌榜','每日更新','moss'],['飙升榜','实时趋势','tide']];
+const lyrics = [
+  ['等天色慢慢沉进海里','As daylight settles into the sea'],
+  ['潮水漫过无人走过的街','The tide runs through the empty street'],
+  ['我在起雾的岛上写信','I write to you from an island in the mist'],
+  ['把没说完的话寄给晚风','I leave the words unsaid to the evening wind'],
+  ['等灯塔亮起，再继续往前','When the lighthouse comes on, we carry on'],
+];
+const s = {
+  page:'discover', source:'酷我', previous:[], playlist:0, shelf:'全部', board:0, search:'雾', searchTab:'单曲', searchSource:'全部音源',
+  library:0, libraryQuery:'', radio:'recommended', group:'全部', radioPage:0, radioQuery:'', radioFavorites:new Set([0,7]), radioHistory:[3,0],
+  download:'全部', setting:'basic', preferences:{}, kind:'song', song:0, station:0, playing:true, progress:84, volume:62, mode:0,
+  favorites:new Set(libraryLists[0][1]), queue:false, queueTab:'当前列表', history:[0,2,1,4], later:[3,5,6], queueSongs:[0,1,2,3,4,5,6,7],
+  dark:false, lite:false, desktopLyrics:false, dialog:'', dialogTab:'命令', dialogQuery:'', selectedSong:0, offset:0, timer:'关闭', navOpen:false,
+};
+const nav = [
+  ['发现',[['discover','歌单精选','grid'],['board','巅峰榜单','chart'],['radio','网络电台','radio'],['search','搜索音乐','search']]],
+  ['我的音乐',[['library','我喜欢的音乐','heart'],['download','下载管理','download']]],
+  ['系统',[['settings','偏好设置','settings']]],
+];
+const pageNames = Object.fromEntries(nav.flatMap(([,items]) => items.map(([key,label]) => [key,label])));
+Object.assign(pageNames,{playlist:'在线歌单详情',playing:'正在播放',mini:'迷你播放器'});
+const validPages = new Set(Object.keys(pageNames));
+function navigate(page) { if (validPages.has(page) && page !== s.page) location.hash = page; }
+function enter(page) {
+  if (s.page !== page) s.previous.push(s.page);
+  s.page = page;
+  s.navOpen = false;
+  render();
+  $('#viewport').scrollTop = 0;
+}
+function renderNavigation() {
+  $('#navigation').classList.toggle('open', s.navOpen);
+  $('#hamburger').setAttribute('aria-expanded', String(s.navOpen));
+  $('#navigation').innerHTML = nav.map(([group, items]) => `<div class="side-section"><div class="side-heading">${group}</div>${items.map(([key,label,symbol]) => {
+    const active = key === s.page || (key === 'discover' && s.page === 'playlist');
+    return `<a class="nav-btn${active ? ' active' : ''}" href="#${key}" ${active ? 'aria-current="page"' : ''} title="${label}" aria-label="${label}">${icon(symbol)}<span class="nav-text">${label}</span>${key === 'download' ? '<span class="nav-count">2</span>' : ''}</a>`;
+  }).join('')}</div>`).join('') + `<div class="side-bottom"><button class="side-cta" data-action="local" aria-label="打开本地音乐库" title="本地音乐库">${icon('folder')}<span><strong>本地音乐库</strong><small>导入与管理本地歌曲</small></span></button></div>`;
+  $('#top-actions').innerHTML = iconButton(s.dark ? 'sun' : 'moon', s.dark ? '浅色模式' : '深色模式', 'theme')
+    + iconButton('mini','迷你播放器','goto', 'data-value="mini"')
+    + `<span class="compact-hide">${iconButton('user','账户与本地音乐','dialog','data-value="account"')}</span>`
+    + iconButton('command','命令与曲库工具 · Ctrl K','dialog','data-value="tools"')
+    + `<button class="btn btn-quiet quiet-label" data-action="lite" aria-pressed="${s.lite}">${s.lite ? '轻量已开启' : '轻量'}</button>`
+    + `<button class="btn mobile-hide" data-action="dialog" data-value="index">${icon('grid')}界面总览</button>`
+    + `<button class="icon hamburger" data-action="dialog" data-value="index" aria-label="界面总览" title="界面总览">${icon('grid')}</button>`;
+}
+function playlistCard(id) {
+  const [title, description, image] = playlists[id];
+  return `<button class="card" data-action="playlist" data-value="${id}"><span class="cover-box">${cover(image)}</span><b>${title}</b><small>${s.source} · ${description}</small></button>`;
+}
+function discoverPage() {
+  const tabs = ['全部','独立流行','电子','器乐','爵士','民谣'];
+  const shelfIds = {'全部':[1,2,3,4,5],'独立流行':[1],'电子':[0,5],'器乐':[2,4],'爵士':[3],'民谣':[6]};
+  return `${heading('歌单精选','',`<div class="chips" aria-label="歌单音源">${['酷我','酷狗','企鹅','网易','咪咕'].map(source => pill(source,'source',s.source === source,`data-value="${source}"`)).join('')}</div>`)}
+    <div class="chips">${tabs.map(t => pill(t,'shelf',s.shelf === t,`data-value="${t}"`)).join('')}</div>
+    ${s.shelf === '全部' ? `<section class="hero" style="background-image:url('${artwork.hero}')"><div class="hero-copy"><div class="kicker">${s.source} · 精选歌单</div><h2>雾里有回声</h2><p>适合工作和夜读的氛围器乐歌单。</p><div class="buttons">${button('打开歌单','playlist','arrow','', 'data-value="0"')}${button('播放歌单','trialSong','play','', 'data-value="0"')}</div></div><span class="hero-meta">${icon('music')} ${songs.length} 首</span></section>` : ''}
+    ${section(s.shelf === '全部' ? '为你选的歌单' : s.shelf, s.shelf === '全部' ? `<button class="text-btn" data-action="dialog" data-value="shelves">浏览分类 ${icon('arrow')}</button>` : '')}
+    <div class="cards">${shelfIds[s.shelf].map(playlistCard).join('')}</div>`;
+}
+function rowActions(id) {
+  const loved = s.favorites.has(id);
+  return `<span class="row-actions">${iconButton(loved ? 'heartfill' : 'heart',loved ? '取消收藏' : '收藏歌曲','favoriteSong',`data-value="${id}" aria-pressed="${loved}"`)}${iconButton('more','歌曲操作','songMenu',`data-value="${id}"`)}</span>`;
+}
+function songRows(ids) {
+  if (!ids.length) return empty('没有歌曲','试试其他关键词或导入本地音乐。','music');
+  return `<div class="song-table"><div class="song-grid head"><span>#</span><span>歌曲</span><span class="artist">歌手</span><span class="album">专辑</span><span>时长</span><span></span></div>${ids.map((id, i) => {
+    const [title, artist, album, time, art] = songs[id];
+    const current = s.kind === 'song' && s.song === id;
+    return `<div class="song-grid song${current ? ' current' : ''}"><button class="row-number" data-action="playSong" data-value="${id}" aria-label="播放 ${title}">${current ? icon(s.playing ? 'logo' : 'play') : String(i + 1).padStart(2,'0')}</button><button class="song-main" data-action="playSong" data-value="${id}">${cover(art,'cover-xs')}<span class="stack-text"><b>${title}</b><small>${artist}</small></span></button><span class="artist ellipsize">${artist}</span><span class="album ellipsize">${album}</span><span class="time">${time}</span>${rowActions(id)}</div>`;
+  }).join('')}</div>`;
+}
+function playlistPage() {
+  const [title, description, art] = playlists[s.playlist];
+  const ids = songs.map((_,i) => (i+s.playlist)%songs.length);
+  return `<button class="text-btn" data-action="goto" data-value="discover">${icon('back')} 返回歌单精选</button><header class="playlist-head">${cover(art)}<div><div class="kicker">${s.source} · 精选歌单</div><h1>${title}</h1><p class="muted">${description}</p><div class="buttons">${button('播放全部','trialSong','play','primary',`data-value="${ids[0]}"`)}${button('收藏歌单','mock','heart','','data-message="已收藏示例歌单"')}</div></div></header>${songRows(ids)}`;
+}
+function boardPage() {
+  const ids = [[0,3,1,5,4,2,6],[4,7,0,2,3,6],[2,6,5,4,0,7]][s.board];
+  return `${heading('巅峰榜单','按榜单浏览热歌、新歌与上升曲目。')}<div class="board-grid">${boards.map(([name,desc,art],i) => `<button class="board-card surface${s.board === i ? ' active' : ''}" data-action="board" data-value="${i}">${cover(art)}<span class="stack-text"><b>${name}</b><small>${desc}</small></span></button>`).join('')}</div>${section(boards[s.board][0],button('播放榜单','trialSong','play','primary',`data-value="${ids[0]}"`))}${songRows(ids)}`;
+}
+function tabs(items,current,action) { return `<div class="tabs" aria-label="切换视图">${items.map(([key,title]) => `<button class="tab${key === current ? ' active' : ''}" data-action="${action}" data-value="${key}" aria-pressed="${key === current}">${title}</button>`).join('')}</div>`; }
+function matches(words, query) { return words.join(' ').toLowerCase().includes(query.trim().toLowerCase()); }
+function searchPage() {
+  const sources = ['全部音源','企鹅','酷狗','酷我','网易','咪咕','本地','HTTP 音源'];
+  const ids = songs.map((_,i) => i).filter(i => matches(songs[i].slice(0,3),s.search));
+  const lists = playlists.map((_,i) => i).filter(i => matches(playlists[i].slice(0,2),s.search));
+  return `${heading('搜索音乐',s.search ? `搜索「${safe(s.search)}」` : '输入歌名、歌手、专辑或歌单名称。',select('搜索音源',sources.map(k => [k,k]),s.searchSource,'data-change="searchSource"'))}<form class="tools-line" id="page-search">${field('输入关键词','page-search-input',s.search)}<button class="btn btn-primary" type="submit">${icon('search')}搜索</button></form>${tabs([['单曲','单曲'],['歌单','歌单']],s.searchTab,'searchTab')}${s.searchTab === '单曲' ? (ids.length ? songRows(ids) : empty('没有找到匹配歌曲','换个关键词试试。','search')) : (lists.length ? `<div class="cards">${lists.map(playlistCard).join('')}</div>` : empty('没有找到匹配歌单','换个关键词试试。','search'))}`;
+}
+function libraryPage() {
+  const [name, tracks] = libraryLists[s.library];
+  const entries = s.library === 0 ? [...s.favorites] : tracks;
+  const ids = entries.filter(i => matches(songs[i].slice(0,3),s.libraryQuery));
+  const rail = libraryLists.map(([label,items],i) => `<button class="${s.library === i ? 'active' : ''}" data-action="library" data-value="${i}"><span>${safe(label)}</span><small>${i === 0 ? s.favorites.size : items.length}</small></button>`).join('');
+  return `${heading('我的音乐','',button('导入','dialog','folder','', 'data-value="import"') + button('歌单菜单','dialog','more','', 'data-value="libraryMenu"'))}<div class="split"><aside class="filter-list surface"><h3>我的歌单</h3>${rail}</aside><section>${select('选择歌单',libraryLists.map(([label],i) => [String(i),label]),String(s.library),'data-change="library"').replace('class="select"','class="select narrow-select"')}<div class="list-title">${cover(s.library === 2 ? 'grain' : 'moss')}<div><h2>${safe(name)}</h2><small>${entries.length} 首歌曲</small></div></div><div class="tools-line">${field('筛选歌单中的歌曲','library-filter',s.libraryQuery)}<div class="buttons">${button('播放全部','trialSong','play','primary',`data-value="${entries[0] ?? 0}" ${entries.length ? '' : 'disabled'}`)}${button('批量操作','dialog','filter','', 'data-value="batch"')}</div></div><div id="library-results">${songRows(ids)}</div></section></div>`;
+}
+function stationLogo(id) {
+  const [name, , area, , , bg, ink] = stations[id];
+  const label = area === '国内' || area === '自定义' ? name.slice(0,2) : (name.startsWith('Radio') ? 'RSJ' : name.split(' ')[0]);
+  return `<span class="station-logo" style="--station-bg:${bg};--station-ink:${ink}">${safe(label)}</span>`;
+}
+function stationRow(id) {
+  const [name,desc,,,genre] = stations[id];
+  const loved = s.radioFavorites.has(id);
+  return `<div class="radio-row${s.kind === 'radio' && s.station === id ? ' current' : ''}"><button class="now" data-action="playRadio" data-value="${id}">${stationLogo(id)}<span class="stack-text"><b>${safe(name)}</b><small>${safe(desc)}</small></span></button><small class="station-type">${safe(genre)}</small><span class="tag live">直播</span><span class="row-actions">${iconButton(loved ? 'heartfill' : 'heart',loved ? '取消收藏电台' : '收藏电台','favoriteRadio',`data-value="${id}" aria-pressed="${loved}"`)}${iconButton('play','收听电台','playRadio',`data-value="${id}"`)}</span></div>`;
+}
+function radioIds() {
+  let ids = stations.map((_,i) => i);
+  if (s.radio === 'favorites') ids = [...s.radioFavorites];
+  if (s.radio === 'recent') ids = s.radioHistory;
+  if (s.radio === 'recommended' && !s.radioQuery) ids = [4,3,7,8,6,11];
+  if (s.radio === 'domestic') ids = ids.filter(i => stations[i][2] === '国内');
+  if (s.radio === 'foreign') ids = ids.filter(i => stations[i][2] === '国外');
+  if (s.group !== '全部') {
+    if (s.radio === 'comprehensive') ids = ids.filter(i => s.group === '交通城市' ? i === 3 : s.group === '新闻综合' ? i === 9 : ![3,9].includes(i));
+    else ids = ids.filter(i => stations[i][s.radio === 'genres' ? 4 : 3] === s.group);
+  }
+  return ids.filter(i => matches(stations[i].slice(0,5),s.radioQuery));
+}
+function radioResults() {
+  const ids = radioIds();
+  const size = 6;
+  const pages = Math.max(1, Math.ceil(ids.length/size));
+  s.radioPage = Math.min(s.radioPage,pages - 1);
+  const hasPicks = s.radio === 'recommended' && !s.radioQuery;
+  return `${hasPicks ? `${section('编辑推荐')}<div class="radio-grid">${[0,1,2].map(i => `<button class="station-card surface" data-action="playRadio" data-value="${i}">${stationLogo(i)}<span class="stack-text"><b>${stations[i][0]}</b><small>${stations[i][1]}</small></span><span class="icon">${icon('play')}</span></button>`).join('')}</div>` : ''}${section(hasPicks ? '换个频道' : s.group === '全部' ? '电台列表' : s.group,`<small>${ids.length} 个电台</small>`)}<div class="surface">${ids.length ? ids.slice(s.radioPage*size,(s.radioPage+1)*size).map(stationRow).join('') : empty(s.radio === 'favorites' && !s.radioQuery ? '还没有收藏的电台' : '没有找到电台','试试其他分类或搜索关键词。','radio')}</div>${pages > 1 ? `<div class="pager"><small>第 ${s.radioPage+1} / ${pages} 页</small>${button('上一页','radioPage','back','',`data-value="-1" ${s.radioPage === 0 ? 'disabled' : ''}`)}${button('下一页','radioPage','next','',`data-value="1" ${s.radioPage+1 === pages ? 'disabled' : ''}`)}</div>` : ''}`;
+}
+function radioPage() {
+  const groups = radioGroups[s.radio];
+  const content = `<div class="tools-line">${field('搜索电台名称或地区','radio-filter',s.radioQuery)}${groups ? select('选择分类',groups.map(g => [g,g]),s.group,'data-change="group"').replace('class="select"','class="select narrow-select"') : ''}</div><div id="radio-results">${radioResults()}</div>`;
+  return `${heading('网络电台','',button('电台管理','dialog','more','', 'data-value="radioMenu"'))}${tabs(radioTabs,s.radio,'radioTab')}${groups ? `<div class="split"><aside class="filter-list surface"><h3>${{comprehensive:'内容分类',domestic:'地区',foreign:'国家与地区',genres:'音乐流派'}[s.radio]}</h3>${groups.map(g => `<button class="${s.group === g ? 'active' : ''}" data-action="group" data-value="${g}"><span>${g}</span></button>`).join('')}</aside><section>${content}</section></div>` : content}`;
+}
+const downloads = [[2,'已完成',100,'37.4 MB'],[4,'下载中',67,'15.6 / 23.2 MB'],[1,'已暂停',38,'8.3 / 21.8 MB'],[3,'出错',12,'连接超时'],[5,'等待中',0,'等待下载']];
+function downloadPage() {
+  const rows = s.download === '已完成' ? downloads.filter(row => row[1] === '已完成') : s.download === '正在下载' ? downloads.filter(row => row[1] !== '已完成') : downloads;
+  return `${heading('下载管理','查看任务和已保存的音乐。',button('打开下载目录','mock','folder','', 'data-message="原型中的下载目录"') + button('不喜欢列表','dialog','heart','', 'data-value="dislike"'))}${tabs([['全部','全部'],['正在下载','正在下载'],['已完成','已完成']],s.download,'download')}<div class="surface">${rows.map(([id,status,progress,size],i) => `<div class="download-row"><button class="now" data-action="${status === '已完成' ? 'playSong' : 'downloadMenu'}" data-value="${status === '已完成' ? id : downloads.indexOf(rows[i])}">${cover(songs[id][4],'cover-xs')}<span class="stack-text"><b>${songs[id][0]}</b><small>${songs[id][1]}</small></span></button><div><div class="meter"><span style="width:${progress}%"></span></div><small class="progress-label"><span>${safe(size)}</span><span>${progress}%</span></small></div><span class="status ${status === '已完成' ? 'good' : status === '出错' ? 'bad' : status === '已暂停' ? 'warn' : ''}">${status}</span><span class="row-actions">${iconButton('more','下载操作','downloadMenu',`data-value="${downloads.indexOf(rows[i])}"`)}</span></div>`).join('')}</div>`;
+}
+const settingGroups = [
+  ['外观',[['basic','基本设置'],['playdetail','播放详情页'],['desktop','桌面歌词']]],
+  ['播放',[['play','播放设置'],['effects','音效'],['hotkeys','快捷键']]],
+  ['内容',[['search','搜索设置'],['lists','列表设置'],['download','下载设置'],['odc','强迫症设置']]],
+  ['网络',[['network','网络'],['sync','数据同步'],['api','开放 API']]],
+  ['系统',[['backup','备份与恢复'],['other','其他'],['update','软件更新'],['about','关于']]],
+];
+const settings = Object.fromEntries(settingGroups.flatMap(([,items]) => items));
+function settingRow(label, detail, control) {
+  return `<div class="setting-row"><div><b>${label}</b>${detail ? `<small>${detail}</small>` : ''}</div>${control}</div>`;
+}
+function choice(label, detail, options, initial = options[0]) {
+  return settingRow(label, detail, select(label,options.map(x => [x,x]),s.preferences[label] ?? initial,`data-pref="${label}"`));
+}
+function toggle(label, detail, initial = false) {
+  const checked = label === '轻量模式' ? s.lite : label === '启用桌面歌词' ? s.desktopLyrics : s.preferences[label] ?? initial;
+  return settingRow(label,detail,`<button class="switch" role="switch" aria-label="${label}" aria-checked="${checked}" data-action="preference" data-value="${label}"></button>`);
+}
+function settingCard(title, rows) { return `<section class="setting-card surface"><h3>${title}</h3>${rows}</section>`; }
+function settingContent() {
+  const write = (label, value, type = 'text') => settingRow(label,'',`<input type="${type}" class="select" aria-label="${label}" data-pref="${label}" value="${safe(s.preferences[label] ?? value)}">`);
+  const settingsButton = (label, act, value) => button(label,act,'','',`data-value="${value}" data-message="${value}"`);
+  switch (s.setting) {
+    case 'basic': return settingCard('界面主题',`<div class="theme-pick">${[['light','薄荷浅色','#e1eee3'],['dark','薄荷深色','#243a31']].map(([key,label,color]) => `<button class="theme-sample${s.dark === (key === 'dark') ? ' active' : ''}" data-action="setTheme" data-value="${key}"><i style="--sample:${color}"></i>${label}</button>`).join('')}</div>` + choice('界面字体','应用内的文字字体',['跟随系统','微软雅黑','思源黑体']) + choice('界面字号','',['标准','大','小'])) + settingCard('窗口与性能',choice('窗口大小档位','',['适中','紧凑','宽屏']) + toggle('轻量模式','减少渐变和阴影'));
+    case 'playdetail': return settingCard('封面与背景',toggle('封面背景取色','在播放详情中使用淡色背景',true) + toggle('显示歌词翻译','有翻译时显示第二行',true) + choice('歌词字号','',['标准','大','小'])) + settingCard('预览',settingRow('打开播放详情','',settingsButton('查看','goto','playing')));
+    case 'desktop': return settingCard('桌面歌词',toggle('启用桌面歌词','在窗口上方预览两行歌词') + toggle('歌词置顶','',true) + toggle('锁定歌词位置','') + choice('文字对齐','',['居中','靠左','靠右']) + write('窗口透明度',85,'number') + write('桌面歌词字号',24,'number'));
+    case 'play': return settingCard('播放行为',choice('播放模式','',['顺序播放','列表循环','随机播放','单曲循环']) + choice('默认播放音质','',['高品质','标准','无损']) + toggle('退出时记住播放进度','',true) + toggle('状态栏歌词','显示在播放栏封面旁') + settingRow('定时停止','',settingsButton('设置','dialog','timer')));
+    case 'effects': return settingCard('均衡器',toggle('启用均衡器','',true) + choice('EQ 预设','',['平直','人声','摇滚','爵士']) + visualEq()) + settingCard('混响与音调',toggle('启用混响','') + write('音调（半音）',0,'number'));
+    case 'hotkeys': return settingCard('全局快捷键',toggle('启用全局快捷键','') + write('播放或暂停','Ctrl + Alt + P') + write('上一首','Ctrl + Alt + ←') + write('下一首','Ctrl + Alt + →') + write('显示桌面歌词','Ctrl + Alt + L'));
+    case 'search': return settingCard('搜索结果',toggle('保留搜索历史','',true) + toggle('输入时显示建议','',true) + choice('默认搜索音源','',['全部音源','网易','本地']));
+    case 'lists': return settingCard('歌曲列表',toggle('显示来源标签','',true) + toggle('显示专辑列','',true) + toggle('列表中显示封面','',true) + choice('列表密度','',['紧凑','舒适']));
+    case 'download': return settingCard('下载目录',write('保存位置','Music/LX Music') + write('文件名模板','歌手 - 歌名') + write('最大并发数',3,'number')) + settingCard('附加内容',toggle('同时下载歌词','',true) + toggle('保存封面',''));
+    case 'odc': return settingCard('列表整理',toggle('过滤重复歌曲','',true) + toggle('忽略空专辑名','') + settingRow('维护不喜欢列表','',settingsButton('管理','dialog','dislike')));
+    case 'network': return settingCard('网络代理',toggle('启用代理','') + write('代理地址','127.0.0.1') + write('代理端口',7890,'number')) + settingCard('音源',settingRow('查看音源状态','',settingsButton('打开','toolJump','音源状态')));
+    case 'sync': return settingCard('同步连接',choice('同步模式','',['关闭','本机服务','连接远端']) + write('本机同步端口',23336,'number') + write('远端服务地址',''));
+    case 'api': return settingCard('开放 API',toggle('启用 API','') + write('API 端口',23330,'number') + write('访问令牌','示例令牌','password'));
+    case 'backup': return settingCard('数据备份',settingRow('导出备份','歌单与偏好设置',settingsButton('导出','dialog','backup')) + settingRow('从备份恢复','选择已有备份文件',settingsButton('导入','dialog','restore')));
+    case 'other': return settingCard('系统集成',toggle('托盘常驻','',true) + choice('托盘图标主题','',['自动','浅色','深色'])) + settingCard('存储',settingRow('音频缓存','示例占用 24.6 MiB',settingsButton('清理','dialog','cache')));
+    case 'update': return settingCard('应用更新',toggle('启动时检查更新','',true) + settingRow('检查更新','当前为界面原型',settingsButton('检查','mock','已完成示例检查')));
+    case 'about': return settingCard('LX Music GTK',settingRow('界面原型','示例内容可离线浏览','<span class="tag">设计预览</span>') + settingRow('用户协议','',settingsButton('打开','dialog','agreement')));
+  }
+}
+function settingsPage() {
+  return `${heading('偏好设置')}<div class="split settings-split"><aside class="filter-list surface settings-nav">${settingGroups.map(([group,items]) => `<h3>${group}</h3>${items.map(([key,label]) => `<button class="${s.setting === key ? 'active' : ''}" data-action="setting" data-value="${key}"><span>${label}</span></button>`).join('')}`).join('')}</aside><section>${select('设置分类',Object.entries(settings),s.setting,'data-change="setting"').replace('class="select"','class="select narrow-select"')}${section(settings[s.setting])}${settingContent()}</section></div>`;
+}
+function visualEq() {
+  return `<div class="eq">${['32','64','125','250','500','1k','2k','4k','8k','16k'].map((hz,i) => `<label><input type="range" aria-label="${hz} 赫兹增益" min="-12" max="12" value="${[1,1,3,2,0,0,0,2,1,0][i]}">${hz}</label>`).join('')}</div>`;
+}
+function playingPage() {
+  const bar = `<div class="tools-line">${button('返回','back','back')}${button('桌面歌词','desktop','lyrics','',`aria-pressed="${s.desktopLyrics}"`)}</div>`;
+  if (s.kind === 'radio') {
+    const [title,description] = stations[s.station];
+    return `${bar}<section class="playing-panel radio-playing"><div class="playing-art">${stationLogo(s.station)}<h1>${safe(title)}</h1><p class="muted">${safe(description)}</p><div class="buttons">${playControl()}${iconButton(s.radioFavorites.has(s.station) ? 'heartfill' : 'heart','收藏电台','favoriteRadio',`data-value="${s.station}"`)}${button('浏览其他电台','goto','radio','', 'data-value="radio"')}</div></div><div class="lyrics"><span class="tag live">直播</span><h2>${s.playing ? '正在收听' : '收听已停止'}</h2><p class="muted">当前频道为直播流。</p></div></section>`;
+  }
+  const [title,artist,album,,art] = songs[s.song];
+  return `${bar}<section class="playing-panel"><div class="playing-art">${cover(art)}<h1>${title}</h1><p class="muted">${artist} · ${album}</p><div class="buttons">${button('歌词微调','dialog','sliders','', 'data-value="lyricOffset"')}${iconButton(s.favorites.has(s.song) ? 'heartfill':'heart','收藏当前歌曲','favoriteSong',`data-value="${s.song}"`)}</div></div><div class="lyrics" aria-label="歌词示例">${lyrics.map(([line,translation],i) => `<div class="lyric-line${i === 2 ? ' active' : ''}">${line}<small>${translation}</small></div>`).join('')}</div></section>`;
+}
+function playControl() {
+  const label = s.playing ? (s.kind === 'radio' ? '停止电台' : '暂停') : '播放';
+  return `<button class="icon big-play" data-action="togglePlay" aria-label="${label}" title="${label}">${icon(s.playing ? (s.kind === 'radio' ? 'stop' : 'pause') : 'play')}</button>`;
+}
+function nowButton(action = 'goto') {
+  const radio = s.kind === 'radio';
+  const row = radio ? stations[s.station] : songs[s.song];
+  return `<button class="now" data-action="${action}" data-value="playing" title="打开播放详情">${radio ? stationLogo(s.station) : cover(row[4],'cover-sm')}<span class="stack-text"><b>${safe(row[0])}</b><small>${radio && s.playing ? '直播 · ' : ''}${safe(!radio && s.preferences['状态栏歌词'] ? lyrics[2][0] : row[1])}</small></span></button>`;
+}
+function clock(seconds) { return `${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`; }
+function transport() {
+  const radio = s.kind === 'radio';
+  const [minutes,seconds] = songs[s.song][3].split(':').map(Number);
+  const mode = ['顺序播放','列表循环','随机播放','单曲循环'][s.mode];
+  return `<div class="transport"><div class="buttons">${radio ? '' : `<span class="mode">${iconButton(s.mode === 2 ? 'shuffle' : 'repeat',mode,'mode')}</span>`}${iconButton('prev',radio ? '上一个电台' : '上一首','step','data-value="-1"')}${playControl()}${iconButton('skip',radio ? '下一个电台' : '下一首','step','data-value="1"')}</div>${radio ? `<div class="live-state"><span class="live-dot"></span>${s.playing ? '直播 · 正在收听' : '直播 · 已停止'}</div>` : `<label class="scrub"><span class="position">${clock(s.progress)}</span><input class="seek" aria-label="播放进度" type="range" min="0" max="${minutes*60+seconds}" value="${s.progress}"><span>${songs[s.song][3]}</span></label>`}</div>`;
+}
+function miniPage() {
+  return `${heading('迷你播放器','',button('恢复主窗口','back','mini'))}<div class="mini-stage"><section class="mini-frame"><div class="mini-header"><b>LX Music</b><div class="buttons">${iconButton('lyrics','桌面歌词','desktop')}${iconButton('mini','恢复主窗口','back')}</div></div><div class="mini-content"><div class="inline">${nowButton()}${iconButton('queue','播放队列','queue')}</div>${transport()}</div></section></div>`;
+}
+function renderPlayer() {
+  $('#player').innerHTML = `${nowButton()}${transport()}<div class="player-extra"><span class="hide-mobile">${iconButton('clock','定时停止','dialog','data-value="timer"')}</span><span class="hide-mobile">${iconButton('lyrics','歌词设置','dialog','data-value="lyricsMenu"')}</span>${iconButton(s.volume ? 'volume' : 'mute',s.volume ? '静音':'取消静音','mute')}<input type="range" id="volume" aria-label="音量" min="0" max="100" value="${s.volume}">${iconButton('queue','播放队列','queue',`aria-pressed="${s.queue}"`)}<span class="hide-mobile">${iconButton('more','播放工具','dialog','data-value="playerMenu"')}</span></div>`;
+}
+function renderQueue() {
+  const q = $('#queue');
+  q.hidden = !s.queue;
+  if (!s.queue) return;
+  const ids = s.queueTab === '稍后播放' ? s.later : s.queueSongs;
+  q.innerHTML = `${section('播放队列',iconButton('x','关闭队列','queue'))}${tabs([['当前列表','当前列表'],['稍后播放','稍后播放']],s.queueTab,'queueTab')}<small>${ids.length} 首歌曲</small>${ids.length ? ids.map(i => `<div class="queue-row${s.kind === 'song' && s.song === i ? ' current' : ''}"><button class="now" data-action="playSong" data-value="${i}">${cover(songs[i][4])}<span class="stack-text"><b>${songs[i][0]}</b><small>${songs[i][1]}</small></span></button>${iconButton('x','从队列移除','removeQueue',`data-value="${i}"`)}</div>`).join('') : empty('队列为空','可从歌曲菜单加入曲目。','queue')}`;
+}
+const dialogNames = {
+  index:'界面总览',searchHints:'搜索建议',tray:'系统托盘菜单',account:'账户与本地音乐',tools:'命令与曲库工具',shelves:'歌单分类',radioMenu:'电台管理',radioAdd:'添加自定义电台',radioSync:'同步电台资料库',radioSyncProgress:'同步电台进度',lyricsMenu:'歌词设置',playerMenu:'播放工具',
+  songMenu:'歌曲操作',downloadMenu:'下载任务',import:'导入音乐',libraryMenu:'歌单管理',batch:'批量操作',newList:'新建歌单',rename:'重命名歌单',
+  removeList:'删除歌单',removeTracks:'移除歌单歌曲',dislike:'不喜欢列表',lyricOffset:'歌词微调',timer:'定时停止',
+  backup:'导出备份',restore:'恢复备份',cache:'清理音频缓存',agreement:'用户协议',source:'音源切换',downloadQuality:'下载音质',lyricsFile:'绑定本地歌词',
+};
+function actionRow(title, description, symbol, action, value = '') {
+  return `<div class="tool-row">${icon(symbol)}<div class="stack-text"><b>${safe(title)}</b><small>${safe(description)}</small></div>${button('打开',action,'arrow','quiet',`data-value="${safe(value)}"`)}</div>`;
+}
+function dialogForm(fields, label = '保存', action = 'save', intro = '') {
+  return `${intro ? `<p class="muted" style="margin-bottom:12px">${intro}</p>` : ''}<form id="dialog-form" data-submit="${action}"><div class="form-grid">${fields.map(([name,hint,type = 'text',value = '']) => `<label>${name}<input name="${safe(name)}" type="${type}" value="${safe(value)}" placeholder="${safe(hint)}" ${name === '电台名称' || name === '播放地址' || name === '歌单名称' ? 'required' : ''}></label>`).join('')}</div><div class="buttons" style="margin-top:15px;justify-content:end">${button('取消','close')}<button class="btn btn-primary" type="submit">${label}</button></div></form>`;
+}
+function dialogActions(items) {
+  return `<div class="form-grid">${items.map(([label,action,value,symbol,kind]) => button(label,action,symbol,kind,`data-value="${safe(value)}" data-message="${safe(value)}"`)).join('')}</div>`;
+}
+function confirmation(message,label,action,value = '') {
+  return `<p>${message}</p><div class="buttons">${button('取消','close')}${button(label,action,'','primary',`data-value="${safe(value)}" data-message="${safe(value)}"`)}</div>`;
+}
+function indexContent() {
+  const cards = (entries, action) => `<div class="preview-index">${entries.map(([key,label,symbol]) => button(label,action,symbol || 'arrow','',`data-value="${key}"`)).join('')}</div>`;
+  return [
+    ['主窗口',cards(Object.entries(pageNames),'goto')],
+    ['电台分类',cards(radioTabs,'previewRadio')],
+    ['播放界面',cards([['playing','歌曲播放详情','music'],['live','电台直播详情','radio'],['queue','播放队列','queue'],['later','稍后播放','queue'],['desktop','桌面歌词','lyrics'],['dark','深色主题','moon'],['lite','轻量模式','spark']],'previewPlayback')],
+    ['设置子页',cards(Object.entries(settings),'previewSetting')],
+    ['工具、菜单与弹窗',cards(Object.entries(dialogNames).filter(([key]) => key !== 'index'),'dialog')],
+  ].map(([name,content]) => `<section class="index-block"><h3>${name}</h3>${content}</section>`).join('');
+}
+const commandData = [
+  ['打开播放详情','查看当前封面与歌词','music','goto','playing'],
+  ['切换轻量模式','降低视觉效果','spark','lite',''],
+  ['打开桌面歌词','显示当前歌词浮层','lyrics','desktop',''],
+  ['打开本地音乐库','导入与管理文件','folder','local',''],
+  ['音源切换','查看当前曲目的播放来源','sync','dialog','source'],
+  ['设置定时停止','选择停止播放时间','clock','dialog','timer'],
+];
+function toolResults() {
+  if (s.dialogTab === '音源状态') return [['内置发现接口','搜索 / 歌单 / 排行榜','正常'],['本地音乐','扫描路径 Music/LX Music','正常'],['外部 JS 音源','已导入示例音源','待配置']].map(([name,detail,status]) => `<div class="tool-row">${icon('link')}<div class="stack-text"><b>${name}</b><small>${detail}</small></div><span class="status ${status === '正常' ? 'good' : 'warn'}">${status}</span></div>`).join('');
+  if (s.dialogTab === '失效文件') return actionRow('山间车站.flac','Music/待整理 · 文件已移动','folder','mock','已标记示例失效文件') + actionRow('冬日录音.wav','Music/录音 · 路径不可用','folder','mock','已标记示例失效文件');
+  if (s.dialogTab !== '命令') {
+    const ids = s.dialogTab === '播放次数' ? [0,4,2,1] : s.history;
+    return ids.filter(i => matches(songs[i],s.dialogQuery)).map((i,index) => `<div class="tool-row">${cover(songs[i][4],'cover-xs')}<span class="stack-text"><b>${songs[i][0]}</b><small>${songs[i][1]} · ${s.dialogTab === '播放次数' ? [18,11,7,6][index] + ' 次' : ['刚刚','今天 08:41','昨天','三天前'][index] || '此前'}</small></span>${iconButton('play','播放','playSong',`data-value="${i}"`)}</div>`).join('') || empty('没有匹配记录','试试其他歌名。','search');
+  }
+  return commandData.filter(([name,detail]) => matches([name,detail],s.dialogQuery)).map(entry => actionRow(...entry)).join('') || empty('没有匹配命令','试试「播放」或「轻量」。','search');
+}
+function toolsContent() {
+  return `${tabs([['命令','全部命令'],['最近播放','最近播放'],['播放次数','播放次数'],['音源状态','音源状态'],['失效文件','失效文件']],s.dialogTab,'toolsTab')}<div class="tools-line">${field(s.dialogTab === '失效文件' ? '输入文件位置' : '搜索命令或歌曲','tool-filter',s.dialogQuery)}</div><div class="tool-list" id="tool-results">${toolResults()}</div>`;
+}
+function dialogContent(key) {
+  const song = songs[s.selectedSong];
+  switch(key) {
+    case 'index': return indexContent();
+    case 'searchHints': return `<p class="muted" style="margin-bottom:8px">输入关键词可显示匹配的歌曲与歌单。</p><div class="tool-list">${suggestionItems('雾').map(([label,category]) => actionRow(label,category,'search','useSuggestion',label)).join('')}</div>`;
+    case 'tray': return `<div class="tray-stage">${dialogActions([['显示主窗口','goto','discover','mini'],['播放或暂停','trayPlay','','play'],['上一首','step','-1','prev'],['下一首','step','1','skip'],['收藏当前','trayFavorite','','heart'],['退出','close','','x']])}</div>`;
+    case 'account': return dialogActions([['导入本地音乐','dialog','import','music'],['打开本地音乐库','local','','folder'],['关于 LX Music','previewSetting','about','info']]);
+    case 'tools': return toolsContent();
+    case 'shelves': return `<div class="chips">${['全部','独立流行','电子','器乐','爵士','民谣'].map(g => pill(g,'shelf',g === s.shelf,`data-value="${g}"`)).join('')}</div>`;
+    case 'radioMenu': return dialogActions([['同步资料库','dialog','radioSync','sync'],['添加自定义电台','dialog','radioAdd','plus']]);
+    case 'radioAdd': return dialogForm([['电台名称','输入频道名称'],['播放地址','https://','url'],['国家或地区','选择或输入地区'],['标签','例如 爵士、资讯']],'添加','addRadio');
+    case 'radioSync': return `<p class="muted">选择要更新的电台资料。</p><div style="margin-top:12px">${dialogActions([['更新全部资料','dialog','radioSyncProgress','sync','primary'],['仅更新国内电台','dialog','radioSyncProgress','radio'],['仅更新国外电台','dialog','radioSyncProgress','radio']])}</div>`;
+    case 'radioSyncProgress': return `<p style="margin-bottom:9px">正在整理示例电台</p><div class="meter" role="progressbar" aria-label="同步进度" aria-valuenow="68" aria-valuemin="0" aria-valuemax="100"><span style="width:68%"></span></div><small class="progress-label"><span>已读取电台目录</span><span>68%</span></small><div class="buttons">${button('取消','close')}${button('完成示例同步','mock','check','primary','data-message="已完成示例同步"')}</div>`;
+    case 'lyricsMenu': return `${toggle('状态栏歌词','在播放栏显示一行歌词')}${toggle('启用桌面歌词','在主窗口上方显示歌词')}${dialogActions([['歌词微调','dialog','lyricOffset','sliders']])}`;
+    case 'playerMenu': return `<p class="muted" style="margin-bottom:12px">播放设置与工具</p>${dialogActions([['歌词设置','dialog','lyricsMenu','lyrics'],['定时停止','dialog','timer','clock'],['切换音源','dialog','source','sync'],['播放队列','queue','','queue']])}`;
+    case 'songMenu': return `<p class="muted" style="margin-bottom:11px">${song[0]} · ${song[1]}</p>${dialogActions([['播放歌曲','playSong',s.selectedSong,'play'],['加入稍后播放','addLater',s.selectedSong,'queue'],['切换音源','dialog','source','sync'],['下载歌曲','dialog','downloadQuality','download'],['添加到不喜欢列表','addDislike',song[0],'heart'],['从歌单移除','dialog','removeTracks','x']])}`;
+    case 'downloadMenu': return dialogActions([['播放已下载歌曲','playSong',s.selectedSong,'play'],['继续或重试','mock','已恢复示例下载','sync'],['暂停下载','mock','已暂停示例下载','pause'],['移除任务','mock','已移除示例下载任务','x']]);
+    case 'import': return `<p class="muted" style="margin-bottom:12px">选择音频文件、目录或 M3U 歌单。</p>${dialogActions([['选择音频文件','mock','选择了示例文件','music'],['选择文件夹','mock','选择了示例文件夹','folder'],['导入 M3U / M3U8','mock','选择了示例歌单','download']])}`;
+    case 'libraryMenu': return dialogActions([['新建歌单','dialog','newList','plus'],['重命名歌单','dialog','rename','music'],['导出为 M3U8','mock','已导出示例歌单','download'],['删除歌单','dialog','removeList','x']]);
+    case 'batch': return `<div class="form-grid">${songs.slice(0,4).map(([name]) => `<label style="display:flex;align-items:center;gap:7px;font-size:13px"><input style="width:15px;height:15px" type="checkbox">${name}</label>`).join('')}</div><div class="buttons">${button('移除所选','dialog','x','', 'data-value="removeTracks"')}${button('加入队列','mock','queue','primary','data-message="已加入示例曲目"')}</div>`;
+    case 'newList': return dialogForm([['歌单名称','输入歌单名称']],'创建','newList');
+    case 'rename': return dialogForm([['歌单名称','输入新名称','text',libraryLists[s.library][0]]],'保存','rename');
+    case 'removeList': return confirmation(`删除歌单「${safe(libraryLists[s.library][0])}」？`,'删除','mock','已移除示例歌单');
+    case 'removeTracks': return confirmation('从当前歌单中移除选择的歌曲？','移除','mock','已移除示例歌曲');
+    case 'dislike': return `<div class="tool-list">${disliked.length ? disliked.map((name,i) => `<div class="tool-row"><span class="stack-text"><b>${safe(name)}</b><small>已排除的曲目</small></span>${iconButton('x','移除记录','removeDislike',`data-value="${i}"`)}</div>`).join('') : empty('暂无歌曲','可以从歌曲菜单加入。','heart')}</div>${dialogForm([['歌曲名称','输入歌名']],'添加','dislike')}`;
+    case 'lyricOffset': return `<p class="muted">当前偏移 ${s.offset > 0 ? '+' : ''}${s.offset.toFixed(1)} 秒</p><div class="chips" style="margin-top:12px">${pill('提前 0.5 秒','offset',false,'data-value="-0.5"')}${pill('延后 0.5 秒','offset',false,'data-value="0.5"')}${pill('重置','offset',false,'data-value="reset"')}</div><div class="buttons">${button('绑定本地歌词','dialog','folder','', 'data-value="lyricsFile"')}${button('完成','close','check','primary')}</div>`;
+    case 'timer': return `<p class="muted" style="margin-bottom:12px">当前设置 ${s.timer}</p><div class="chips">${['关闭','15 分钟','30 分钟','60 分钟','本曲结束'].map(v => pill(v,'timer',s.timer === v,`data-value="${v}"`)).join('')}</div>`;
+    case 'backup': return confirmation('导出歌单、播放历史和偏好设置。','导出','mock','已导出示例备份');
+    case 'restore': return dialogForm([['备份文件','','file']],'恢复','save','选择一份 LX Music 备份。');
+    case 'cache': return confirmation('清理闲置的音频缓存。示例占用 24.6 MiB。','清理','mock','已清理示例缓存');
+    case 'agreement': return `<p>此页面用于预览 LX Music 的界面布局。</p><div class="buttons">${button('关闭','close','','primary')}</div>`;
+    case 'source': return dialogActions([['内置音源 · 当前','mock','已切换到内置音源','check'],['本地文件','mock','已切换到本地文件','folder'],['备用来源','mock','已切换到备用来源','sync']]);
+    case 'downloadQuality': return dialogActions([['标准 · 128 kbps','mock','已加入标准音质下载','download'],['高品 · 320 kbps','mock','已加入高品质下载','download'],['无损 · FLAC','mock','已加入无损下载','download']]);
+    case 'lyricsFile': return dialogForm([['歌词文件','','file']],'绑定','save','选择本地 .lrc 文件。');
+  }
+}
+const disliked = ['需要略过的示例曲目'];
+function showDialog(key) {
+  if (!Object.hasOwn(dialogNames,key)) return;
+  const dialog = $('#dialog');
+  const same = s.dialog === key;
+  s.dialog = key;
+  dialog.classList.toggle('wide',key === 'index' || key === 'tools');
+  dialog.innerHTML = `<header class="dialog-head"><h2 id="dialog-title">${dialogNames[key]}</h2>${iconButton('x','关闭弹窗','close')}</header><div class="dialog-body">${dialogContent(key)}</div>`;
+  if (!dialog.open) dialog.showModal();
+  if (!same) dialog.scrollTop = 0;
+}
+function closeDialog() {
+  if ($('#dialog').open) $('#dialog').close();
+  s.dialog = '';
+}
+let toastTimer;
+function toast(message) {
+  const el = $('#toast');
+  el.innerHTML = `${icon('check')}${safe(message)}`;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; },2200);
+}
+function render() {
+  document.documentElement.dataset.theme = s.dark ? 'dark' : 'light';
+  $('#app').classList.toggle('is-lite',s.lite);
+  renderNavigation();
+  const pages = {discover:discoverPage,playlist:playlistPage,board:boardPage,search:searchPage,library:libraryPage,radio:radioPage,download:downloadPage,settings:settingsPage,playing:playingPage,mini:miniPage};
+  $('#page').innerHTML = pages[s.page]();
+  renderPlayer();
+  renderQueue();
+  const desktopLyrics = $('#desktop-lyrics');
+  desktopLyrics.hidden = !s.desktopLyrics;
+  if (s.desktopLyrics) desktopLyrics.innerHTML = `${iconButton('x','关闭桌面歌词','desktop')}<b>${s.kind === 'song' ? lyrics[2][0] : safe(stations[s.station][0])}</b><small>${s.kind === 'song' ? lyrics[2][1] : '正在收听网络电台'}</small>`;
+}
+function goTo(page) { closeDialog(); navigate(page); }
+function playSong(id) {
+  if (!songs[id]) return;
+  s.playing = s.kind === 'song' && s.song === id ? !s.playing : true;
+  if (s.kind !== 'song' || s.song !== id) s.progress = 0;
+  s.kind = 'song';
+  s.song = id;
+  s.history = [id,...s.history.filter(i => i !== id)];
+  closeDialog();
+  render();
+}
+function playRadio(id) {
+  if (!stations[id]) return;
+  s.kind = 'radio';
+  s.station = id;
+  s.playing = true;
+  s.radioHistory = [id,...s.radioHistory.filter(i => i !== id)];
+  closeDialog();
+  render();
+}
+function toggleSet(set,id) { if (set.has(id)) set.delete(id); else set.add(id); }
+function resetRadio() { s.group = '全部'; s.radioPage = 0; s.radioQuery = ''; }
+function librarySelection(id) { s.library = Number(id); s.libraryQuery = ''; render(); }
+function playPreview(value) {
+  closeDialog();
+  if (value === 'live') { playRadio(0); navigate('playing'); }
+  if (value === 'playing') { s.kind = 'song'; s.playing = true; if (s.page === 'playing') render(); else navigate('playing'); }
+  if (value === 'queue' || value === 'later') { s.queue = true; s.queueTab = value === 'later' ? '稍后播放' : '当前列表'; render(); }
+  if (value === 'desktop') { s.desktopLyrics = true; render(); }
+  if (value === 'dark') { s.dark = true; render(); }
+  if (value === 'lite') { s.lite = true; render(); }
+}
+const actions = {
+  goto: goTo,
+  useSuggestion: value => {
+    $('#global-search').value = value;
+    closeDialog();
+    submitSearch(value);
+  },
+  trayPlay: () => { closeDialog(); actions.togglePlay(); },
+  trayFavorite: () => {
+    closeDialog();
+    if (s.kind === 'song') actions.favoriteSong(s.song);
+    else actions.favoriteRadio(s.station);
+  },
+  nav: () => { s.navOpen = !s.navOpen; renderNavigation(); },
+  back: () => {
+    closeDialog();
+    let page;
+    while (s.previous.length && (!page || page === s.page)) page = s.previous.pop();
+    const next = page || 'discover';
+    if (next !== s.page) { s.page = next; location.hash = next; enter(next); }
+  },
+  local: () => { librarySelection(2); goTo('library'); },
+  theme: () => { s.dark = !s.dark; render(); },
+  setTheme: value => { s.dark = value === 'dark'; render(); },
+  lite: () => { closeDialog(); s.lite = !s.lite; render(); toast(s.lite ? '已开启轻量模式' : '已退出轻量模式'); },
+  dialog: showDialog, close: closeDialog,
+  source: value => { s.source = value; s.shelf = '全部'; render(); },
+  playlist: value => { s.playlist = Number(value); if (s.page === 'playlist') render(); else goTo('playlist'); },
+  shelf: value => { s.shelf = value; closeDialog(); if(s.page === 'discover') render(); else navigate('discover'); },
+  board: value => { s.board = Number(value); render(); },
+  searchTab: value => { s.searchTab = value; render(); },
+  library: librarySelection,
+  radioTab: value => { s.radio = value; resetRadio(); render(); },
+  previewRadio: value => { s.radio = value; resetRadio(); closeDialog(); if (s.page === 'radio') render(); else navigate('radio'); },
+  group: value => { s.group = value; s.radioPage = 0; render(); },
+  radioPage: value => { s.radioPage += Number(value); $('#radio-results').innerHTML = radioResults(); },
+  download: value => { s.download = value; render(); },
+  setting: value => { s.setting = value; render(); },
+  previewSetting: value => { s.setting = value; closeDialog(); if (s.page === 'settings') render(); else navigate('settings'); },
+  previewPlayback: playPreview,
+  preference: (value,button) => {
+    if (value === '轻量模式') s.lite = !s.lite;
+    else if (value === '启用桌面歌词') s.desktopLyrics = !s.desktopLyrics;
+    else s.preferences[value] = button.getAttribute('aria-checked') !== 'true';
+    render();
+    if (s.dialog === 'lyricsMenu') showDialog('lyricsMenu');
+  },
+  toolsTab: value => { s.dialogTab = value; s.dialogQuery = ''; showDialog('tools'); },
+  toolJump: value => { s.dialogTab = value; s.dialogQuery = ''; showDialog('tools'); },
+  playSong: value => playSong(Number(value)), playRadio: value => playRadio(Number(value)),
+  trialSong: value => { s.kind = 'radio'; playSong(Number(value)); },
+  togglePlay: () => { s.playing = !s.playing; render(); },
+  favoriteSong: value => { toggleSet(s.favorites,Number(value)); render(); },
+  favoriteRadio: value => { toggleSet(s.radioFavorites,Number(value)); render(); },
+  songMenu: value => { s.selectedSong = Number(value); showDialog('songMenu'); },
+  downloadMenu: value => { s.selectedSong = downloads[Number(value)][0]; showDialog('downloadMenu'); },
+  addLater: value => { const id = Number(value); if (!s.later.includes(id)) s.later.push(id); closeDialog(); renderQueue(); toast('已加入稍后播放'); },
+  queue: () => { closeDialog(); s.queue = !s.queue; render(); },
+  queueTab: value => { s.queueTab = value; renderQueue(); },
+  removeQueue: value => { const key = s.queueTab === '稍后播放' ? 'later' : 'queueSongs'; s[key] = s[key].filter(i => i !== Number(value)); renderQueue(); },
+  mode: () => { s.mode = (s.mode+1)%4; render(); toast(['顺序播放','列表循环','随机播放','单曲循环'][s.mode]); },
+  step: value => { const n = Number(value); if (s.kind === 'radio') playRadio((s.station+n+stations.length)%stations.length); else playSong((s.song+n+songs.length)%songs.length); },
+  desktop: () => { closeDialog(); s.desktopLyrics = !s.desktopLyrics; render(); },
+  mute: () => { s.volume = s.volume ? 0 : 62; renderPlayer(); },
+  timer: value => { s.timer = value; closeDialog(); toast(value === '关闭' ? '已关闭定时停止' : `定时停止 · ${value}`); },
+  offset: value => { s.offset = value === 'reset' ? 0 : s.offset+Number(value); showDialog('lyricOffset'); },
+  addDislike: value => { if (!disliked.includes(value)) disliked.push(value); showDialog('dislike'); },
+  removeDislike: value => { disliked.splice(Number(value),1); showDialog('dislike'); },
+  mock: (value,button) => { closeDialog(); toast(button.dataset.message || value || '已完成示例操作'); },
+};
+function suggestionItems(query) {
+  if (!query.trim()) return [];
+  return [
+    ...songs.filter(song => matches(song.slice(0,3),query)).map(([label]) => [label,'歌曲']),
+    ...playlists.filter(list => matches(list.slice(0,2),query)).map(([label]) => [label,'歌单']),
+  ].slice(0,5);
+}
+function updateSuggestions() {
+  const suggestions = $('#suggestions');
+  const items = suggestionItems($('#global-search').value);
+  suggestions.hidden = items.length === 0;
+  suggestions.innerHTML = items.length ? `<h3>搜索建议</h3>${items.map(([label,category]) => `<button type="button" data-action="useSuggestion" data-value="${safe(label)}">${icon('search')}<span class="ellipsize">${safe(label)}</span><small>${category}</small></button>`).join('')}` : '';
+}
+function submitSearch(query) {
+  s.search = query.trim();
+  $('#suggestions').hidden = true;
+  if (s.page === 'search') render();
+  else navigate('search');
+}
+$('#global-search').addEventListener('focus',updateSuggestions);
+$('#global-form').addEventListener('focusout',event => {
+  if (!event.currentTarget.contains(event.relatedTarget)) $('#suggestions').hidden = true;
+});
+document.addEventListener('click',event => {
+  const button = event.target.closest('[data-action]');
+  if (button && actions[button.dataset.action]) actions[button.dataset.action](button.dataset.value ?? '',button);
+  else if (s.navOpen && event.target.closest('a[href^="#"]')) { s.navOpen = false; $('#navigation').classList.remove('open'); }
+});
+$('#dialog').addEventListener('cancel',event => { event.preventDefault(); closeDialog(); });
+document.addEventListener('submit',event => {
+  event.preventDefault();
+  const form = event.target;
+  if (form.id === 'global-form' || form.id === 'page-search') {
+    submitSearch($(form.id === 'global-form' ? '#global-search' : '#page-search-input').value);
+  }
+  if (form.id !== 'dialog-form') return;
+  const values = new FormData(form);
+  switch (form.dataset.submit) {
+    case 'addRadio': {
+      const id = stations.push([values.get('电台名称'),'自定义电台','自定义',values.get('国家或地区'),values.get('标签') || '自定义','#e0ece1','#23644e'])-1;
+      s.radioFavorites.add(id); s.radio = 'favorites'; resetRadio(); closeDialog(); render(); navigate('radio'); toast('已添加到电台收藏'); break;
+    }
+    case 'dislike': if (values.get('歌曲名称').trim()) actions.addDislike(values.get('歌曲名称').trim()); break;
+    case 'newList': s.library = libraryLists.push([values.get('歌单名称'),[]])-1; s.libraryQuery = ''; closeDialog(); render(); navigate('library'); toast('已创建歌单'); break;
+    case 'rename': libraryLists[s.library][0] = values.get('歌单名称'); closeDialog(); render(); toast('已重命名歌单'); break;
+    default: closeDialog(); toast('已完成示例操作');
+  }
+});
+document.addEventListener('change',event => {
+  const input = event.target;
+  const key = input.dataset.change;
+  if (key === 'searchSource') { s.searchSource = input.value; render(); }
+  else if (key && actions[key]) actions[key](input.value,input);
+  if (input.dataset.pref) s.preferences[input.dataset.pref] = input.value;
+  if (input.id === 'volume' && (+input.value === 0 || !s.volume)) renderPlayer();
+});
+document.addEventListener('input',event => {
+  const input = event.target;
+  if (input.id === 'global-search') updateSuggestions();
+  if (input.id === 'library-filter') {
+    s.libraryQuery = input.value;
+    const ids = (s.library === 0 ? [...s.favorites] : libraryLists[s.library][1]).filter(i => matches(songs[i].slice(0,3),s.libraryQuery));
+    $('#library-results').innerHTML = songRows(ids);
+  }
+  if (input.id === 'radio-filter') { s.radioQuery = input.value; s.radioPage = 0; $('#radio-results').innerHTML = radioResults(); }
+  if (input.id === 'tool-filter') { s.dialogQuery = input.value; $('#tool-results').innerHTML = toolResults(); }
+  if (input.id === 'volume') s.volume = Number(input.value);
+  if (input.matches('.seek')) {
+    s.progress = Number(input.value);
+    document.querySelectorAll('.seek').forEach(slider => { if (slider !== input) slider.value = s.progress; });
+    document.querySelectorAll('.position').forEach(time => { time.textContent = clock(s.progress); });
+  }
+});
+window.addEventListener('hashchange',() => {
+  const page = location.hash.slice(1);
+  if (validPages.has(page)) enter(page);
+});
+document.addEventListener('keydown',event => {
+  if (event.key === 'Escape') $('#suggestions').hidden = true;
+  if (!(event.ctrlKey || event.metaKey)) return;
+  if (event.key.toLowerCase() === 'k') { event.preventDefault(); actions.toolJump('命令'); }
+  if (event.key.toLowerCase() === 'f') { event.preventDefault(); closeDialog(); $('#global-search').focus(); }
+});
+$('#brand-icon').innerHTML = icon('logo');
+$('#hamburger').innerHTML = icon('menu');
+$('#back').innerHTML = icon('back');
+$('#search-icon').innerHTML = icon('search');
+const start = location.hash.slice(1);
+if (validPages.has(start)) s.page = start;
+render();
+})();
+</script>
+</body>
+</html>

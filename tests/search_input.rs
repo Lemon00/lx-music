@@ -71,9 +71,24 @@ fn settle() {
 }
 
 fn press_on(window: &gtk::ApplicationWindow, target: &impl IsA<gtk::Widget>) {
-    let bounds = target.compute_bounds(window).unwrap();
-    let click_x = f64::from(bounds.x() + bounds.width() / 2.0);
-    let click_y = f64::from(bounds.y() + bounds.height() / 2.0);
+    // Resizing can queue a compact-header allocation after the ordinary settle.
+    // Only synthesize a click once the target actually occupies the hit location.
+    let target = target.as_ref();
+    let (click_x, click_y) = (0..10)
+        .find_map(|_| {
+            settle();
+            let bounds = target.compute_bounds(window)?;
+            if !target.is_mapped() || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+                return None;
+            }
+            let x = f64::from(bounds.x() + bounds.width() / 2.0);
+            let y = f64::from(bounds.y() + bounds.height() / 2.0);
+            window
+                .pick(x, y, gtk::PickFlags::DEFAULT)
+                .filter(|picked| picked == target || picked.is_ancestor(target))
+                .map(|_| (x, y))
+        })
+        .expect("click target must be visible and hit-testable after layout settles");
     for click in controllers::<gtk::GestureClick>(window) {
         if click.propagation_phase() == gtk::PropagationPhase::Capture {
             click.emit_by_name::<()>("pressed", &[&1i32, &click_x, &click_y]);
@@ -154,7 +169,13 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
     entry.set_text("晴");
     settle();
     assert!(popover.is_visible());
-    assert!(text.has_focus(), "suggestions must not steal entry focus");
+    assert!(
+        text.has_focus(),
+        "suggestions must not steal entry focus: active={}, root focus={:?}, text is_focus={}",
+        fixture.window.is_active(),
+        gtk::prelude::RootExt::focus(&fixture.window),
+        text.is_focus()
+    );
     assert!(keys.emit_by_name::<bool>(
         "key-pressed",
         &[
@@ -177,8 +198,8 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
         popover.is_visible(),
         "clicking the entry must preserve suggestions"
     );
-    // The initial page is configurable; the header always has a non-focusable label.
-    let title = find_widget::<gtk::Label>(&fixture.window, "lx-app-title").unwrap();
+    // The brand mark stays visible in both compact and wide headers.
+    let title = find_widget::<gtk::Label>(&fixture.window, "lx-brand-mark").unwrap();
     press_on(&fixture.window, &title);
     settle();
     if popover.is_visible() {

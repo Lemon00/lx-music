@@ -19,11 +19,13 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+mod radio;
 #[cfg(test)]
 mod tests;
 mod tools;
 use lx_music_core::application::commands::{CommandOutcome, ToolJobs, ToolPage, ToolRequest};
 use lx_music_core::application::relink::Cancellation;
+use lx_music_core::radio::models::{RadioCategory, RadioGroupSummary, RadioPage, SyncReport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -34,10 +36,11 @@ pub enum Tab {
     Downloads,
     Lyrics,
     Settings,
+    Radio,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Search,
         Tab::Playlists,
         Tab::Leaderboard,
@@ -45,6 +48,7 @@ impl Tab {
         Tab::Downloads,
         Tab::Lyrics,
         Tab::Settings,
+        Tab::Radio,
     ];
 
     pub fn label(self) -> &'static str {
@@ -56,6 +60,7 @@ impl Tab {
             Tab::Downloads => "5 下载",
             Tab::Lyrics => "6 歌词",
             Tab::Settings => "7 设置",
+            Tab::Radio => "8 电台",
         }
     }
 }
@@ -67,6 +72,9 @@ pub enum InputMode {
     PlaylistSearch,
     CreatePlaylist,
     RenamePlaylist,
+    RadioSearch,
+    RadioAddName,
+    RadioAddUrl,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +125,16 @@ pub enum AsyncMsg {
     SettingsChanged,
     LibraryChanged,
     DownloadsChanged,
+    RadioChanged,
+    RadioLoaded {
+        gen: u64,
+        cat: RadioCategory,
+        group: String,
+        online: bool,
+        groups: Vec<RadioGroupSummary>,
+        result: Result<RadioPage, String>,
+    },
+    RadioSyncDone(Result<SyncReport, String>),
     Toast(String),
 }
 
@@ -209,6 +227,10 @@ pub struct App {
     pub settings_idx: usize,
     pub user_apis: Vec<UserApiInfo>,
 
+    // Tab 8: Radio
+    pub radio: radio::RadioState,
+    radio_gen: Arc<AtomicU64>,
+
     pub lyric_fetched_for: Option<String>,
 }
 
@@ -284,6 +306,8 @@ impl App {
             download_idx: 0,
             settings_idx: 0,
             user_apis: Vec::new(),
+            radio: radio::RadioState::default(),
+            radio_gen: Arc::new(AtomicU64::new(0)),
             lyric_fetched_for: None,
         };
         app.refresh_library();
@@ -405,7 +429,8 @@ impl App {
             || self.playlist_loading
             || (self.tab == Tab::Search && self.search_loading)
             || (self.tab == Tab::Leaderboard && self.board_loading)
-            || (self.tab == Tab::SongList && self.songlist_loading);
+            || (self.tab == Tab::SongList && self.songlist_loading)
+            || (self.tab == Tab::Radio && (self.radio.loading || self.radio.syncing));
         let interval = if loading || settling || (playing && self.fx.fx_enabled) {
             Some(Duration::from_millis(65))
         } else if playing {
@@ -589,6 +614,36 @@ impl App {
                 }
             }
             AsyncMsg::DownloadsChanged => self.refresh_downloads(),
+            AsyncMsg::RadioChanged => {
+                self.radio.syncing = self.state.radio.sync_progress().active;
+                if self.tab == Tab::Radio
+                    && !self.radio.online
+                    && self.state.radio.revision() != self.radio.last_revision
+                {
+                    self.refresh_radio();
+                }
+            }
+            AsyncMsg::RadioLoaded {
+                gen,
+                cat,
+                group,
+                online,
+                groups,
+                result,
+            } => self.on_radio_loaded(gen, cat, group, online, groups, result),
+            AsyncMsg::RadioSyncDone(result) => {
+                self.radio.syncing = false;
+                match result {
+                    Ok(report) => {
+                        self.show_toast(format!(
+                            "电台同步完成: {} 台 (国内 {} / 国外 {})",
+                            report.unique, report.domestic, report.foreign
+                        ));
+                        self.refresh_radio();
+                    }
+                    Err(e) => self.show_toast(format!("同步失败: {e}")),
+                }
+            }
             AsyncMsg::Toast(msg) => self.show_toast(msg),
         }
     }
@@ -662,6 +717,10 @@ impl App {
             self.playlist_focus_right = true;
             self.input_buf = self.playlist_query.clone();
             self.input_mode = InputMode::PlaylistSearch;
+        } else if self.tab == Tab::Radio {
+            self.radio.focus_right = true;
+            self.input_buf = self.radio.query.clone();
+            self.input_mode = InputMode::RadioSearch;
         } else {
             self.tab = Tab::Search;
             self.input_buf = self.search_query.clone();
@@ -734,6 +793,7 @@ impl App {
             KeyCode::Char('5') => self.switch_tab(Tab::Downloads),
             KeyCode::Char('6') => self.switch_tab(Tab::Lyrics),
             KeyCode::Char('7') => self.switch_tab(Tab::Settings),
+            KeyCode::Char('8') => self.switch_tab(Tab::Radio),
             KeyCode::Char(' ') => self.state.player.toggle(),
             KeyCode::Char('>') | KeyCode::Char('N') => self.state.player.next(),
             KeyCode::Char('<') | KeyCode::Char('P') => self.state.player.prev(),
@@ -795,6 +855,7 @@ impl App {
             Tab::Downloads => self.refresh_downloads(),
             Tab::Settings => self.refresh_user_apis(),
             Tab::Playlists => self.refresh_library(),
+            Tab::Radio => self.refresh_radio(),
             _ => {}
         }
     }
@@ -854,6 +915,24 @@ impl App {
                                     Err(e) => self.show_toast(format!("重命名失败: {e}")),
                                 }
                             }
+                        }
+                    }
+                    InputMode::RadioSearch => {
+                        self.radio.query = text;
+                        self.radio.page = 1;
+                        self.radio.station_idx = 0;
+                        self.refresh_radio();
+                    }
+                    InputMode::RadioAddName => {
+                        if !text.is_empty() {
+                            self.radio.add_name = text;
+                            self.input_buf.clear();
+                            self.input_mode = InputMode::RadioAddUrl;
+                        }
+                    }
+                    InputMode::RadioAddUrl => {
+                        if !text.is_empty() {
+                            self.submit_custom_radio(text);
                         }
                     }
                     InputMode::Normal => {}
@@ -919,6 +998,7 @@ impl App {
             Tab::Downloads => self.handle_download_key(key),
             Tab::Lyrics => self.handle_lyric_key(key),
             Tab::Settings => self.handle_settings_key(key),
+            Tab::Radio => self.handle_radio_key(key),
         }
     }
 

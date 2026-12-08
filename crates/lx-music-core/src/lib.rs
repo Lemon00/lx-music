@@ -7,6 +7,7 @@ pub mod application;
 pub mod core;
 pub mod player;
 pub mod plugin;
+pub mod radio;
 pub mod services;
 pub mod source;
 #[cfg(test)]

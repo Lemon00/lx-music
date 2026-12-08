@@ -22,6 +22,35 @@ pub fn build(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     page.set_vexpand(true);
     page.set_hexpand(true);
 
+    let heading = Label::new(Some("偏好设置"));
+    heading.add_css_class("lx-page-title");
+    heading.set_xalign(0.0);
+    heading.set_margin_bottom(16);
+    page.append(&heading);
+
+    let tab_items = SettingTab::all();
+    let tab_names: Vec<_> = tab_items.iter().map(|(_, title)| *title).collect();
+    let compact_nav = DropDown::from_strings(&tab_names);
+    compact_nav.add_css_class("lx-setting-compact-nav");
+    compact_nav.set_tooltip_text(Some("选择设置分类"));
+    compact_nav.set_halign(Align::Start);
+    compact_nav.set_margin_bottom(12);
+    compact_nav.set_selected(
+        tab_items
+            .iter()
+            .position(|(tab, _)| *tab == *state.navigation.setting_tab.lock())
+            .unwrap_or(0) as u32,
+    );
+    compact_nav.set_visible(window.has_css_class("lx-compact"));
+    let state_nav = state.clone();
+    compact_nav.connect_selected_notify(move |dropdown| {
+        if let Some((tab, _)) = SettingTab::all().get(dropdown.selected() as usize) {
+            *state_nav.navigation.setting_tab.lock() = *tab;
+            crate::ui::bus::emit(crate::ui::bus::UiWake::Settings);
+        }
+    });
+    page.append(&compact_nav);
+
     let nav = GtkBox::new(Orientation::Vertical, 2);
     nav.add_css_class("lx-setting-nav");
     let nav_buttons = Rc::new(RefCell::new(Vec::new()));
@@ -103,8 +132,20 @@ pub fn build(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
         .build();
     nav_scroll.add_css_class("lx-setting-nav-scroll");
     nav_scroll.set_has_frame(false);
+    nav_scroll.set_visible(!window.has_css_class("lx-compact"));
+    let nav_weak = nav_scroll.downgrade();
+    let dropdown_weak = compact_nav.downgrade();
+    window.connect_css_classes_notify(move |window| {
+        let compact = window.has_css_class("lx-compact");
+        if let Some(nav) = nav_weak.upgrade() {
+            nav.set_visible(!compact);
+        }
+        if let Some(dropdown) = dropdown_weak.upgrade() {
+            dropdown.set_visible(compact);
+        }
+    });
     // Preview pins the settings rail capsule to 172px.
-    nav_scroll.set_size_request(172, -1);
+    nav_scroll.set_size_request(150, -1);
     nav_scroll.set_hexpand(false);
     nav.set_hexpand(true);
     nav.set_vexpand(true);
@@ -114,7 +155,7 @@ pub fn build(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     content.set_hexpand(true);
     content.set_halign(Align::Fill);
     content.set_valign(Align::Start);
-    content.set_size_request(640, -1);
+    content.set_size_request(420, -1);
     fill_settings(&content, state, window);
 
     let state_c = state.clone();
@@ -133,6 +174,13 @@ pub fn build(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
             return;
         }
         let current_tab = *state_c.navigation.setting_tab.lock();
+        let selected = SettingTab::all()
+            .iter()
+            .position(|(tab, _)| *tab == current_tab)
+            .unwrap_or(0) as u32;
+        if compact_nav.selected() != selected {
+            compact_nav.set_selected(selected);
+        }
         let current = (
             current_tab,
             state_c
@@ -1489,16 +1537,17 @@ fn fill_hotkey(box_: &GtkBox, state: &Arc<AppState>) {
 }
 
 fn setting_card(parent: &GtkBox, title: &str) -> GtkBox {
+    let card = GtkBox::new(Orientation::Vertical, 0);
+    card.add_css_class("lx-setting-card");
+    card.set_hexpand(true);
     if !title.is_empty() {
         let heading = Label::new(Some(title));
         heading.add_css_class("lx-setting-card-title");
         heading.set_halign(Align::Start);
         heading.set_xalign(0.0);
-        parent.append(&heading);
+        heading.set_margin_bottom(8);
+        card.append(&heading);
     }
-    let card = GtkBox::new(Orientation::Vertical, 0);
-    card.add_css_class("lx-setting-card");
-    card.set_hexpand(true);
     parent.append(&card);
     card
 }

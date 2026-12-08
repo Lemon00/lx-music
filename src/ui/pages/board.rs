@@ -17,7 +17,39 @@ use std::sync::Arc;
 pub(in crate::ui) fn build_board_page(state: &Arc<AppState>) -> GtkBox {
     let page = page_frame();
     page.add_css_class("lx-list-page");
+    page.add_css_class("lx-board-page");
     page.set_spacing(0);
+
+    let heading = GtkBox::new(Orientation::Horizontal, 12);
+    heading.add_css_class("lx-module-heading");
+    let heading_title = Label::new(Some("巅峰榜单"));
+    heading_title.add_css_class("lx-page-title");
+    heading_title.set_hexpand(true);
+    heading_title.set_xalign(0.0);
+    heading.append(&heading_title);
+    let source_bar = GtkBox::new(Orientation::Horizontal, 0);
+    source_bar.add_css_class("lx-segmented");
+    source_bar.add_css_class("lx-board-sources");
+    let mut leader: Option<gtk::ToggleButton> = None;
+    for source in discovery_sources(state) {
+        let button = gtk::ToggleButton::with_label(source.short());
+        button.set_group(leader.as_ref());
+        if leader.is_none() {
+            leader = Some(button.clone());
+        }
+        button.set_active(state.navigation.board_source.lock().as_str() == source.id());
+        let state = state.clone();
+        button.connect_toggled(move |button| {
+            if button.is_active() {
+                *state.navigation.board_source.lock() = source.id().into();
+                state.navigation.selected_board_id.lock().clear();
+                bus::emit(UiWake::Data);
+            }
+        });
+        source_bar.append(&button);
+    }
+    heading.append(&source_bar);
+    page.append(&heading);
 
     // ---- left rail: official leaderboards
     let card = GtkBox::new(Orientation::Vertical, 0);
@@ -75,12 +107,18 @@ pub(in crate::ui) fn build_board_page(state: &Arc<AppState>) -> GtkBox {
     let head = GtkBox::new(Orientation::Horizontal, 0);
     let title = Label::new(Some("排行榜"));
     title.add_css_class("lx-list-title");
+    title.set_ellipsize(EllipsizeMode::End);
+    title.set_max_width_chars(1);
+    title.set_hexpand(true);
+    title.set_xalign(0.0);
     title.set_valign(Align::End);
     let subtitle = Label::new(None);
     subtitle.add_css_class("lx-page-count");
     subtitle.set_margin_start(12);
     subtitle.set_margin_bottom(4);
     subtitle.set_valign(Align::End);
+    subtitle.set_ellipsize(EllipsizeMode::End);
+    subtitle.set_max_width_chars(16);
     head.append(&title);
     head.append(&subtitle);
     let spacer = GtkBox::new(Orientation::Horizontal, 0);
@@ -100,14 +138,22 @@ pub(in crate::ui) fn build_board_page(state: &Arc<AppState>) -> GtkBox {
     play_all.add_css_class("lx-pill-primary");
     head.append(&play_all);
     right.append(&head);
+    right.append(&music_table_head(RowStyle::BOARD));
 
     let scroll = ScrolledWindow::builder()
         .hexpand(true)
         .vexpand(true)
+        .hscrollbar_policy(PolicyType::Never)
         .margin_top(14)
         .child(&songs)
         .build();
-    right.append(&scroll);
+    let status = components::page_state::PageState::new("view-sort-descending-symbolic");
+    status.show("正在加载榜单", "选择音乐平台，发现正在流行的歌曲");
+    let overlay = gtk::Overlay::new();
+    overlay.set_vexpand(true);
+    overlay.set_child(Some(&scroll));
+    overlay.add_overlay(&status.widget);
+    right.append(&overlay);
 
     let body = components::library_split::build(&card, &right);
     page.append(&body);
@@ -161,42 +207,23 @@ pub(in crate::ui) fn build_board_page(state: &Arc<AppState>) -> GtkBox {
         }
     });
 
-    // Platform switcher + manual refresh live in the card's overflow menu.
+    // Platforms stay visible in the heading; the rail menu reloads the index.
     {
         let pop = Popover::new();
         pop.add_css_class("lx-menu-popover");
         let pop_box = GtkBox::new(Orientation::Vertical, 2);
-        for src in discovery_sources(state) {
-            let item = Button::with_label(src.short());
-            item.add_css_class("lx-menu-item");
-            item.set_halign(Align::Fill);
-            let state_s = state.clone();
-            let cached = cached_boards.clone();
-            let fetched = fetched_boards.clone();
-            let pop_c = pop.downgrade();
-            let fetch = fetch_boards.clone();
-            item.connect_clicked(move |_| {
-                *state_s.navigation.board_source.lock() = src.id().to_string();
-                state_s.navigation.selected_board_id.lock().clear();
-                cached.borrow_mut().clear();
-                *fetched.borrow_mut() = None;
-                if let Some(pop) = pop_c.upgrade() {
-                    pop.popdown();
-                }
-                fetch();
-            });
-            pop_box.append(&item);
-        }
         let refresh_item = Button::with_label("刷新榜单");
         refresh_item.add_css_class("lx-menu-item");
         refresh_item.set_halign(Align::Fill);
         {
             let pop_c = pop.downgrade();
             let fetch = fetch_boards.clone();
+            let state = state.clone();
             refresh_item.connect_clicked(move |_| {
                 if let Some(pop) = pop_c.upgrade() {
                     pop.popdown();
                 }
+                state.source_epoch.fetch_add(1, Ordering::Relaxed);
                 fetch();
             });
         }
@@ -236,6 +263,8 @@ pub(in crate::ui) fn build_board_page(state: &Arc<AppState>) -> GtkBox {
                 Err(error) => {
                     *fetched_boards_c.borrow_mut() = Some(key);
                     board_hint_c.set_text(&format!("榜单加载失败: {error}"));
+                    status.show("榜单加载失败", "请切换音乐平台，或点击顶栏刷新重试。");
+                    play_all.set_sensitive(false);
                     return;
                 }
             };
@@ -308,12 +337,21 @@ pub(in crate::ui) fn build_board_page(state: &Arc<AppState>) -> GtkBox {
                 Ok(list) => list,
                 Err(error) => {
                     subtitle_c.set_text(&format!("榜单歌曲加载失败: {error}"));
+                    status.show("歌曲加载失败", "请切换榜单，或点击顶栏刷新重试。");
+                    play_all.set_sensitive(false);
                     return;
                 }
             };
             let list: Arc<[MusicInfo]> = Arc::from(list);
-            title_c.set_text(&format!("{name} · Top 100"));
+            title_c.set_text(&name);
+            title_c.set_tooltip_text(Some(&name));
             subtitle_c.set_text(&format!("共 {} 首", list.len()));
+            play_all.set_sensitive(!list.is_empty());
+            if list.is_empty() {
+                status.show("暂无榜单歌曲", "试试其他榜单，稍后也可以重新加载。");
+            } else {
+                status.hide();
+            }
             set_virtual_music_list(
                 &state_l2,
                 &song_store_c,
@@ -327,6 +365,8 @@ pub(in crate::ui) fn build_board_page(state: &Arc<AppState>) -> GtkBox {
             return;
         }
         *last_board_c.borrow_mut() = Some(current.clone());
+        play_all.set_sensitive(false);
+        status.show("正在加载榜单", "正在获取所选平台的榜单内容…");
         set_virtual_music_list(
             &state_l2,
             &song_store_c,
@@ -336,6 +376,9 @@ pub(in crate::ui) fn build_board_page(state: &Arc<AppState>) -> GtkBox {
             "",
         );
         if current.1.is_empty() {
+            if !boards_loading.get() {
+                status.show("请选择一个榜单", "从左侧榜单开始，或切换音乐平台。");
+            }
             set_virtual_music_list(
                 &state_l2,
                 &song_store_c,

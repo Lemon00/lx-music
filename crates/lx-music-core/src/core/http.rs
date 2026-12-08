@@ -54,7 +54,7 @@ impl HttpClient {
     }
 }
 
-fn proxy_fingerprint(settings: &Settings) -> anyhow::Result<String> {
+pub(crate) fn proxy_fingerprint(settings: &Settings) -> anyhow::Result<String> {
     if !settings.proxy_enable {
         return Ok(String::new());
     }

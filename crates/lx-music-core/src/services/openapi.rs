@@ -276,26 +276,39 @@ fn split_url(url: &str) -> Result<(String, HashMap<String, String>), &'static st
 }
 
 fn status_json(player: &Player) -> String {
-    let music = player.current();
+    let snap = player.now_playing_snapshot();
     serde_json::json!({
         "ok": true,
-        "playing": player.is_playing(),
+        "playing": snap.is_playing,
+        "isLive": snap.is_live,
+        "canSeek": snap.can_seek,
+        "buffering": snap.is_buffering,
+        "liveTitle": if snap.is_live { Some(&snap.subtitle) } else { None },
         "status": player.status(),
         "progress": player.progress(),
-        "positionMs": player.position_ms(),
-        "durationMs": player.duration_ms(),
+        "positionMs": snap.elapsed_ms,
+        "durationMs": snap.duration_ms,
         "volume": player.volume(),
         "mode": format!("{:?}", player.mode()),
         "index": player.index(),
         "listId": player.queue_list_id(),
         "queueSize": player.queue_len(),
         "muted": player.is_muted(),
-        "music": music.as_ref().map(|m| serde_json::json!({
+        "music": snap.track.as_ref().map(|m| serde_json::json!({
             "id": m.id,
             "name": m.name,
             "singer": m.singer,
             "album": m.album,
             "source": m.source.id(),
+        })),
+        "radio": snap.station.as_ref().map(|r| serde_json::json!({
+            "uuid": r.uuid,
+            "name": r.name,
+            "country": r.country,
+            "province": r.province,
+            "codec": r.codec,
+            "bitrate": r.bitrate,
+            "liveTitle": snap.subtitle,
         })),
     })
     .to_string()

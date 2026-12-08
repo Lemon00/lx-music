@@ -18,6 +18,8 @@ resources/icons/          应用图标（window / tray / .desktop）
 
 ## Run
 
+GTK 全模块界面参照 [界面原型](docs/ui-preview/index.html)，模块对应、响应式布局与验证命令见 [UI 优化实现与验收](docs/ui-implementation.md)。
+
 ### TUI 终端版 (`lx-music-tui`)，无需 GTK4 依赖：
 
 ```
@@ -88,6 +90,8 @@ Output: `dist/lx-music-linux-x64.tar.gz`.
 GitHub Actions: push a `v*` tag or run the `release` workflow. Artifacts are uploaded; tags also create a GitHub Release. Do not cross-compile GTK4 Windows exe from Linux.
 
 ## Data
+
+网络电台内置中文名称及多级分类，GTK/TUI 共用紧凑二进制目录、收藏与收听记录。更新 `docs/stations_full.json` 后运行 `cargo run --locked -p lx-music-core --example build_radio_catalog -- docs/stations_full.json`，再构建应用即可接入新数据。生成时排除非洲、中东及可识别的阿拉伯语台；字段约定、转换报告及旧库迁移见 [电台数据接入与更新](docs/radio-data-pipeline.md)。
 
 - Default: OS config dir `/lx-music-gtk`
 - Portable: create a `portable` folder next to the executable

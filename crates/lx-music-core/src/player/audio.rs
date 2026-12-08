@@ -2,6 +2,7 @@
 use super::{
     audio_mixer::{mixer, MixerInput},
     sound_effect::{apply_fx, SharedFx, SpectrumSource},
+    stream::LiveAudioSource,
     Player,
 };
 use parking_lot::Mutex;
@@ -30,6 +31,12 @@ pub(super) enum AudioCmd {
         /// One-shot result channel: the audio thread confirms that the device,
         /// file and decoder were really opened (or reports why they were not).
         reply: StdSender<std::result::Result<(Option<Duration>, u64), String>>,
+    },
+    PlayLive {
+        generation: u64,
+        source: LiveAudioSource,
+        volume: f32,
+        reply: StdSender<std::result::Result<(), String>>,
     },
     ControlWake,
     Pause,
@@ -271,6 +278,7 @@ pub(super) fn spawn_audio_thread(
                     if matches!(
                         cmd,
                         AudioCmd::Play { .. }
+                            | AudioCmd::PlayLive { .. }
                             | AudioCmd::Resume
                             | AudioCmd::Seek(..)
                             | AudioCmd::RefreshFx
@@ -279,6 +287,10 @@ pub(super) fn spawn_audio_thread(
                             if let Err(error) = output.resume() {
                                 match cmd {
                                     AudioCmd::Play { reply, .. } => {
+                                        let _ =
+                                            reply.send(Err(format!("恢复音频设备失败: {error}")));
+                                    }
+                                    AudioCmd::PlayLive { reply, .. } => {
                                         let _ =
                                             reply.send(Err(format!("恢复音频设备失败: {error}")));
                                     }
@@ -391,6 +403,64 @@ pub(super) fn spawn_audio_thread(
                             sink = Some(next);
                             loaded_path = Some(path);
                             let _ = reply.send(Ok((duration, start_ms)));
+                        }
+                        AudioCmd::PlayLive {
+                            generation,
+                            source,
+                            volume,
+                            reply,
+                        } => {
+                            if load_gen.load(Ordering::Relaxed) != generation {
+                                let _ = reply.send(Err("播放已取消".into()));
+                                continue;
+                            }
+                            sink_generation = None;
+                            if let Some(old) = sink.take() {
+                                old.stop();
+                            }
+                            loaded_path = None;
+                            if output.is_none() {
+                                match open_audio_output() {
+                                    Ok(opened) => output = Some(opened),
+                                    Err(e) => {
+                                        eprintln!("open audio output: {e}");
+                                        let _ = reply.send(Err(format!("音频设备打开失败: {e}")));
+                                        continue;
+                                    }
+                                }
+                            }
+                            let Some(out) = output.as_ref() else {
+                                let _ = reply.send(Err("音频输出不可用".into()));
+                                continue;
+                            };
+                            let Some(next) = out.attach_sink() else {
+                                let _ = reply.send(Err("无法创建播放通道".into()));
+                                continue;
+                            };
+                            next.set_volume(volume);
+                            next.set_speed(1.0);
+                            next.pause();
+                            if fx.needs_chain() {
+                                next.append(apply_fx(source, fx.clone(), spectrum.clone()));
+                            } else {
+                                next.append(SpectrumSource::new(
+                                    source,
+                                    fx.clone(),
+                                    spectrum.clone(),
+                                ));
+                            }
+                            let _control = control.lock();
+                            if load_gen.load(Ordering::Relaxed) != generation {
+                                next.stop();
+                                let _ = reply.send(Err("播放已取消".into()));
+                                continue;
+                            }
+                            if desired_playing.load(Ordering::Relaxed) {
+                                next.play();
+                            }
+                            sink_generation = Some(generation);
+                            sink = Some(next);
+                            let _ = reply.send(Ok(()));
                         }
                         AudioCmd::Pause => {
                             if let Some(s) = sink.as_ref() {

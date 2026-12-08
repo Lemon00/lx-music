@@ -13,7 +13,8 @@ pub(in crate::ui) use components::{
 };
 pub(crate) use pages::download::{format_bytes, show_dislike_list};
 pub(in crate::ui) use pages::{
-    board::*, download::*, list::*, play_detail::build_play_detail_page, search::*, songlist::*,
+    board::*, download::*, list::*, play_detail::build_play_detail_page, radio::build_radio_page,
+    search::*, songlist::*,
 };
 pub mod settings;
 pub mod theme;
@@ -302,6 +303,8 @@ impl MainUi {
                 *self.search_refresh.borrow_mut() = None;
             } else if name == "PlayDetail" {
                 pages::play_detail::clear();
+            } else if name == "Radio" {
+                pages::radio::clear();
             }
         }
         self.page_refresh
@@ -543,8 +546,7 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
     body.set_vexpand(true);
 
     let (sidebar, nav_buttons) = build_sidebar(&state);
-    // Match the reference card's 208px outer width without stretching it.
-    sidebar.set_size_request(208, -1);
+    set_compact_navigation(&window, &sidebar, win_w < 1040);
     sidebar.set_hexpand(false);
     sidebar.set_halign(Align::Start);
     sidebar.set_valign(Align::Fill);
@@ -567,12 +569,24 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
     main.append(&stack);
 
     let queue_drawer = build_queue_drawer(&state);
+    let queue_mini = queue_drawer.downgrade();
+    window.connect_css_classes_notify(move |window| {
+        if window.has_css_class("lx-mini") {
+            if let Some(queue) = queue_mini.upgrade() {
+                queue.set_reveal_child(false);
+                queue.set_visible(false);
+            }
+        }
+    });
 
     body.append(&sidebar);
     body.append(&main);
-    body.append(&queue_drawer);
+    let body_overlay = gtk::Overlay::new();
+    body_overlay.set_child(Some(&body));
+    queue_drawer.set_halign(Align::End);
+    body_overlay.add_overlay(&queue_drawer);
     root.append(&header);
-    root.append(&body);
+    root.append(&body_overlay);
 
     {
         let mini_mode = Rc::new(std::cell::Cell::new(false));
@@ -645,12 +659,21 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
     window.connect_css_classes_notify(move |window| {
         if let Some(toast) = toast_weak.upgrade() {
             let mini = window.has_css_class("lx-mini");
-            toast.set_margin_bottom(if mini { 66 } else { 120 });
-            toast.set_max_width_chars(if mini { 32 } else { 48 });
+            toast.set_valign(if mini { Align::Start } else { Align::End });
+            toast.set_margin_top(if mini { 12 } else { 0 });
+            toast.set_margin_bottom(if mini { 0 } else { 120 });
+            toast.set_max_width_chars(if mini { 20 } else { 48 });
         }
     });
     let overlay = gtk::Overlay::new();
-    overlay.set_child(Some(&root));
+    let shell_window = window.downgrade();
+    let shell_sidebar = sidebar.downgrade();
+    let shell = components::adaptive_shell::AdaptiveShell::new(&root, move |compact| {
+        if let (Some(window), Some(sidebar)) = (shell_window.upgrade(), shell_sidebar.upgrade()) {
+            set_compact_navigation(&window, &sidebar, compact);
+        }
+    });
+    overlay.set_child(Some(&shell));
     overlay.add_overlay(&toast);
 
     let lyric_win: Rc<RefCell<Option<Window>>> = Rc::new(RefCell::new(None));
@@ -668,6 +691,7 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
                 crate::application::state::AppEvent::SourcesChanged => UiWake::Data,
                 crate::application::state::AppEvent::SettingsChanged => UiWake::Settings,
                 crate::application::state::AppEvent::Notification => UiWake::Toast,
+                crate::application::state::AppEvent::RadioChanged => UiWake::Data,
             })
         }),
         stack: stack.clone(),
@@ -809,6 +833,7 @@ fn ensure_page(stack: &Stack, page: Page, state: &Arc<AppState>, window: &Applic
         Page::Download => build_download_page(state),
         Page::Setting => crate::ui::settings::build(state, window),
         Page::PlayDetail => build_play_detail_page(state),
+        Page::Radio => build_radio_page(state, window),
     };
     stack.add_named(&child, Some(name));
 }
@@ -1231,6 +1256,7 @@ pub fn shutdown() {
     PLAYBAR_POLICY_HOOK.with(|slot| slot.borrow_mut().take());
     desktop_lyric::clear_sync();
     pages::play_detail::clear();
+    pages::radio::clear();
     components::queue_drawer::clear();
     TOGGLE_SRC_APPLY.with(|slot| slot.borrow_mut().take());
     COVER_APPLY.with(|slot| slot.borrow_mut().take());
