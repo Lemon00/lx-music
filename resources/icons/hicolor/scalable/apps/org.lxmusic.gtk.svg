@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>LX Music · Celadon</title>
+  <defs>
+    <linearGradient id="tile" x1="48" y1="32" x2="456" y2="488" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#347b79"/><stop offset="1" stop-color="#123e47"/>
+    </linearGradient>
+    <linearGradient id="groove" x1="112" y1="104" x2="416" y2="400" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#b9e4d8"/><stop offset="1" stop-color="#70bbb6"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#tile)"/>
+  <rect x="17" y="17" width="478" height="478" rx="111" fill="none" stroke="#d5f1e9" stroke-opacity=".14" stroke-width="2"/>
+  <path d="M361 143A151 151 0 1 0 390 322" fill="none" stroke="url(#groove)" stroke-opacity=".52" stroke-width="18" stroke-linecap="round"/>
+  <path d="M334 176A108 108 0 1 0 349 313" fill="none" stroke="#b6ded3" stroke-opacity=".20" stroke-width="8" stroke-linecap="round"/>
+  <path d="M279 304V180Q279 165 294 161L358 142Q371 138 371 152V189Q371 200 359 204L310 218V305Z" fill="#faf3df"/>
+  <ellipse cx="266" cy="315" rx="48" ry="35" transform="rotate(-22 266 315)" fill="#faf3df"/>
+  <circle cx="365" cy="366" r="14" fill="#d9b577"/>
+</svg>

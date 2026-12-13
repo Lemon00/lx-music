@@ -124,7 +124,11 @@ impl FxState {
             self.beat_flash = (self.beat_flash - 0.11).max(0.0);
         }
 
-        let speed = if playing { 0.06 + self.bass_energy * 0.14 } else { 0.015 };
+        let speed = if playing {
+            0.06 + self.bass_energy * 0.14
+        } else {
+            0.015
+        };
         self.ring_phase = (self.ring_phase + speed) % 1.0;
 
         for i in 0..self.matrix_drops.len() {
@@ -170,7 +174,11 @@ impl FxState {
                 )
             };
             let glyph_idx = ((self.next_rand() * 100.0) as usize)
-                % if playing && self.beat_flash > 0.25 { 6 } else { 4 };
+                % if playing && self.beat_flash > 0.25 {
+                    6
+                } else {
+                    4
+                };
             self.particles.push(Particle {
                 x,
                 y,
@@ -229,7 +237,9 @@ impl<'a> Widget for StarfieldWidget<'a> {
             } else {
                 PARTICLE_GLYPHS[p.glyph_idx % PARTICLE_GLYPHS.len()]
             };
-            buf.get_mut(px, py).set_char(ch).set_style(Style::default().fg(color));
+            buf.get_mut(px, py)
+                .set_char(ch)
+                .set_style(Style::default().fg(color));
             if p.shooting && px > area.x {
                 let can_tail = buf.get(px - 1, py).symbol == " "
                     && (px - 1 == area.x || buf.get(px - 2, py).symbol.width() <= 1);
@@ -315,7 +325,11 @@ impl<'a> Widget for SpectrumWidget<'a> {
                         let color = self.theme.spectrum_color(ratio);
                         let filled = total_eighths.saturating_sub(d * 8);
                         if filled > 0 {
-                            let up_ch = if filled >= 8 { '█' } else { BLOCKS[filled - 1] };
+                            let up_ch = if filled >= 8 {
+                                '█'
+                            } else {
+                                BLOCKS[filled - 1]
+                            };
                             let down_ch = if filled >= 8 {
                                 '█'
                             } else {
@@ -350,7 +364,8 @@ impl<'a> Widget for SpectrumWidget<'a> {
                         * (rows.saturating_sub(1)) as f32)
                         .round() as usize)
                         .min(rows - 1);
-                    let y2 = (((1.0 - ((p2.cos() * 0.5 + 0.5) * (amp * 0.75) + (1.0 - amp * 0.75) * 0.5))
+                    let y2 = (((1.0
+                        - ((p2.cos() * 0.5 + 0.5) * (amp * 0.75) + (1.0 - amp * 0.75) * 0.5))
                         * (rows.saturating_sub(1)) as f32)
                         .round() as usize)
                         .min(rows - 1);
@@ -373,7 +388,8 @@ impl<'a> Widget for SpectrumWidget<'a> {
                     for r in 0..rows {
                         let dist = head_row - r as isize;
                         if dist >= 0 && dist < trail {
-                            let glyph = MATRIX_GLYPHS[(x + r + (self.tick as usize / 2)) % MATRIX_GLYPHS.len()];
+                            let glyph = MATRIX_GLYPHS
+                                [(x + r + (self.tick as usize / 2)) % MATRIX_GLYPHS.len()];
                             let color = if dist == 0 {
                                 self.theme.accent_ink
                             } else if dist <= 2 {
@@ -404,7 +420,11 @@ impl<'a> Widget for SpectrumWidget<'a> {
                         let dist = (dx * dx + dy * dy).sqrt() / max_r;
                         let ring_dist = ((dist - self.fx.ring_phase).rem_euclid(0.45)) * 2.2;
                         let ch = if dist < 0.22 * energy {
-                            if self.fx.beat_flash > 0.4 { '★' } else { '◉' }
+                            if self.fx.beat_flash > 0.4 {
+                                '★'
+                            } else {
+                                '◉'
+                            }
                         } else if ring_dist < 0.14 {
                             '○'
                         } else if ring_dist < 0.24 && self.playing {
@@ -684,7 +704,11 @@ pub fn progress_line(
         spans.push(Span::styled("━", Style::default().fg(color)));
     }
     let knob = if playing {
-        if fx_enabled && (tick / 4) % 2 == 0 { "◉" } else { "●" }
+        if fx_enabled && (tick / 4) % 2 == 0 {
+            "◉"
+        } else {
+            "●"
+        }
     } else {
         "◆"
     };

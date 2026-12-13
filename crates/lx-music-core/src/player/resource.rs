@@ -68,11 +68,13 @@ pub(super) fn resolve_playable(
             format!("{}|{}|{}", music.id, quality.as_str(), namespace).as_bytes()
         ))
     );
-    if let Some(url) = db.get_url(&cache_key) {
+    if let Some(url) = db.read_url(&cache_key).map_err(|error| error.to_string())? {
         match cache_remote(sources.http(), &cache_key, &url, cancelled) {
             Ok(path) => return Ok(path),
             Err(_) if cancelled() => return Err("播放已取消".into()),
-            Err(_) => db.delete_url(&cache_key),
+            Err(_) => db
+                .invalidate_url(&cache_key)
+                .map_err(|error| error.to_string())?,
         }
     }
     let url = sources
@@ -410,7 +412,13 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            stream.read(&mut [0; 4096]).unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+                assert!(request.len() <= 4096, "fixture request header too large");
+            }
             let _ = stream.write_all(header.as_bytes());
             let _ = stream.write_all(&body);
         });

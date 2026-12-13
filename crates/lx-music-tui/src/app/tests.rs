@@ -3,6 +3,7 @@ use crossbeam_channel::Receiver;
 use lx_music_core::{
     core::{
         db::Db,
+        models::Page,
         runtime_settings::{RuntimeHints, RuntimeSettings},
         settings::{LightweightMode, Settings, SettingsFile},
     },
@@ -10,6 +11,130 @@ use lx_music_core::{
     source::SourceHub,
 };
 use ratatui::{backend::TestBackend, Terminal};
+#[path = "../../../../tests/common/worker_saturation.rs"]
+mod worker_saturation;
+
+#[test]
+fn saturated_pools_clear_frontend_loading_and_allow_retry() {
+    worker_saturation::isolated(|| {
+        with_app(|app, rx| {
+            let saturated = worker_saturation::Saturation::new();
+            app.refresh_playlist_songs();
+            assert!(!app.playlist_loading);
+            app.refresh_radio();
+            assert!(!app.radio.loading);
+            app.run_search("busy".into());
+            assert!(!app.search_loading);
+            app.fetch_boards();
+            assert!(!app.board_loading);
+            app.fetch_board_songs(Board {
+                id: "busy".into(),
+                name: "busy".into(),
+                source: Source::Kw,
+            });
+            assert!(!app.board_loading);
+            app.fetch_songlists();
+            assert!(!app.songlist_loading);
+            app.open_songlist_detail(OnlineSongList {
+                id: "busy".into(),
+                name: "busy".into(),
+                author: String::new(),
+                desc: String::new(),
+                img: String::new(),
+                source: Source::Kw,
+                play_count: String::new(),
+                total: 0,
+            });
+            assert!(!app.songlist_loading);
+            app.execute_tool(lx_music_core::application::commands::Command::Toggle);
+            assert!(!app.tool_busy);
+            drop(saturated);
+            app.refresh_playlist_songs();
+            finish_load(app, rx);
+            assert!(!app.playlist_songs.is_empty());
+        })
+    });
+}
+
+#[test]
+fn radio_tool_navigation_opens_radio_tab() {
+    with_app(|app, _| {
+        app.on_tool_command_done(
+            app.tool_generation,
+            Ok(CommandOutcome::Navigate(Page::Radio)),
+        );
+        assert_eq!(app.tab, Tab::Radio);
+    });
+}
+
+#[test]
+fn startup_search_opens_terminal_results_for_the_selected_source() {
+    with_app(|app, _| {
+        assert_eq!(app.tab, Tab::Playlists);
+        *app.state.navigation.search_text.lock() = "其他歌曲".into();
+        *app.state.navigation.search_source.lock() = "local".into();
+        app.state.request_search();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut startup = App::new(app.state.clone(), tx, true);
+        assert_eq!(startup.tab, Tab::Search);
+        assert_eq!(startup.search_query, "其他歌曲");
+        assert_eq!(
+            SEARCH_SOURCES[startup.search_source_idx],
+            Some(Source::Local)
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while startup.search_loading || startup.playlist_loading {
+            startup.on_async(rx.recv_deadline(deadline).unwrap());
+        }
+        assert_eq!(startup.search_results.len(), 1);
+        assert_eq!(startup.search_results[0].id, "favorite");
+        let mut terminal = Terminal::new(TestBackend::new(40, 16)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &startup))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol.as_str())
+            .collect();
+        assert!(
+            screen.contains("本 地") || screen.contains("本地"),
+            "{screen}"
+        );
+    });
+}
+
+#[test]
+fn clearing_terminal_search_discards_visible_and_pending_results() {
+    with_app(|app, rx| {
+        app.switch_tab(Tab::Search);
+        app.search_source_idx = SEARCH_SOURCES
+            .iter()
+            .position(|s| *s == Some(Source::Local))
+            .unwrap();
+        search(app, "Artist");
+        while app.search_loading {
+            app.on_async(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        assert!(!app.search_results.is_empty());
+        search(app, "其他歌曲");
+        assert!(app.search_results.is_empty());
+        search(app, "");
+        assert!(!app.search_loading);
+        loop {
+            let msg = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done = matches!(msg, AsyncMsg::SearchDone { .. });
+            app.on_async(msg);
+            if done {
+                break;
+            }
+        }
+        assert!(app.search_results.is_empty());
+        assert_eq!(app.search_total, 0);
+    });
+}
 
 fn with_app(test: impl FnOnce(&mut App, &Receiver<AsyncMsg>)) {
     let dir = std::env::temp_dir().join(format!(

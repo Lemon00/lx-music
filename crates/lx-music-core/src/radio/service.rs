@@ -60,6 +60,16 @@ impl RadioService {
             .get_or_try_init(|| RadioStore::open(&self.db_path).map(Arc::new))
     }
 
+    pub(crate) fn notify_user_restored(&self) {
+        self.emit_data_change(RadioEvent::FavoritesChanged);
+    }
+
+    pub fn restore_user_backup(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        self.store()?.restore_user_backup(bytes)?;
+        self.emit_data_change(RadioEvent::FavoritesChanged);
+        Ok(())
+    }
+
     pub fn api(&self) -> &Arc<RadioBrowserClient> {
         &self.api
     }
@@ -254,7 +264,7 @@ impl RadioService {
         let gen = self.sync_gen.fetch_add(1, Ordering::Relaxed) + 1;
         self.events.emit(RadioEvent::SyncProgress);
         let service = Arc::clone(self);
-        crate::core::worker::spawn_work(move || {
+        if !crate::core::worker::spawn_work(move || {
             let result = service.run_sync(kind, gen);
             let finish_msg = match &result {
                 Ok(report) => format!(
@@ -279,7 +289,15 @@ impl RadioService {
                 service.emit_data_change(RadioEvent::LibraryUpdated);
             }
             on_done(result);
-        });
+        }) {
+            self.set_sync_progress(SyncProgress {
+                active: false,
+                phase: "繁忙".into(),
+                message: "后台任务繁忙，请重试".into(),
+                ..SyncProgress::default()
+            });
+            return false;
+        }
         true
     }
 

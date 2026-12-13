@@ -305,6 +305,7 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
             let (all, musics) = match (all, musics) {
                 (Ok(all), Ok(musics)) => (all, musics),
                 (Err(error), _) | (_, Err(error)) => {
+                    count_c.set_text("读取失败");
                     state_l.toast(format!("读取音乐库失败: {error}；按回车重试"));
                     empty.show("音乐库读取失败", "按回车或点击顶栏刷新重试。");
                     search_prev.set_sensitive(query_page.get() > 1);
@@ -356,7 +357,7 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
                             let id_p = id.clone();
                             let generation = click_generation.clone();
                             let ui_generation = UI_GENERATION.load(Ordering::Relaxed);
-                            crate::core::worker::spawn_urgent(move || {
+                            let _ = crate::ui::spawn_action(state_p.clone(), true, move || {
                                 let musics = state_p.db.list_musics(&id_p);
                                 let _ = glib::idle_add_once(move || {
                                     if generation.load(Ordering::Relaxed) != request
@@ -473,6 +474,14 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
             my_gen,
             &list_pending,
             UiWake::Data,
+            (
+                Err("后台任务繁忙，请稍后重试".into()),
+                id.clone(),
+                Err("后台任务繁忙，请稍后重试".into()),
+                revision,
+                requested_query.clone(),
+                requested_page,
+            ),
             move || {
                 let all = state_w
                     .db

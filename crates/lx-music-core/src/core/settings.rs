@@ -36,6 +36,8 @@ pub struct Settings {
     pub volume: f32,
     pub is_mute: bool,
     pub playback_rate: f32,
+    pub output_device: String,
+    pub replay_gain: ReplayGainMode,
     pub preserves_pitch: bool,
     pub startup_auto_play: bool,
     pub auto_skip_on_error: bool,
@@ -196,6 +198,8 @@ impl Default for Settings {
             volume: 1.0,
             is_mute: false,
             playback_rate: 1.0,
+            output_device: String::new(),
+            replay_gain: Default::default(),
             preserves_pitch: true,
             startup_auto_play: false,
             auto_skip_on_error: true,
@@ -225,8 +229,8 @@ impl Default for Settings {
             desktop_lyric_font_size: 22,
             desktop_lyric_opacity: 95,
             desktop_lyric_align: "center".into(),
-            desktop_lyric_played_color: "#07c556".into(),
-            desktop_lyric_unplay_color: "#ffffff".into(),
+            desktop_lyric_played_color: "#9ccfcc".into(),
+            desktop_lyric_unplay_color: "#e6f3f2".into(),
             desktop_lyric_pause_hide: true,
             desktop_lyric_is_delay_scroll: true,
             desktop_lyric_fullscreen_hide: true,
@@ -326,9 +330,9 @@ impl Default for Settings {
             open_api_bind_lan: false,
             open_api_token: String::new(),
 
-            theme_id: "morning_mint".into(),
-            theme_light_id: "morning_mint".into(),
-            theme_dark_id: "nordic_mist_slate".into(),
+            theme_id: "tianqing".into(),
+            theme_light_id: "tianqing".into(),
+            theme_dark_id: "tianqing_dark".into(),
 
             odc_clear_search_input: false,
             odc_clear_search_list: false,
@@ -452,23 +456,7 @@ impl Settings {
         path: &std::path::Path,
         baseline: &std::sync::Mutex<Option<Baseline>>,
     ) -> anyhow::Result<()> {
-        let _file_lock = crate::core::storage::lock(path)?;
-        let mut baseline = baseline.lock().unwrap_or_else(|poison| poison.into_inner());
-        let baseline = baseline.get_or_insert_with(|| read_baseline(path));
-        anyhow::ensure!(
-            baseline
-                .as_ref()
-                .map_err(|error| anyhow::anyhow!("初始配置读取失败，拒绝覆盖: {error}"))?
-                == &read_baseline(path).map_err(anyhow::Error::msg)?,
-            "设置已被另一实例修改，请重新启动后再保存"
-        );
-        let bytes = self.export_json()?.into_bytes();
-        crate::core::storage::save_json_locked::<Self>(path, &bytes)?;
-        *baseline = Ok(FileSnapshot {
-            primary: Some(bytes),
-            recovery: None,
-        });
-        Ok(())
+        SettingsWrite::begin(path, baseline)?.save(self)
     }
 
     pub fn export_json(&self) -> anyhow::Result<String> {
@@ -533,6 +521,62 @@ pub struct SettingsFile {
     baseline: std::sync::Mutex<Option<Baseline>>,
 }
 
+/// Hold the file lock across conflict detection, publication and any rollback.
+pub(crate) struct SettingsWrite<'a> {
+    path: &'a std::path::Path,
+    baseline: &'a std::sync::Mutex<Option<Baseline>>,
+    _lock: std::fs::File,
+    write_uncertain: bool,
+}
+
+impl<'a> SettingsWrite<'a> {
+    fn begin(
+        path: &'a std::path::Path,
+        baseline: &'a std::sync::Mutex<Option<Baseline>>,
+    ) -> anyhow::Result<Self> {
+        let writer = Self {
+            path,
+            baseline,
+            _lock: crate::core::storage::lock(path)?,
+            write_uncertain: false,
+        };
+        let mut baseline = baseline.lock().unwrap_or_else(|poison| poison.into_inner());
+        let baseline = baseline.get_or_insert_with(|| read_baseline(path));
+        anyhow::ensure!(
+            baseline
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("初始配置读取失败，拒绝覆盖: {error}"))?
+                == &read_baseline(path).map_err(anyhow::Error::msg)?,
+            "设置已被另一实例修改，请重新启动后再保存"
+        );
+        Ok(writer)
+    }
+
+    pub(crate) fn save(&mut self, settings: &Settings) -> anyhow::Result<()> {
+        let bytes = settings.export_json()?.into_bytes();
+        let mut baseline = self
+            .baseline
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // Exit and debounce flushes can repeat the same save after a restore.
+        if let Some(Ok(snapshot)) = baseline.as_ref() {
+            if !self.write_uncertain && snapshot.primary.as_deref() == Some(bytes.as_slice()) {
+                return Ok(());
+            }
+        }
+        // A directory sync may fail after rename. A rollback must then write the
+        // old bytes even if they match the last successfully recorded baseline.
+        self.write_uncertain = true;
+        crate::core::storage::save_json_locked::<Settings>(self.path, &bytes)?;
+        self.write_uncertain = false;
+        *baseline = Some(Ok(FileSnapshot {
+            primary: Some(bytes),
+            recovery: None,
+        }));
+        Ok(())
+    }
+}
+
 impl Default for SettingsFile {
     fn default() -> Self {
         Self::new(Settings::path())
@@ -540,6 +584,14 @@ impl Default for SettingsFile {
 }
 
 impl SettingsFile {
+    pub(crate) fn begin_write(&self) -> anyhow::Result<SettingsWrite<'_>> {
+        SettingsWrite::begin(&self.path, &self.baseline)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
@@ -743,4 +795,13 @@ mod tests {
         assert!(roundtrip.lightweight_keep_desktop_lyric);
         assert!(roundtrip.lightweight_evict_idle_pages);
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayGainMode {
+    #[default]
+    Off,
+    Track,
+    Album,
 }

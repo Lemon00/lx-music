@@ -1,0 +1,69 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install desktop build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libasound2-dev libgtk-4-dev libxdo-dev xvfb
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check workspace with Clippy
+        run: cargo clippy --locked --workspace --all-targets
+      - name: Test core, desktop and terminal frontends
+        env:
+          GSK_RENDERER: cairo
+          GTK_MEDIA: none
+        run: xvfb-run -a cargo test --locked --workspace --all-targets
+      - name: Test migration, JS bridge and packaging fixtures
+        run: |
+          python3 scripts/test-db-migration.py
+          python3 scripts/test-linux-desktop.py
+          node scripts/test-bootstrap.mjs
+          bash scripts/test-build-linux.sh
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          update: true
+          path-type: inherit
+          install: mingw-w64-ucrt-x86_64-toolchain
+      - name: Test core and terminal frontend
+        shell: pwsh
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $toolchainBin = Join-Path $env:MSYS2_ROOT 'ucrt64\bin'
+          $env:PATH = "$toolchainBin;$env:PATH"
+          cargo test --locked --target x86_64-pc-windows-gnu -p lx-music-core -p lx-music-tui --all-targets

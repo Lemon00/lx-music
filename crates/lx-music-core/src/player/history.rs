@@ -103,7 +103,9 @@ impl HistoryWriter {
         pending.scheduled = true;
         drop(pending);
         let writer = self.clone();
-        crate::core::worker::spawn_work(move || writer.flush());
+        if !crate::core::worker::spawn_work(move || writer.flush()) {
+            self.pending.lock().scheduled = false;
+        }
     }
     pub fn flush(&self) {
         let _writing = self.writing.lock();

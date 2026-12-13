@@ -74,7 +74,7 @@ impl SourceHub {
     pub fn init_user_api(&self) -> anyhow::Result<()> {
         let _selection = self.selection.lock();
         let apis = self.user_apis()?;
-        self.js.ensure_active(&apis, &self.active_api_id())
+        self.js.ensure_active(&apis, &self.active_api_id()?)
     }
 
     /// Load the JS source on first online resolve if it was deferred from startup.
@@ -83,13 +83,13 @@ impl SourceHub {
     }
 
     /// Id of the user api selected by the user, empty when none.
-    pub fn active_api_id(&self) -> String {
-        self.db.get_kv("api_source").unwrap_or_default()
+    pub fn active_api_id(&self) -> anyhow::Result<String> {
+        Ok(self.db.read_kv("api_source")?.unwrap_or_default())
     }
 
     pub fn playback_cache_namespace(&self) -> anyhow::Result<String> {
         use sha2::{Digest, Sha256};
-        let active = self.active_api_id();
+        let active = self.active_api_id()?;
         let script = if active.is_empty() {
             Vec::new()
         } else {
@@ -194,16 +194,13 @@ impl SourceHub {
                 0,
             ));
         }
-        self.db.add_history(keyword);
+        self.db.save_search_history(keyword)?;
 
         // Discovery uses built-in platform SDK (desktop `musicSdk`), not the JS user-api script.
         if source == "custom" {
             if self.custom.configured() {
                 let list = self.custom.search(keyword, source, page)?;
-                let list: Vec<_> = list
-                    .into_iter()
-                    .filter(|music| !self.db.is_disliked(music))
-                    .collect();
+                let list = self.db.filter_disliked(list)?;
                 let total = list.len() as u32;
                 return Ok((
                     SearchResult {
@@ -220,29 +217,25 @@ impl SourceHub {
         } else if source != "local" {
             let (result, pages) =
                 crate::source::builtin_search::search(&self.http, keyword, source, page)?;
-            let list = result
-                .list
-                .into_iter()
-                .filter(|music| !self.db.is_disliked(music))
-                .collect();
+            let list = self.db.filter_disliked(result.list)?;
             return Ok((SearchResult { list, ..result }, pages));
         }
 
         let q = keyword.to_lowercase();
         let mut seen = std::collections::HashSet::new();
-        let local = self
-            .db
-            .list_musics(crate::core::models::LIST_DEFAULT)?
-            .into_iter()
-            .chain(self.db.list_musics(crate::core::models::LIST_LOVE)?)
-            .filter(|m| {
-                m.name.to_lowercase().contains(&q)
-                    || m.singer.to_lowercase().contains(&q)
-                    || m.album.to_lowercase().contains(&q)
-            })
-            .filter(|music| !self.db.is_disliked(music))
-            .filter(|music| seen.insert(music.id.clone()))
-            .collect::<Vec<_>>();
+        let local = self.db.filter_disliked(
+            self.db
+                .list_musics(crate::core::models::LIST_DEFAULT)?
+                .into_iter()
+                .chain(self.db.list_musics(crate::core::models::LIST_LOVE)?)
+                .filter(|m| {
+                    m.name.to_lowercase().contains(&q)
+                        || m.singer.to_lowercase().contains(&q)
+                        || m.album.to_lowercase().contains(&q)
+                })
+                .filter(|music| seen.insert(music.id.clone()))
+                .collect::<Vec<_>>(),
+        )?;
         let total = local.len() as u32;
         let page = page.max(1);
         let offset = u64::from(page - 1) * 30;
@@ -290,11 +283,9 @@ impl SourceHub {
     }
 
     /// Alternate platform copies of a track for the playbar “换源” picker.
-    pub fn find_other_sources(&self, music: &MusicInfo) -> Vec<MusicInfo> {
-        crate::source::builtin_search::find_music(&self.http, music)
-            .into_iter()
-            .filter(|m| !self.db.is_disliked(m))
-            .collect()
+    pub fn find_other_sources(&self, music: &MusicInfo) -> anyhow::Result<Vec<MusicInfo>> {
+        self.db
+            .filter_disliked(crate::source::builtin_search::find_music(&self.http, music))
     }
 
     pub fn music_url(&self, music: &MusicInfo) -> anyhow::Result<String> {
@@ -309,7 +300,7 @@ impl SourceHub {
         music: &MusicInfo,
         quality: crate::core::models::Quality,
     ) -> anyhow::Result<String> {
-        let key = format!("{} / {}", self.active_api_id(), music.source.alias());
+        let key = format!("{} / {}", self.active_api_id()?, music.source.alias());
         let started = std::time::Instant::now();
         self.health.check(&key, started)?;
         let result = self
@@ -334,20 +325,20 @@ impl SourceHub {
         &self,
         music: &MusicInfo,
         cancelled: &dyn Fn() -> bool,
-    ) -> Vec<MusicInfo> {
-        builtin_search::find_music_cancellable(&self.http, music, cancelled)
-            .into_iter()
-            .filter(|m| !self.db.is_disliked(m))
-            .collect()
+    ) -> anyhow::Result<Vec<MusicInfo>> {
+        self.db
+            .filter_disliked(builtin_search::find_music_cancellable(
+                &self.http, music, cancelled,
+            ))
     }
 
     pub fn lyric(&self, music: &MusicInfo) -> anyhow::Result<LyricInfo> {
         if let Some(manual) =
-            crate::plugin::metadata::ManualLyricProvider::load(&self.db, &music.id)
+            crate::plugin::metadata::ManualLyricProvider::load(&self.db, &music.id)?
         {
             return Ok(manual);
         }
-        if let Some(cached) = self.db.get_lyric(&music.id) {
+        if let Some(cached) = self.db.read_lyric(&music.id)? {
             if !cached.lyric.is_empty()
                 && cached.lyric.chars().filter(|&c| c == '\u{FFFD}').count() < 3
             {
@@ -487,7 +478,7 @@ impl SourceHub {
     pub fn remove_user_api(&self, id: &str) -> anyhow::Result<Option<UserApiInfo>> {
         let _selection = self.selection.lock();
         let api = self.registry.remove(id)?;
-        if api.is_some() && self.active_api_id() == id {
+        if api.is_some() && self.active_api_id()? == id {
             self.db.try_set_kv("api_source", "")?;
             self.js.unload();
         }
@@ -597,7 +588,7 @@ send(EVENT_NAMES.inited, { status: true, sources: { kw: { type: 'music', actions
             .import_user_api("https://example.invalid/api", None)
             .unwrap();
         hub.activate_user_api(&http.id).unwrap();
-        assert_eq!(hub.active_api_id(), js.id);
+        assert_eq!(hub.active_api_id().unwrap(), js.id);
         assert!(hub.playback_ready());
         assert_eq!(hub.endpoint(), http.endpoint);
         hub.init_user_api().unwrap();
@@ -619,7 +610,7 @@ send(EVENT_NAMES.inited, { status: true, sources: { kw: { type: 'music', actions
             WORKING_SCRIPT
         );
         assert_eq!(fs::read(fixture.dir.join("apis.json")).unwrap(), before);
-        assert_eq!(hub.active_api_id(), api.id);
+        assert_eq!(hub.active_api_id().unwrap(), api.id);
         let restarted = fixture_hub(&fixture);
         restarted.init_user_api().unwrap();
         assert!(restarted.playback_ready());
@@ -655,7 +646,7 @@ send(EVENT_NAMES.inited, { status: true, sources: { kw: { type: 'music', actions
             hub.download_url_from_api(&api, &music, quality).unwrap(),
             hub.music_url_quality(&music, quality).unwrap()
         );
-        assert_eq!(hub.active_api_id(), api.id);
+        assert_eq!(hub.active_api_id().unwrap(), api.id);
     }
 
     #[test]
@@ -707,7 +698,7 @@ send(EVENT_NAMES.inited, { status: true, sources: { kw: { type: 'music', actions
             registry,
         );
         assert!(hub.activate_user_api(&api.id).is_err());
-        assert_eq!(hub.active_api_id(), "");
+        assert_eq!(hub.active_api_id().unwrap(), "");
     }
 
     #[test]

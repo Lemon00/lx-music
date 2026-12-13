@@ -3,7 +3,11 @@ use crate::core::models::{
     LIST_DOWNLOAD, LIST_LOVE, LIST_TEMP,
 };
 use rusqlite::{params, Connection, OptionalExtension};
+pub mod backup;
+mod migrations;
 mod productivity;
+pub mod smart;
+mod sync_export;
 pub use productivity::{HistoryOrder, ListeningRecord, ListeningRow};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,6 +23,21 @@ pub enum MoveDirection {
 struct DislikeRules {
     original: Vec<String>,
     normalized: Vec<String>,
+}
+
+impl DislikeRules {
+    fn matches(&self, music: &MusicInfo) -> bool {
+        if self.normalized.is_empty() {
+            return false;
+        }
+        let text = format!(
+            "{}\n{}\n{}",
+            music.name.to_lowercase(),
+            music.singer.to_lowercase(),
+            music.album.to_lowercase()
+        );
+        self.normalized.iter().any(|rule| text.contains(rule))
+    }
 }
 
 pub struct Db {
@@ -52,105 +71,7 @@ impl Db {
         conn.execute_batch(open_pragmas)?;
         let reader = Connection::open(&path)?;
         reader.execute_batch(open_pragmas)?;
-        conn.execute_batch(
-            "
-            CREATE TABLE IF NOT EXISTS my_list (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                source TEXT,
-                source_list_id TEXT,
-                position INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS my_list_music_info (
-                id TEXT NOT NULL,
-                list_id TEXT NOT NULL,
-                name TEXT NOT NULL,
-                singer TEXT NOT NULL,
-                album TEXT NOT NULL DEFAULT '',
-                source TEXT NOT NULL,
-                interval TEXT,
-                duration_ms INTEGER NOT NULL DEFAULT 0,
-                pic_url TEXT,
-                file_path TEXT,
-                song_id TEXT,
-                qualitys TEXT NOT NULL DEFAULT '[]',
-                UNIQUE(id, list_id)
-            );
-            CREATE TABLE IF NOT EXISTS my_list_music_info_order (
-                list_id TEXT NOT NULL,
-                music_info_id TEXT NOT NULL,
-                ord INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS lyric (
-                id TEXT PRIMARY KEY,
-                lyric TEXT NOT NULL,
-                tlyric TEXT,
-                rlyric TEXT,
-                lxlyric TEXT
-            );
-            CREATE TABLE IF NOT EXISTS lyric_offset (
-                id TEXT PRIMARY KEY,
-                offset_ms INTEGER NOT NULL CHECK(offset_ms BETWEEN -600000 AND 600000)
-            );
-            CREATE TABLE IF NOT EXISTS music_url (
-                id TEXT PRIMARY KEY,
-                url TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS download_list (
-                id TEXT PRIMARY KEY,
-                status TEXT NOT NULL,
-                status_text TEXT NOT NULL,
-                downloaded INTEGER NOT NULL,
-                total INTEGER NOT NULL,
-                quality TEXT NOT NULL,
-                save_path TEXT NOT NULL,
-                music_json TEXT NOT NULL,
-                music_id TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS kv (
-                k TEXT PRIMARY KEY,
-                v TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS search_history (
-                keyword TEXT PRIMARY KEY,
-                ts INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS dislike (
-                rule TEXT PRIMARY KEY
-            );
-            ",
-        )?;
-        // Only an already-present column is harmless; other migration errors
-        // must prevent opening a partially upgraded database.
-        for (table, column, sql) in [
-            (
-                "my_list_music_info",
-                "meta",
-                "ALTER TABLE my_list_music_info ADD COLUMN meta TEXT",
-            ),
-            (
-                "download_list",
-                "music_id",
-                "ALTER TABLE download_list ADD COLUMN music_id TEXT NOT NULL DEFAULT ''",
-            ),
-        ] {
-            let exists: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
-                params![table, column],
-                |row| row.get(0),
-            )?;
-            if !exists {
-                conn.execute(sql, [])?;
-            }
-        }
-        Self::backfill_download_music_ids(&mut conn)?;
-        Self::init_listening_history(&conn)?;
-        Self::migrate_music_order(&mut conn)?;
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_music_list ON my_list_music_info(list_id);
-             CREATE INDEX IF NOT EXISTS idx_download_music ON download_list(music_id, status);
-             CREATE INDEX IF NOT EXISTS idx_download_path ON download_list(save_path, status);",
-        )?;
+        migrations::migrate(&mut conn)?;
         let db = Self {
             path: path.canonicalize()?,
             events: Default::default(),
@@ -166,9 +87,8 @@ impl Db {
 
     /// Older rows only carry the song inside `music_json`; backfill the indexed
     /// id so song rows can look up completion without deserializing every task.
-    fn backfill_download_music_ids(conn: &mut Connection) -> anyhow::Result<()> {
-        let tx = conn.transaction()?;
-        let rows: Vec<(String, String)> = tx
+    fn backfill_download_music_ids(conn: &Connection) -> anyhow::Result<()> {
+        let rows: Vec<(String, String)> = conn
             .prepare("SELECT id, music_json FROM download_list WHERE music_id = ''")
             .and_then(|mut stmt| {
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -176,13 +96,12 @@ impl Db {
             })?;
         for (id, raw) in rows {
             if let Ok(music) = serde_json::from_str::<MusicInfo>(&raw) {
-                tx.execute(
+                conn.execute(
                     "UPDATE download_list SET music_id = ?1 WHERE id = ?2",
                     params![music.id, id],
                 )?;
             }
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -194,7 +113,7 @@ impl Db {
     /// `list_musics` returned that song twice. This keeps the earliest row,
     /// renumbers each list into a stable 1..N sequence, then adds the unique
     /// index that makes the existing `INSERT OR REPLACE` a real upsert.
-    fn migrate_music_order(conn: &mut Connection) -> anyhow::Result<()> {
+    fn migrate_music_order(conn: &Connection) -> anyhow::Result<()> {
         const INDEX_SQL: &str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_list_music_order \
                                  ON my_list_music_info_order (list_id, music_info_id);";
         let migrated = conn
@@ -209,8 +128,7 @@ impl Db {
             conn.execute_batch(INDEX_SQL)?;
             return Ok(());
         }
-        let tx = conn.transaction()?;
-        tx.execute_batch(
+        conn.execute_batch(
             "
             DELETE FROM my_list_music_info_order
              WHERE rowid NOT IN (
@@ -232,7 +150,6 @@ impl Db {
             INSERT OR REPLACE INTO kv (k, v) VALUES ('order_migration_v2', '1');
             ",
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -672,17 +589,25 @@ impl Db {
     }
 
     /// Non-blocking `has_in_list` for per-frame / per-row UI checks.
-    pub fn try_has_in_list(&self, list_id: &str, music_id: &str) -> Option<bool> {
-        let conn = self.reader.try_lock().ok()?;
-        let mut stmt = conn
-            .prepare("SELECT 1 FROM my_list_music_info WHERE list_id = ?1 AND id = ?2 LIMIT 1")
-            .ok()?;
-        let hit = stmt.exists(params![list_id, music_id]).ok()?;
-        Some(hit)
+    pub fn try_has_in_list(&self, list_id: &str, music_id: &str) -> anyhow::Result<Option<bool>> {
+        let conn = match self.reader.try_lock() {
+            Ok(conn) => conn,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(error) => anyhow::bail!("数据库读取锁不可用: {error}"),
+        };
+        let mut stmt =
+            conn.prepare("SELECT 1 FROM my_list_music_info WHERE list_id=?1 AND id=?2 LIMIT 1")?;
+        Ok(Some(stmt.exists(params![list_id, music_id])?))
     }
 
+    #[cfg(test)]
     pub fn has_in_list(&self, list_id: &str, music_id: &str) -> bool {
-        self.reader
+        self.contains_music(list_id, music_id).unwrap()
+    }
+
+    pub fn contains_music(&self, list_id: &str, music_id: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .reader
             .lock()
             .unwrap()
             .query_row(
@@ -690,23 +615,17 @@ impl Db {
                 params![list_id, music_id],
                 |_| Ok(()),
             )
-            .is_ok()
+            .optional()?
+            .is_some())
     }
 
-    pub fn get_music_meta(&self, id: &str) -> Option<serde_json::Value> {
-        self.reader
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT meta FROM my_list_music_info WHERE id = ?1 AND meta IS NOT NULL AND meta != '' LIMIT 1",
-                params![id],
-                |row| {
-                    let raw: Option<String> = row.get(0)?;
-                    Ok(raw.and_then(|r| serde_json::from_str(&r).ok()))
-                },
-            )
-            .ok()
-            .flatten()
+    pub fn read_music_meta(&self, id: &str) -> anyhow::Result<Option<serde_json::Value>> {
+        let raw: Option<String> = self.reader.lock().unwrap().query_row(
+            "SELECT meta FROM my_list_music_info WHERE id=?1 AND meta IS NOT NULL AND meta!='' LIMIT 1",
+            params![id], |row| row.get(0),
+        ).optional()?;
+        raw.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+            .transpose()
     }
 
     pub fn save_lyric(&self, id: &str, lyric: &LyricInfo) -> anyhow::Result<()> {
@@ -717,8 +636,17 @@ impl Db {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn get_lyric(&self, id: &str) -> Option<LyricInfo> {
-        self.reader
+        self.read_lyric(id).unwrap_or_else(|error| {
+            eprintln!("读取歌词缓存失败: {error}");
+            None
+        })
+    }
+
+    pub fn read_lyric(&self, id: &str) -> anyhow::Result<Option<LyricInfo>> {
+        Ok(self
+            .reader
             .lock()
             .unwrap()
             .query_row(
@@ -733,9 +661,7 @@ impl Db {
                     })
                 },
             )
-            .optional()
-            .ok()
-            .flatten()
+            .optional()?)
     }
 
     pub fn save_url(&self, id: &str, url: &str) -> anyhow::Result<()> {
@@ -748,15 +674,30 @@ impl Db {
 
     /// Invalidate a stale signed URL so the next play resolves a fresh one.
     pub fn delete_url(&self, id: &str) {
-        let _ = self
-            .conn
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM music_url WHERE id = ?1", params![id]);
+        if let Err(error) = self.invalidate_url(id) {
+            eprintln!("删除过期地址失败: {error}");
+        }
     }
 
+    pub fn invalidate_url(&self, id: &str) -> anyhow::Result<()> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM music_url WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn get_url(&self, id: &str) -> Option<String> {
-        self.reader
+        self.read_url(id).unwrap_or_else(|error| {
+            eprintln!("读取播放地址失败: {error}");
+            None
+        })
+    }
+
+    pub fn read_url(&self, id: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .reader
             .lock()
             .unwrap()
             .query_row(
@@ -764,11 +705,10 @@ impl Db {
                 params![id],
                 |r| r.get(0),
             )
-            .optional()
-            .ok()
-            .flatten()
+            .optional()?)
     }
 
+    #[cfg(test)]
     pub fn set_kv(&self, k: &str, v: &str) {
         if let Err(error) = self.try_set_kv(k, v) {
             eprintln!("保存数据库设置 {k} 失败: {error}");
@@ -783,14 +723,21 @@ impl Db {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn get_kv(&self, k: &str) -> Option<String> {
-        self.reader
+        self.read_kv(k).unwrap_or_else(|error| {
+            eprintln!("读取数据库设置 {k} 失败: {error}");
+            None
+        })
+    }
+
+    pub fn read_kv(&self, k: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .reader
             .lock()
             .unwrap()
             .query_row("SELECT v FROM kv WHERE k = ?1", params![k], |r| r.get(0))
-            .optional()
-            .ok()
-            .flatten()
+            .optional()?)
     }
 
     pub fn delete_kv(&self, k: &str) -> anyhow::Result<()> {
@@ -801,36 +748,46 @@ impl Db {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn add_history(&self, keyword: &str) {
+        if let Err(error) = self.save_search_history(keyword) {
+            eprintln!("保存搜索历史失败: {error}");
+        }
+    }
+
+    pub fn save_search_history(&self, keyword: &str) -> anyhow::Result<()> {
         let ts = crate::core::models::now_ms() as i64;
-        let _ = self.conn.lock().unwrap().execute(
+        self.conn.lock().unwrap().execute(
             "INSERT OR REPLACE INTO search_history (keyword, ts) VALUES (?1, ?2)",
             params![keyword, ts],
-        );
+        )?;
+        Ok(())
     }
 
     /// Most recent keywords first, used by the search box suggestion list.
     /// Non-blocking: returns `None` while another thread holds the connection
     /// instead of stalling the GTK main loop.
-    pub fn try_history(&self, limit: usize) -> Option<Vec<String>> {
-        let conn = self.reader.try_lock().ok()?;
-        let mut stmt = conn
-            .prepare("SELECT keyword FROM search_history ORDER BY ts DESC LIMIT ?1")
-            .ok()?;
-        let rows = stmt
-            .query_map(params![i64::try_from(limit).ok()?], |r| r.get(0))
-            .ok()?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().ok()
+    pub fn try_history(&self, limit: usize) -> anyhow::Result<Option<Vec<String>>> {
+        let conn = match self.reader.try_lock() {
+            Ok(conn) => conn,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(error) => anyhow::bail!("数据库读取锁不可用: {error}"),
+        };
+        let mut stmt =
+            conn.prepare("SELECT keyword FROM search_history ORDER BY ts DESC LIMIT ?1")?;
+        let rows = stmt.query_map(params![i64::try_from(limit)?], |row| row.get(0))?;
+        Ok(Some(rows.collect::<rusqlite::Result<Vec<_>>>()?))
     }
 
-    pub fn clear_history(&self) {
-        let _ = self
-            .conn
+    pub fn clear_history(&self) -> anyhow::Result<()> {
+        self.conn
             .lock()
             .unwrap()
-            .execute("DELETE FROM search_history", []);
+            .execute("DELETE FROM search_history", [])?;
+        Ok(())
     }
 
+    #[cfg(test)]
     pub fn add_dislike(&self, rule: &str) {
         if let Err(error) = self.try_add_dislike(rule) {
             eprintln!("添加不喜欢规则失败: {error}");
@@ -853,39 +810,16 @@ impl Db {
         Ok(())
     }
 
-    pub fn dislikes(&self) -> Vec<String> {
-        self.dislike_rules()
-            .map(|rules| rules.original.clone())
-            .unwrap_or_default()
+    pub fn read_dislikes(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self.dislike_rules()?.original.clone())
     }
 
-    fn dislike_rules(&self) -> Option<Arc<DislikeRules>> {
-        // Keep invalidation ordered after publishing this snapshot. Otherwise a
-        // concurrent writer can invalidate, then be overwritten by an old read.
+    fn dislike_rules(&self) -> anyhow::Result<Arc<DislikeRules>> {
         let mut cache = self.dislikes.lock().unwrap();
         if let Some(cached) = cache.as_ref() {
-            return Some(cached.clone());
+            return Ok(cached.clone());
         }
-        let conn = self.reader.lock().unwrap();
-        let mut stmt = match conn.prepare("SELECT rule FROM dislike ORDER BY rule") {
-            Ok(s) => s,
-            Err(error) => {
-                eprintln!("读取不喜欢规则失败: {error}");
-                return None;
-            }
-        };
-        let rules = match stmt
-            .query_map([], |r| r.get(0))
-            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
-        {
-            Ok(rules) => rules,
-            Err(error) => {
-                eprintln!("读取不喜欢规则失败: {error}");
-                return None;
-            }
-        };
-        drop(stmt);
-        drop(conn);
+        let rules = Self::dislikes_on(&self.reader.lock().unwrap())?;
         let normalized = rules
             .iter()
             .map(|rule| rule.trim().to_lowercase())
@@ -896,37 +830,39 @@ impl Db {
             normalized,
         });
         *cache = Some(rules.clone());
-        Some(rules)
+        Ok(rules)
     }
 
-    pub fn remove_dislike(&self, rule: &str) {
-        if let Err(error) =
-            self.mutate_dislikes("DELETE FROM dislike WHERE rule = ?1", params![rule])
-        {
-            eprintln!("删除不喜欢规则失败: {error}");
-        }
+    pub fn remove_dislike(&self, rule: &str) -> anyhow::Result<()> {
+        self.mutate_dislikes("DELETE FROM dislike WHERE rule=?1", params![rule])
     }
 
+    pub fn check_disliked(&self, music: &MusicInfo) -> anyhow::Result<bool> {
+        Ok(self.dislike_rules()?.matches(music))
+    }
+
+    pub fn filter_disliked(
+        &self,
+        songs: impl IntoIterator<Item = MusicInfo>,
+    ) -> anyhow::Result<Vec<MusicInfo>> {
+        let rules = self.dislike_rules()?;
+        Ok(songs
+            .into_iter()
+            .filter(|music| !rules.matches(music))
+            .collect())
+    }
+
+    #[cfg(test)]
     pub fn is_disliked(&self, music: &MusicInfo) -> bool {
-        let Some(rules) = self.dislike_rules() else {
-            return false;
-        };
-        if rules.normalized.is_empty() {
-            return false;
-        }
-        let text = format!(
-            "{}\n{}\n{}",
-            music.name.to_lowercase(),
-            music.singer.to_lowercase(),
-            music.album.to_lowercase()
-        );
-        rules.normalized.iter().any(|rule| text.contains(rule))
+        self.check_disliked(music).unwrap()
+    }
+    #[cfg(test)]
+    pub fn dislikes(&self) -> Vec<String> {
+        self.read_dislikes().unwrap()
     }
 
-    pub fn clear_dislike(&self) {
-        if let Err(error) = self.mutate_dislikes("DELETE FROM dislike", []) {
-            eprintln!("清空不喜欢规则失败: {error}");
-        }
+    pub fn clear_dislike(&self) -> anyhow::Result<()> {
+        self.mutate_dislikes("DELETE FROM dislike", [])
     }
 
     pub fn export_dislikes_json(&self) -> anyhow::Result<String> {
@@ -1029,6 +965,7 @@ impl Db {
     }
 
     /// Sidebar badge / wake path — COUNT only, never touches `music_json`.
+    #[cfg(test)]
     pub fn pending_download_count(&self) -> usize {
         self.try_pending_download_count().unwrap_or_else(|error| {
             eprintln!("读取下载任务数量失败: {error}");
@@ -1046,6 +983,7 @@ impl Db {
     }
 
     /// Song rows know `music.id`, not the UUID of the download task.
+    #[cfg(test)]
     pub fn has_completed_download(&self, music_id: &str) -> bool {
         let conn = self.reader.lock().unwrap();
         conn.query_row(
@@ -1056,19 +994,38 @@ impl Db {
         .is_ok()
     }
 
-    pub fn download_status(&self, id: &str) -> Option<DownloadStatus> {
+    pub fn read_download_status(&self, id: &str) -> anyhow::Result<Option<DownloadStatus>> {
         let conn = self.reader.lock().unwrap();
-        conn.query_row(
-            "SELECT status FROM download_list WHERE id = ?1",
-            params![id],
-            |row| {
-                let status: String = row.get(0)?;
-                DownloadStatus::from_str(&status).ok_or_else(|| invalid_column(0, "未知下载状态"))
-            },
-        )
-        .ok()
+        Ok(conn
+            .query_row(
+                "SELECT status FROM download_list WHERE id = ?1",
+                params![id],
+                |row| {
+                    let status: String = row.get(0)?;
+                    DownloadStatus::from_str(&status)
+                        .ok_or_else(|| invalid_column(0, "未知下载状态"))
+                },
+            )
+            .optional()?)
     }
 
+    #[cfg(test)]
+    pub fn download_status(&self, id: &str) -> Option<DownloadStatus> {
+        self.read_download_status(id).unwrap()
+    }
+
+    pub fn finish_sidecar_retry(&self, id: &str, path: &str, text: &str) -> anyhow::Result<bool> {
+        let changed = self.conn.lock().unwrap().execute(
+            "UPDATE download_list SET status_text=?3 WHERE id=?1 AND save_path=?2 AND status='Completed'",
+            params![id, path, text],
+        )?;
+        if changed > 0 {
+            self.bump_download();
+        }
+        Ok(changed == 1)
+    }
+
+    #[cfg(test)]
     pub fn downloads(&self) -> Vec<DownloadTask> {
         self.try_downloads().unwrap_or_else(|error| {
             eprintln!("读取下载列表失败: {error}");
@@ -1143,7 +1100,12 @@ impl Db {
     ) -> anyhow::Result<bool> {
         let allowed = match status {
             DownloadStatus::Pause => "status IN ('Waiting', 'Run')",
-            DownloadStatus::Waiting => "status IN ('Pause', 'Error')",
+            DownloadStatus::Waiting => {
+                "status IN ('Pause', 'Error') AND NOT EXISTS (
+                SELECT 1 FROM download_list AS other
+                WHERE other.save_path = download_list.save_path AND other.id <> download_list.id
+                  AND other.status IN ('Waiting', 'Run', 'Pause'))"
+            }
             _ => anyhow::bail!("不允许的下载状态转换"),
         };
         let sql = format!(
@@ -1419,6 +1381,51 @@ fn map_music(row: &rusqlite::Row) -> rusqlite::Result<MusicInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_queries_distinguish_missing_busy_corrupt_and_sql_failure() {
+        let fixture = crate::test_support::TestDb::new();
+        let db = fixture.db();
+        assert!(db.read_kv("missing").unwrap().is_none());
+        assert!(db.read_music_meta("missing").unwrap().is_none());
+        assert_eq!(
+            db.try_has_in_list(LIST_LOVE, "missing").unwrap(),
+            Some(false)
+        );
+        {
+            let _reader = db.reader.lock().unwrap();
+            assert_eq!(db.try_has_in_list(LIST_LOVE, "missing").unwrap(), None);
+            assert_eq!(db.try_history(5).unwrap(), None);
+        }
+        db.add_musics(
+            LIST_DEFAULT,
+            &[MusicInfo {
+                id: "bad".into(),
+                ..Default::default()
+            }],
+            false,
+        )
+        .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("UPDATE my_list_music_info SET meta='bad json'")
+            .unwrap();
+        assert!(db.read_music_meta("bad").is_err());
+        db.conn.lock().unwrap().execute_batch("DROP TABLE kv; DROP TABLE lyric; DROP TABLE music_url; DROP TABLE dislike; DROP TABLE search_history; DROP TABLE my_list_music_info; DROP TABLE download_list").unwrap();
+        assert!(db.read_kv("missing").is_err());
+        assert!(db.read_lyric("missing").is_err());
+        assert!(db.read_url("missing").is_err());
+        assert!(db.try_has_in_list(LIST_LOVE, "missing").is_err());
+        assert!(db.read_music_meta("missing").is_err());
+        assert!(db.read_dislikes().is_err());
+        assert!(db.check_disliked(&MusicInfo::default()).is_err());
+        assert!(db.try_history(5).is_err());
+        assert!(db.clear_history().is_err());
+        assert!(db.clear_dislike().is_err());
+        assert!(db.read_download_status("missing").is_err());
+        assert!(db.try_downloads().is_err());
+    }
 
     #[test]
     fn feature_search_scopes_playlist_escapes_literal_wildcards_and_pages_stably() {
@@ -1751,7 +1758,7 @@ mod tests {
             .unwrap()
             .execute("UPDATE download_list SET status='Unknown'", [])
             .unwrap();
-        assert!(db.download_status("one").is_none());
+        assert!(db.read_download_status("one").is_err());
     }
 
     #[test]
@@ -1809,8 +1816,8 @@ mod tests {
              CREATE TRIGGER fail_download_delete BEFORE DELETE ON download_list BEGIN SELECT RAISE(ABORT, 'fixture'); END;"
         ).unwrap();
         assert!(db.try_add_dislike("new").is_err());
-        db.remove_dislike("keep");
-        db.clear_dislike();
+        assert!(db.remove_dislike("keep").is_err());
+        assert!(db.clear_dislike().is_err());
         assert!(db.remove_download("one").is_err());
         assert!(db
             .set_download_status("one", DownloadStatus::Pause, "test")
@@ -1819,6 +1826,26 @@ mod tests {
         assert_eq!(db.download_revision(), download_revision);
         assert_eq!(db.dislikes(), ["keep"]);
         assert_eq!(db.download_status("one"), Some(DownloadStatus::Waiting));
+    }
+
+    #[test]
+    fn retry_cannot_duplicate_a_new_active_download_at_the_same_path() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let mut old = task("old");
+        old.status = DownloadStatus::Error;
+        db.save_download(&old).unwrap();
+        assert!(db.enqueue_download(&task("new")).unwrap());
+        let revision = db.download_revision();
+        assert!(!db
+            .set_download_status("old", DownloadStatus::Waiting, "retry")
+            .unwrap());
+        assert_eq!(db.download_revision(), revision);
+        assert_eq!(db.download_status("old"), Some(DownloadStatus::Error));
+        db.remove_download("new").unwrap();
+        assert!(db
+            .set_download_status("old", DownloadStatus::Waiting, "retry")
+            .unwrap());
     }
 
     #[test]
@@ -1905,12 +1932,12 @@ mod tests {
         db.try_add_dislike("  BJÖRK  ").unwrap();
         assert!(db.is_disliked(&music));
         assert_eq!(db.dislikes(), ["BJÖRK"]);
-        db.remove_dislike("BJÖRK");
+        db.remove_dislike("BJÖRK").unwrap();
         assert!(!db.is_disliked(&music));
         music.album = "专辑".into();
         db.import_dislikes_json(r#"["  专辑  ", " "]"#).unwrap();
         assert!(db.is_disliked(&music));
-        db.clear_dislike();
+        db.clear_dislike().unwrap();
         assert!(!db.is_disliked(&music));
     }
 

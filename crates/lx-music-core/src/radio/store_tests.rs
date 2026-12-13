@@ -1,5 +1,28 @@
 use super::*;
 
+#[test]
+fn user_backup_hydrates_catalog_references_and_survives_missing_catalog() {
+    let (source, dir) = temp_db();
+    let station = catalog_station("catalog-favorite", "Favorite");
+    source.replace_synced(&[station.clone()], 1).unwrap();
+    source.toggle_favorite(&station).unwrap();
+    let bytes = source.export_user_backup().unwrap();
+    let (target, target_dir) = temp_db();
+    target.restore_user_backup(&bytes).unwrap();
+    assert!(target.is_favorite(&station.uuid));
+    assert_eq!(
+        target.station(&station.uuid).unwrap().unwrap().url,
+        station.url
+    );
+    let mut broken = bytes.clone();
+    broken[20] ^= 1;
+    assert!(target.restore_user_backup(&broken).is_err());
+    assert_eq!(target.export_user_backup().unwrap(), bytes);
+    drop((source, target));
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(target_dir);
+}
+
 fn temp_db() -> (RadioStore, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("lx-radio-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();

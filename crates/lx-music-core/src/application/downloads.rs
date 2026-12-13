@@ -7,8 +7,7 @@ use crate::core::{
 use crate::player::download::DownloadWorker;
 use crate::source::SourceHub;
 use parking_lot::Mutex;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -25,6 +24,7 @@ pub struct DownloadService {
     settings: Arc<RuntimeSettings>,
     worker: Mutex<Option<DownloadWorker>>,
     closed: AtomicBool,
+    sidecar_retry: Mutex<()>,
 }
 impl DownloadService {
     pub fn new(db: Arc<Db>, sources: Arc<SourceHub>, settings: Arc<RuntimeSettings>) -> Self {
@@ -34,6 +34,7 @@ impl DownloadService {
             settings,
             worker: Mutex::new(None),
             closed: AtomicBool::new(false),
+            sidecar_retry: Mutex::new(()),
         }
     }
     pub fn enqueue(&self, music: MusicInfo, group: &str) -> anyhow::Result<EnqueueResult> {
@@ -69,10 +70,7 @@ impl DownloadService {
         let ext = quality.extension();
         // Stable short hash keeps two different songs with the same title from
         // overwriting each other's file.
-        let mut hasher = DefaultHasher::new();
-        music.id.hash(&mut hasher);
-        quality.as_str().hash(&mut hasher);
-        let tag = format!("{:08x}", hasher.finish() as u32);
+        let tag = download_tag(&music, quality);
         let stem = relative
             .file_name()
             .and_then(|s| s.to_str())
@@ -117,13 +115,49 @@ impl DownloadService {
         anyhow::ensure!(
             self.db
                 .set_download_status(id, DownloadStatus::Waiting, "等待下载")?,
-            "任务不存在或不能继续"
+            "任务不存在、不能继续或同一路径已有下载任务"
         );
         self.start_if_needed()
     }
     pub fn remove(&self, id: &str) -> anyhow::Result<()> {
         anyhow::ensure!(self.db.remove_download(id)?, "任务已不存在");
         Ok(())
+    }
+
+    /// Blocking sidecar-only retry; call on a worker, never re-fetch the audio.
+    pub fn retry_sidecars(&self, id: &str) -> anyhow::Result<()> {
+        let _retry = self
+            .sidecar_retry
+            .try_lock()
+            .ok_or_else(|| anyhow::anyhow!("歌词正在重试，请稍后再试"))?;
+        anyhow::ensure!(!self.closed.load(Ordering::Acquire), "下载服务已关闭");
+        let task = self
+            .db
+            .try_downloads()?
+            .into_iter()
+            .find(|task| task.id == id)
+            .ok_or_else(|| anyhow::anyhow!("任务已不存在"))?;
+        anyhow::ensure!(task.status == DownloadStatus::Completed, "请先完成音频下载");
+        let settings = self.settings.snapshot();
+        anyhow::ensure!(settings.download_lrc, "请先启用歌词下载");
+        anyhow::ensure!(
+            crate::player::download::existing_download(
+                std::path::Path::new(&task.save_path),
+                true
+            )?
+            .is_some(),
+            "音频文件不存在或无效"
+        );
+        let result = crate::player::download::write_sidecars(&self.sources, &task, &settings);
+        let text = match &result {
+            Ok(()) => "已完成".to_string(),
+            Err(error) => format!("音频已完成；歌词失败：{error}"),
+        };
+        anyhow::ensure!(
+            self.db.finish_sidecar_retry(id, &task.save_path, &text)?,
+            "任务已移除或变化"
+        );
+        result
     }
     pub fn start_if_needed(&self) -> anyhow::Result<()> {
         let mut worker = self.worker.lock();
@@ -149,6 +183,16 @@ impl DownloadService {
     }
 }
 
+fn download_tag(music: &MusicInfo, quality: crate::core::models::Quality) -> String {
+    let mut hash = Sha256::new();
+    hash.update(music.source.id().as_bytes());
+    hash.update([0]);
+    hash.update(music.id.as_bytes());
+    hash.update([0]);
+    hash.update(quality.as_str().as_bytes());
+    hex::encode(&hash.finalize()[..16])
+}
+
 fn skip_existing_download(path: &std::path::Path, skip: bool) -> anyhow::Result<bool> {
     Ok(crate::player::download::existing_download(path, skip)?.is_some())
 }
@@ -156,6 +200,32 @@ fn skip_existing_download(path: &std::path::Path, skip: bool) -> anyhow::Result<
 #[cfg(test)]
 mod audit_tests {
     use super::*;
+
+    #[test]
+    fn download_identity_includes_platform_and_quality() {
+        use crate::core::models::{Quality, Source};
+        let first = MusicInfo {
+            id: "same-id".into(),
+            source: Source::Kw,
+            ..Default::default()
+        };
+        let second = MusicInfo {
+            source: Source::Wy,
+            ..first.clone()
+        };
+        assert_ne!(
+            download_tag(&first, Quality::Q128k),
+            download_tag(&second, Quality::Q128k)
+        );
+        assert_ne!(
+            download_tag(&first, Quality::Q128k),
+            download_tag(&first, Quality::Flac)
+        );
+        assert_eq!(
+            download_tag(&first, Quality::Q128k),
+            download_tag(&first, Quality::Q128k)
+        );
+    }
 
     #[test]
     fn skip_existing_requires_a_nonempty_regular_file() {

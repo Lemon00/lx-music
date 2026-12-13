@@ -144,7 +144,7 @@ send(EVENT_NAMES.inited, {{status: true, sources: {{kw: {{type: 'music', actions
     let http = hub.import_user_api(&fixture.base, None)?;
     hub.activate_user_api(&http.id)?;
     ensure!(
-        hub.active_api_id() == js.id,
+        hub.active_api_id()? == js.id,
         "HTTP activation replaced JS source"
     );
     let (results, _) = hub.search("运行验证", "custom", 1)?;

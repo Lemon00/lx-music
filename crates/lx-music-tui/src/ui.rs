@@ -483,6 +483,9 @@ fn draw_search<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         vec![Span::raw(" ")]
     };
     for (idx, src) in SEARCH_SOURCES.iter().enumerate() {
+        if area.width < 72 && idx != app.search_source_idx {
+            continue;
+        }
         let label = match src {
             Some(s) => s.short(),
             None => "聚合",
@@ -848,7 +851,7 @@ fn draw_online_songlist_list<B: Backend>(
 
 fn draw_downloads<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     let th = app.theme();
-    let block = th.panel_block("下载管理 (p 暂停/继续 · x 移除)", true);
+    let block = th.panel_block("下载管理 (p 暂停/继续/重试歌词 · x 移除)", true);
     if app.downloads.is_empty() {
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -1354,8 +1357,11 @@ fn draw_settings<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         ])),
     ];
 
+    if let Err(error) = &active_api {
+        items.push(ListItem::new(format!("当前音源读取失败: {error}")));
+    }
     for api in &app.user_apis {
-        let is_active = api.id == active_api;
+        let is_active = active_api.as_ref().is_ok_and(|id| &api.id == id);
         items.push(ListItem::new(Line::from(vec![
             Span::styled(
                 if is_active { "★ " } else { "  " },
@@ -1423,7 +1429,7 @@ fn draw_song_table<B: Backend>(
         .enumerate()
         .map(|(i, m)| {
             let is_playing = playing_id.as_deref() == Some(m.id.as_str());
-            let fav = app.state.db.has_in_list(LIST_LOVE, &m.id);
+            let fav = app.state.db.contains_music(LIST_LOVE, &m.id).ok();
             let row_bg = if i % 2 == 1 { th.row_alt } else { th.surface };
             let title_style = if is_playing {
                 Style::default()
@@ -1441,8 +1447,10 @@ fn draw_song_table<B: Backend>(
             } else {
                 Cell::from(format!("{:>2}", i + 1)).style(Style::default().fg(th.subtle))
             };
-            let fav_cell = if fav {
+            let fav_cell = if fav == Some(true) {
                 Cell::from("♥").style(Style::default().fg(th.heart))
+            } else if fav.is_none() {
+                Cell::from("?")
             } else {
                 Cell::from(" ")
             };

@@ -7,6 +7,7 @@ resolver = "2"
 name = "lx-music-gtk"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 description = "LX Music desktop remake in Rust + GTK4"
 license = "Apache-2.0"
 authors = ["lx-music-gtk"]
@@ -67,7 +68,7 @@ lto = true
 codegen-units = 1
 opt-level = "s"
 strip = true
-panic = "abort"
+panic = "unwind"
 
 # Fast local binary: skip fat LTO. Use for daily runs.
 [profile.release-fast]

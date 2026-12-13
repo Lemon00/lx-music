@@ -2,6 +2,7 @@
 name = "lx-music-tui"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 description = "LX Music TUI — sleek terminal music player powered by lx-music-core"
 license = "Apache-2.0"
 

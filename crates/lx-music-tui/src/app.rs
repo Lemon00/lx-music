@@ -145,6 +145,8 @@ pub const SEARCH_SOURCES: &[Option<Source>] = &[
     Some(Source::Wy),
     Some(Source::Mg),
     None,
+    Some(Source::Local),
+    Some(Source::Custom),
 ];
 
 const ONLINE_SOURCES: &[Source] = &[Source::Kw, Source::Kg, Source::Tx, Source::Wy, Source::Mg];
@@ -315,7 +317,23 @@ impl App {
         app.refresh_history();
         app.refresh_user_apis();
         app.ensure_current_lyric_loaded();
+        app.restore_startup_search();
         app
+    }
+
+    fn restore_startup_search(&mut self) {
+        if self.state.navigation.search_nonce.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        self.search_query = self.state.navigation.search_text.lock().clone();
+        let source = self.state.navigation.search_source.lock().clone();
+        self.search_source_idx = SEARCH_SOURCES
+            .iter()
+            .position(|candidate| candidate.map(Source::id).unwrap_or("all") == source)
+            .unwrap_or_else(|| SEARCH_SOURCES.iter().position(Option::is_none).unwrap());
+        self.search_is_songlist = *self.state.navigation.search_type.lock() == "songlist";
+        self.tab = Tab::Search;
+        self.run_search(self.search_query.clone());
     }
 
     pub fn ensure_current_lyric_loaded(&mut self) {
@@ -693,7 +711,7 @@ impl App {
         let page = self.playlist_page;
         let db = self.state.db.clone();
         let tx = self.async_tx.clone();
-        worker::spawn_urgent(move || {
+        if !worker::spawn_urgent(move || {
             if generation.load(Ordering::Relaxed) != gen {
                 return;
             }
@@ -709,7 +727,10 @@ impl App {
             if generation.load(Ordering::Relaxed) == gen {
                 let _ = tx.send(AsyncMsg::PlaylistSongsDone { gen, result });
             }
-        });
+        }) {
+            self.playlist_loading = false;
+            self.show_toast("后台任务繁忙，请稍后重试");
+        }
     }
 
     fn begin_search(&mut self) {
@@ -729,14 +750,24 @@ impl App {
     }
 
     pub fn refresh_downloads(&mut self) {
-        self.downloads = self.state.db.downloads();
+        match self.state.db.try_downloads() {
+            Ok(tasks) => self.downloads = tasks,
+            Err(error) => {
+                self.show_toast(format!("读取下载失败: {error}"));
+                return;
+            }
+        }
         if self.download_idx >= self.downloads.len() {
             self.download_idx = self.downloads.len().saturating_sub(1);
         }
     }
 
     pub fn refresh_history(&mut self) {
-        self.search_history = self.state.db.try_history(12).unwrap_or_default();
+        match self.state.db.try_history(12) {
+            Ok(Some(history)) => self.search_history = history,
+            Ok(None) => {}
+            Err(error) => self.show_toast(format!("读取搜索历史失败: {error}")),
+        }
         if self.search_history_idx >= self.search_history.len() {
             self.search_history_idx = self.search_history.len().saturating_sub(1);
         }
@@ -878,10 +909,8 @@ impl App {
                     }
                     InputMode::SearchQuery => {
                         self.search_query = text.clone();
-                        if !text.is_empty() {
-                            self.search_page = 1;
-                            self.run_search(text);
-                        }
+                        self.search_page = 1;
+                        self.run_search(text);
                     }
                     InputMode::CreatePlaylist => {
                         if !text.is_empty() {
@@ -1037,7 +1066,11 @@ impl App {
             self.search_results.len()
         };
 
-        if len == 0 && !self.search_history.is_empty() {
+        if !self.search_loading
+            && !self.search_is_songlist
+            && len == 0
+            && !self.search_history.is_empty()
+        {
             match key.code {
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.search_history_idx =
@@ -1060,7 +1093,10 @@ impl App {
                     return;
                 }
                 KeyCode::Char('c') => {
-                    self.state.db.clear_history();
+                    if let Err(error) = self.state.db.clear_history() {
+                        self.show_toast(format!("清空失败: {error}"));
+                        return;
+                    }
                     self.refresh_history();
                     self.show_toast("已清空搜索历史");
                     return;
@@ -1384,13 +1420,16 @@ impl App {
         let sources = self.state.sources.clone();
         let tx = self.async_tx.clone();
         let list_id = list.id.clone();
-        worker::spawn_work(move || {
+        if !worker::spawn_work(move || {
             let res = sources.song_list_detail(&list);
             let _ = tx.send(AsyncMsg::SongListDetailDone {
                 list_id,
                 result: res,
             });
-        });
+        }) {
+            self.songlist_loading = false;
+            self.show_toast("后台任务繁忙，请稍后重试");
+        }
     }
 
     fn handle_download_key(&mut self, key: KeyEvent) {
@@ -1411,7 +1450,19 @@ impl App {
                         DownloadStatus::Waiting | DownloadStatus::Run => {
                             self.state.downloads.pause(&task.id)
                         }
-                        DownloadStatus::Completed => Ok(()),
+                        DownloadStatus::Completed => {
+                            let state = self.state.clone();
+                            let id = task.id.clone();
+                            if !lx_music_core::core::worker::spawn_work(move || {
+                                match state.downloads.retry_sidecars(&id) {
+                                    Ok(()) => state.toast("歌词已保存"),
+                                    Err(error) => state.toast(format!("歌词重试失败: {error}")),
+                                }
+                            }) {
+                                self.show_toast("后台任务繁忙，请重试");
+                            }
+                            return;
+                        }
                     };
                     if let Err(e) = res {
                         self.show_toast(format!("操作失败: {e}"));
@@ -1421,7 +1472,10 @@ impl App {
             }
             KeyCode::Char('x') | KeyCode::Delete => {
                 if let Some(task) = self.downloads.get(self.download_idx) {
-                    let _ = self.state.db.remove_download(&task.id);
+                    if let Err(error) = self.state.downloads.remove(&task.id) {
+                        self.show_toast(format!("移除失败: {error}"));
+                        return;
+                    }
                     self.refresh_downloads();
                     self.show_toast("已移除下载任务");
                 }
@@ -1548,13 +1602,15 @@ impl App {
                             let name = api.name.clone();
                             let sources = self.state.sources.clone();
                             let tx = self.async_tx.clone();
-                            worker::spawn_work(move || {
+                            if !worker::spawn_work(move || {
                                 let msg = match sources.activate_user_api(&id) {
                                     Ok(()) => format!("已切换音源: {name}"),
                                     Err(e) => format!("切换音源失败: {e}"),
                                 };
                                 let _ = tx.send(AsyncMsg::Toast(msg));
-                            });
+                            }) {
+                                self.show_toast("后台任务繁忙，请稍后重试");
+                            }
                         }
                     }
                 }
@@ -1601,17 +1657,29 @@ impl App {
 
     fn run_search(&mut self, keyword: String) {
         self.search_gen = self.search_gen.wrapping_add(1);
+        self.search_results.clear();
+        self.search_songlists.clear();
+        self.search_selected = 0;
+        self.search_total = 0;
+        if keyword.trim().is_empty() {
+            self.search_loading = false;
+            return;
+        }
         let gen = self.search_gen;
         let page = self.search_page;
         let source = SEARCH_SOURCES[self.search_source_idx];
         let is_songlist = self.search_is_songlist;
         self.search_loading = true;
-        self.state.db.add_history(&keyword);
+        if let Err(error) = self.state.db.save_search_history(&keyword) {
+            self.search_loading = false;
+            self.show_toast(format!("保存搜索历史失败: {error}"));
+            return;
+        }
         self.refresh_history();
 
         let sources = self.state.sources.clone();
         let tx = self.async_tx.clone();
-        worker::spawn_work(move || {
+        if !worker::spawn_work(move || {
             let source_id = source.map(|s| s.id()).unwrap_or("all");
             if is_songlist {
                 let res = sources.search_songlists(&keyword, source_id, page);
@@ -1622,7 +1690,10 @@ impl App {
                     .map(|(r, _)| (r.list, r.total));
                 let _ = tx.send(AsyncMsg::SearchDone { gen, result: res });
             }
-        });
+        }) {
+            self.search_loading = false;
+            self.show_toast("后台任务繁忙，请稍后重试");
+        }
     }
 
     fn fetch_boards(&mut self) {
@@ -1630,13 +1701,16 @@ impl App {
         self.board_loading = true;
         let sources = self.state.sources.clone();
         let tx = self.async_tx.clone();
-        worker::spawn_work(move || {
+        if !worker::spawn_work(move || {
             let res = sources.boards(source);
             let _ = tx.send(AsyncMsg::BoardsDone {
                 source,
                 result: res,
             });
-        });
+        }) {
+            self.board_loading = false;
+            self.show_toast("后台任务繁忙，请稍后重试");
+        }
     }
 
     fn fetch_board_songs(&mut self, board: Board) {
@@ -1644,13 +1718,16 @@ impl App {
         let board_id = board.id.clone();
         let sources = self.state.sources.clone();
         let tx = self.async_tx.clone();
-        worker::spawn_work(move || {
+        if !worker::spawn_work(move || {
             let res = sources.board_songs(&board);
             let _ = tx.send(AsyncMsg::BoardSongsDone {
                 board_id,
                 result: res,
             });
-        });
+        }) {
+            self.board_loading = false;
+            self.show_toast("后台任务繁忙，请稍后重试");
+        }
     }
 
     fn fetch_songlists(&mut self) {
@@ -1658,13 +1735,16 @@ impl App {
         self.songlist_loading = true;
         let sources = self.state.sources.clone();
         let tx = self.async_tx.clone();
-        worker::spawn_work(move || {
+        if !worker::spawn_work(move || {
             let res = sources.song_lists(source, "hot", "");
             let _ = tx.send(AsyncMsg::SongListsDone {
                 source,
                 result: res,
             });
-        });
+        }) {
+            self.songlist_loading = false;
+            self.show_toast("后台任务繁忙，请稍后重试");
+        }
     }
 }
 

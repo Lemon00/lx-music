@@ -81,10 +81,12 @@ impl App {
             view.loading = true;
             view.confirmation = None;
         }
-        worker::spawn_work(move || {
+        if !worker::spawn_work(move || {
             let result = commands::execute(&state, command, &cancel);
             let _ = tx.send(AsyncMsg::ToolCommandDone { generation, result });
-        });
+        }) {
+            self.on_tool_command_done(generation, Err(anyhow::anyhow!("后台任务繁忙，请稍后重试")));
+        }
     }
     pub(super) fn on_tools_done(&mut self, generation: u64, result: anyhow::Result<ToolPage>) {
         if generation != self.tool_generation {
@@ -121,6 +123,7 @@ impl App {
                     Page::Setting => Tab::Settings,
                     Page::PlayDetail => Tab::Lyrics,
                     Page::Leaderboard => Tab::Leaderboard,
+                    Page::Radio => Tab::Radio,
                     _ => Tab::SongList,
                 });
                 if page == Page::List {
@@ -327,7 +330,7 @@ impl App {
                 let state = self.state.clone();
                 let tx = self.async_tx.clone();
                 let code = key.code;
-                worker::spawn_work(move || {
+                if !worker::spawn_work(move || {
                     let result = match code {
                         KeyCode::Char('U') => state
                             .player
@@ -342,7 +345,9 @@ impl App {
                     if let Err(error) = result {
                         let _ = tx.send(AsyncMsg::Toast(error.to_string()));
                     }
-                });
+                }) {
+                    self.show_toast("后台任务繁忙，请稍后重试");
+                }
             }
             _ => {}
         }

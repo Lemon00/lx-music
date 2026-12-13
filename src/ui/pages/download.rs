@@ -179,6 +179,11 @@ pub(in crate::ui) fn build_download_page(state: &Arc<AppState>) -> GtkBox {
             my_gen,
             &dl_pending,
             UiWake::Download,
+            (
+                tab.clone(),
+                revision,
+                Err("后台任务繁忙，请稍后重试".into()),
+            ),
             move || {
                 (
                     tab,
@@ -299,6 +304,9 @@ pub(in crate::ui) fn download_row(
     let status_cell = GtkBox::new(Orientation::Horizontal, 0);
     status_cell.set_size_request(80, -1);
     let badge = Label::new(Some(task.status.label()));
+    if completed && task.status_text.contains("歌词失败") {
+        badge.set_text("歌词失败");
+    }
     badge.add_css_class("lx-status");
     match task.status {
         crate::core::models::DownloadStatus::Completed => badge.add_css_class("done"),
@@ -380,7 +388,21 @@ pub(in crate::ui) fn download_row(
                 state_r.toast("下载已加入队列");
             });
         }
-        _ => {}
+        crate::core::models::DownloadStatus::Completed => {
+            let retry = add_action("重试歌词");
+            let state = state.clone();
+            let id = task.id.clone();
+            retry.connect_clicked(move |_| {
+                let worker_state = state.clone();
+                let id = id.clone();
+                crate::ui::spawn_action(state.clone(), false, move || {
+                    match worker_state.downloads.retry_sidecars(&id) {
+                        Ok(()) => worker_state.toast("歌词已保存"),
+                        Err(error) => worker_state.toast(format!("歌词重试失败: {error}")),
+                    }
+                });
+            });
+        }
     }
     let remove = add_action("移除");
     {
@@ -423,7 +445,14 @@ pub(crate) fn show_dislike_list(window: &ApplicationWindow, state: &Arc<AppState
     let list = ListBox::new();
     list.add_css_class("lx-dialog-list");
     list.set_selection_mode(gtk::SelectionMode::None);
-    for rule in state.db.dislikes() {
+    let rules = match state.db.read_dislikes() {
+        Ok(rules) => rules,
+        Err(error) => {
+            state.toast(format!("读取不喜欢规则失败: {error}"));
+            return;
+        }
+    };
+    for rule in rules {
         let row = GtkBox::new(Orientation::Horizontal, 8);
         let label = Label::new(Some(&rule));
         label.set_xalign(0.0);
@@ -438,7 +467,10 @@ pub(crate) fn show_dislike_list(window: &ApplicationWindow, state: &Arc<AppState
         let rule_d = rule.clone();
         let dialog_d = dialog.downgrade();
         del.connect_clicked(move |_| {
-            state_d.db.remove_dislike(&rule_d);
+            if let Err(error) = state_d.db.remove_dislike(&rule_d) {
+                state_d.toast(format!("删除规则失败: {error}"));
+                return;
+            }
             state_d.toast("已删除规则");
             if let Some(dialog) = dialog_d.upgrade() {
                 dialog.close();
@@ -462,7 +494,10 @@ pub(crate) fn show_dislike_list(window: &ApplicationWindow, state: &Arc<AppState
         if text.is_empty() {
             return;
         }
-        state_a.db.add_dislike(&text);
+        if let Err(error) = state_a.db.try_add_dislike(&text) {
+            state_a.toast(format!("添加规则失败: {error}"));
+            return;
+        }
         state_a.toast("已添加规则");
         if let Some(dialog) = dialog_a.upgrade() {
             dialog.close();

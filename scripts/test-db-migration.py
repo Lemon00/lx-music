@@ -8,10 +8,13 @@ import unittest
 from pathlib import Path
 
 
-SOURCE = (Path(__file__).resolve().parents[1] / "crates/lx-music-core/src/core/db.rs").read_text(encoding="utf-8")
-SCHEMA = re.search(r'conn\.execute_batch\(\s*"(.*?)"\s*,?\s*\)', SOURCE, re.S).group(1)
+DB_DIR = Path(__file__).resolve().parents[1] / "crates/lx-music-core/src/core"
+SOURCE = (DB_DIR / "db.rs").read_text(encoding="utf-8")
+SCHEMA_SOURCE = (DB_DIR / "db/migrations.rs").read_text(encoding="utf-8")
+SCHEMA = re.search(r'conn\.execute_batch\(\s*"(.*?)"\s*,?\s*\)',
+                   SCHEMA_SOURCE[SCHEMA_SOURCE.index("fn initialize"):], re.S).group(1)
 MIGRATION = re.search(
-    r'tx\.execute_batch\(\s*"(.*?)"\s*,?\s*\)',
+    r'conn\.execute_batch\(\s*"(.*?)"\s*,?\s*\)',
     SOURCE[SOURCE.index("fn migrate_music_order"):], re.S,
 ).group(1)
 

@@ -27,9 +27,29 @@ pub struct TuiTheme {
     pub warn: Color,
 }
 
-// Clean, breathable terminal palettes aligned with the 6 desktop themes.
+// Clean, breathable terminal palettes aligned with the 8 desktop themes.
 // Avoid near-black backgrounds so long listening sessions stay crisp yet comfortable.
-pub const TUI_THEMES: [TuiTheme; 6] = [
+pub const TUI_THEMES: [TuiTheme; 8] = [
+    TuiTheme {
+        id: "tianqing",
+        name: "天青色",
+        canvas: Color::Rgb(16, 32, 31),
+        surface: Color::Rgb(24, 44, 43),
+        row_alt: Color::Rgb(28, 51, 49),
+        raised: Color::Rgb(30, 53, 51),
+        border: Color::Rgb(41, 68, 66),
+        text: Color::Rgb(228, 242, 240),
+        muted: Color::Rgb(166, 195, 192),
+        subtle: Color::Rgb(138, 170, 167),
+        accent: Color::Rgb(156, 207, 204),
+        accent_ink: Color::Rgb(169, 214, 211),
+        accent_soft: Color::Rgb(39, 67, 64),
+        on_accent: Color::Rgb(15, 36, 35),
+        track: Color::Rgb(42, 70, 68),
+        heart: Color::Rgb(244, 114, 138),
+        danger: Color::Rgb(244, 113, 116),
+        warn: Color::Rgb(234, 179, 98),
+    },
     TuiTheme {
         id: "morning_mint",
         name: "晨露青瓷 · 浅绿",
@@ -131,21 +151,41 @@ pub const TUI_THEMES: [TuiTheme; 6] = [
         warn: Color::Rgb(234, 179, 98),
     },
     TuiTheme {
+        id: "tianqing_dark",
+        name: "天青色 · 深色",
+        canvas: Color::Rgb(13, 25, 24),
+        surface: Color::Rgb(20, 38, 37),
+        row_alt: Color::Rgb(24, 44, 43),
+        raised: Color::Rgb(28, 50, 48),
+        border: Color::Rgb(47, 82, 80),
+        text: Color::Rgb(228, 242, 240),
+        muted: Color::Rgb(166, 195, 192),
+        subtle: Color::Rgb(127, 163, 160),
+        accent: Color::Rgb(140, 197, 194),
+        accent_ink: Color::Rgb(176, 218, 215),
+        accent_soft: Color::Rgb(35, 62, 60),
+        on_accent: Color::Rgb(15, 36, 35),
+        track: Color::Rgb(42, 70, 68),
+        heart: Color::Rgb(244, 114, 138),
+        danger: Color::Rgb(244, 113, 116),
+        warn: Color::Rgb(234, 179, 98),
+    },
+    TuiTheme {
         id: "nordic_mist_slate",
-        name: "星雾灰蓝 · 轻深",
-        canvas: Color::Rgb(32, 39, 54),
-        surface: Color::Rgb(42, 51, 69),
-        row_alt: Color::Rgb(47, 57, 77),
-        raised: Color::Rgb(53, 65, 87),
-        border: Color::Rgb(77, 93, 122),
-        text: Color::Rgb(241, 246, 252),
-        muted: Color::Rgb(178, 192, 214),
-        subtle: Color::Rgb(139, 155, 181),
-        accent: Color::Rgb(92, 200, 255),
-        accent_ink: Color::Rgb(143, 216, 255),
-        accent_soft: Color::Rgb(45, 69, 92),
-        on_accent: Color::Rgb(12, 36, 54),
-        track: Color::Rgb(64, 78, 104),
+        name: "夜林薄荷 · 柔和深绿",
+        canvas: Color::Rgb(23, 31, 28),
+        surface: Color::Rgb(32, 42, 37),
+        row_alt: Color::Rgb(36, 48, 42),
+        raised: Color::Rgb(38, 53, 45),
+        border: Color::Rgb(53, 70, 62),
+        text: Color::Rgb(237, 245, 238),
+        muted: Color::Rgb(177, 194, 184),
+        subtle: Color::Rgb(161, 177, 166),
+        accent: Color::Rgb(145, 214, 176),
+        accent_ink: Color::Rgb(172, 229, 197),
+        accent_soft: Color::Rgb(42, 67, 55),
+        on_accent: Color::Rgb(18, 38, 28),
+        track: Color::Rgb(53, 75, 63),
         heart: Color::Rgb(244, 114, 138),
         danger: Color::Rgb(244, 113, 116),
         warn: Color::Rgb(234, 179, 98),
@@ -168,17 +208,19 @@ pub fn by_id(id: &str) -> &'static TuiTheme {
 }
 
 pub fn next_theme_id(current: &str) -> &'static TuiTheme {
+    let resolved = by_id(current).id;
     let idx = TUI_THEMES
         .iter()
-        .position(|t| t.id == current)
+        .position(|t| t.id == resolved)
         .unwrap_or(0);
     &TUI_THEMES[(idx + 1) % TUI_THEMES.len()]
 }
 
 pub fn prev_theme_id(current: &str) -> &'static TuiTheme {
+    let resolved = by_id(current).id;
     let idx = TUI_THEMES
         .iter()
-        .position(|t| t.id == current)
+        .position(|t| t.id == resolved)
         .unwrap_or(0);
     &TUI_THEMES[(idx + TUI_THEMES.len() - 1) % TUI_THEMES.len()]
 }
@@ -264,12 +306,16 @@ mod tests {
     fn theme_ids_are_unique_and_cycle_round_trip() {
         let ids: HashSet<&str> = TUI_THEMES.iter().map(|t| t.id).collect();
         assert_eq!(ids.len(), TUI_THEMES.len());
-        assert_eq!(TUI_THEMES.len(), 6);
+        assert_eq!(TUI_THEMES.len(), 8);
 
         // Fallback on unknown id
-        assert_eq!(by_id("nonexistent").id, TUI_THEMES[0].id);
+        assert_eq!(by_id("nonexistent").id, "tianqing");
 
-        // Legacy id migration
+        // Active & legacy id lookup
+        assert_eq!(by_id("tianqing").id, "tianqing");
+        assert_eq!(by_id("tianqing_dark").id, "tianqing_dark");
+        assert_eq!(by_id("morning_mint").id, "morning_mint");
+        assert_eq!(by_id("nordic_mist_slate").id, "nordic_mist_slate");
         assert_eq!(by_id("ios_alpine_light").id, "morning_mint");
         assert_eq!(by_id("deep_space").id, "nordic_mist_slate");
 
@@ -285,8 +331,8 @@ mod tests {
         }
         assert_eq!(cur, TUI_THEMES[0].id);
         assert_eq!(
-            prev_theme_id(next_theme_id("nordic_mist_slate").id).id,
-            "nordic_mist_slate"
+            prev_theme_id(next_theme_id("tianqing_dark").id).id,
+            "tianqing_dark"
         );
     }
 }

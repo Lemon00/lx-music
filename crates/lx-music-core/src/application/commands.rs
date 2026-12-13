@@ -1,4 +1,5 @@
 //! Commands and bounded tool results shared by both frontends.
+pub mod features;
 use super::{
     relink::{self, Cancellation, MissingFile},
     state::AppState,
@@ -18,6 +19,7 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub enum ToolRequest {
+    Feature(features::Request),
     Palette(String),
     History(HistoryOrder, u32),
     Health,
@@ -26,6 +28,7 @@ pub enum ToolRequest {
 }
 #[derive(Clone, Debug)]
 pub enum Command {
+    Feature(features::Action),
     Toggle,
     Next,
     Previous,
@@ -48,7 +51,10 @@ pub enum Command {
 }
 impl Command {
     pub fn needs_confirmation(&self) -> bool {
-        matches!(self, Self::ClearHistory | Self::Relink(_))
+        matches!(
+            self,
+            Self::ClearHistory | Self::Relink(_) | Self::Feature(features::Action::Restore(_))
+        )
     }
 }
 #[derive(Clone, Debug)]
@@ -76,6 +82,7 @@ pub fn query(
     cancel.check()?;
     let mut page = ToolPage::default();
     match request {
+        ToolRequest::Feature(request) => return features::query(state, request, cancel),
         ToolRequest::Palette(text) => {
             anyhow::ensure!(text.chars().count() <= 256, "关键词过长");
             page.title = "命令 / 本地歌曲 / 歌单".into();
@@ -107,6 +114,15 @@ pub fn query(
                 ("打开设置", Command::Page(Page::Setting)),
                 ("打开歌词详情", Command::Page(Page::PlayDetail)),
             ];
+            commands.extend(features::palette());
+            if let Some(path) = text.trim().strip_prefix("恢复备份 ") {
+                commands.push((
+                    "预览指定备份",
+                    Command::View(ToolRequest::Feature(features::Request::Preview(
+                        PathBuf::from(path.trim().trim_matches('"')),
+                    ))),
+                ));
+            }
             if let Some((music, generation)) = state.player.current_request() {
                 commands.push((
                     "查找当前歌曲的换源候选",
@@ -117,7 +133,10 @@ pub fn query(
             page.rows.extend(
                 commands
                     .into_iter()
-                    .filter(|(label, _)| label.to_lowercase().contains(&text))
+                    .filter(|(label, _)| {
+                        label.to_lowercase().contains(&text)
+                            || (*label == "预览指定备份" && text.starts_with("恢复备份 "))
+                    })
                     .map(|(label, command)| ToolRow {
                         label: label.into(),
                         command: Some(command),
@@ -241,7 +260,7 @@ pub fn query(
             page.title = format!("换源候选 · {}", music.display_title());
             page.rows = state
                 .sources
-                .find_music_cancellable(music, &|| cancel.is_cancelled())
+                .find_music_cancellable(music, &|| cancel.is_cancelled())?
                 .into_iter()
                 .take(10)
                 .map(|candidate| ToolRow {
@@ -314,6 +333,7 @@ pub fn execute(
 ) -> anyhow::Result<CommandOutcome> {
     cancel.check()?;
     match command {
+        Command::Feature(command) => return features::execute(state, command, cancel),
         Command::Toggle => state.player.toggle(),
         Command::Next => state.player.next(),
         Command::Previous => state.player.prev(),
@@ -416,7 +436,7 @@ impl ToolJobs {
         jobs.running = true;
         drop(jobs);
         let runner = self.clone();
-        crate::core::worker::spawn_work(move || loop {
+        if !crate::core::worker::spawn_work(move || loop {
             let (request, cancel, deliver) = {
                 let mut jobs = runner.inner.lock();
                 let Some(job) = jobs.pending.take() else {
@@ -438,7 +458,14 @@ impl ToolJobs {
             if !cancel.is_cancelled() {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| deliver(result)));
             }
-        });
+        }) {
+            let mut jobs = self.inner.lock();
+            jobs.running = false;
+            if let Some((_, _, deliver)) = jobs.pending.take() {
+                drop(jobs);
+                deliver(Err(anyhow::anyhow!("后台任务繁忙，请重试")));
+            }
+        }
     }
     pub fn cancel(&self) {
         let mut jobs = self.inner.lock();

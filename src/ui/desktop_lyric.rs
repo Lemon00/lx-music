@@ -236,8 +236,8 @@ impl Default for LyricSnapshot {
         Self {
             line: String::new(),
             progress: 0.0,
-            played: (0.03, 0.77, 0.34),
-            unplayed: (0.95, 0.95, 0.95),
+            played: (0.612, 0.812, 0.800),
+            unplayed: (0.902, 0.953, 0.949),
             font_size: 22.0,
             font_family: "Sans".into(),
             font_weight: FontWeight::Normal,
@@ -357,7 +357,7 @@ impl LyricSnapshot {
 fn draw_frame(cr: &Context, width: i32, height: i32, snap: &LyricSnapshot) {
     let w = width as f64;
     let h = height as f64;
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+    cr.set_source_rgba(0.078, 0.169, 0.161, 0.90);
     cr.rectangle(0.0, 0.0, w, h);
     cr.fill().ok();
 

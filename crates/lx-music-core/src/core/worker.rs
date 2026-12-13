@@ -5,7 +5,7 @@
 //!   so a burst of covers cannot stall navigation, while still capping OS threads.
 
 use crate::core::mem::{FETCH_POOL_SIZE, WORKER_POOL_SIZE, WORKER_STACK};
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use std::sync::OnceLock;
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
@@ -22,7 +22,9 @@ fn fetch_sender() -> &'static Sender<Job> {
 }
 
 fn create_pool(name: &str, size: usize) -> Sender<Job> {
-    let (tx, rx) = unbounded::<Job>();
+    // Bound captured task data without blocking a UI/control thread or spawning
+    // fallback threads. Callers with loading flags must handle rejection.
+    let (tx, rx) = bounded::<Job>(size * 16);
     for i in 0..size {
         let rx = rx.clone();
         if let Err(error) = std::thread::Builder::new()
@@ -46,46 +48,103 @@ fn run_jobs(rx: Receiver<Job>) {
 }
 
 /// Run `f` on the shared background pool (covers / non-urgent IO).
-pub fn spawn_work<F>(f: F)
+#[must_use = "handle rejection, or explicitly discard for best-effort work"]
+pub fn spawn_work<F>(f: F) -> bool
 where
     F: FnOnce() + Send + 'static,
 {
-    let job: Job = Box::new(f);
-    if let Err(err) = sender().send(job) {
-        let job = err.0;
-        if let Err(error) = std::thread::Builder::new()
-            .name("lx-pool-fallback".into())
-            .stack_size(WORKER_STACK)
-            .spawn(move || job())
-        {
-            eprintln!("调度后台任务失败: {error}");
-        }
-    }
+    submit(sender(), Box::new(f))
 }
 
 /// Run `f` on the dedicated fetch pool (page / search / lyric).
 /// Queues behind at most [`FETCH_POOL_SIZE`] worker threads instead of
 /// spawning an unbounded number of short-lived OS threads.
-pub fn spawn_urgent<F>(f: F)
+#[must_use = "handle rejection, or explicitly discard for best-effort work"]
+pub fn spawn_urgent<F>(f: F) -> bool
 where
     F: FnOnce() + Send + 'static,
 {
-    let job: Job = Box::new(f);
-    if let Err(err) = fetch_sender().send(job) {
-        let job = err.0;
-        if let Err(error) = std::thread::Builder::new()
-            .name("lx-fetch-fallback".into())
-            .stack_size(WORKER_STACK)
-            .spawn(move || job())
-        {
-            eprintln!("调度页面任务失败: {error}");
+    submit(fetch_sender(), Box::new(f))
+}
+
+/// Occupy both pools and fill their queues in an isolated test process.
+#[cfg(test)]
+pub(crate) fn saturate_for_test() -> impl Drop {
+    struct Saturation {
+        release: Option<Sender<()>>,
+        finished: Receiver<()>,
+    }
+    impl Drop for Saturation {
+        fn drop(&mut self) {
+            self.release.take();
+            for _ in 0..WORKER_POOL_SIZE + FETCH_POOL_SIZE {
+                self.finished
+                    .recv_timeout(std::time::Duration::from_secs(3))
+                    .expect("blocked test worker did not finish");
+            }
         }
+    }
+    let (release, blocked) = bounded::<()>(0);
+    let (ready, started) = crossbeam_channel::unbounded();
+    let (done, finished) = crossbeam_channel::unbounded();
+    for (tx, count) in [
+        (sender(), WORKER_POOL_SIZE),
+        (fetch_sender(), FETCH_POOL_SIZE),
+    ] {
+        for _ in 0..count {
+            let blocked = blocked.clone();
+            let ready = ready.clone();
+            let done = done.clone();
+            assert!(submit(
+                tx,
+                Box::new(move || {
+                    ready.send(()).unwrap();
+                    let _ = blocked.recv();
+                    done.send(()).unwrap();
+                })
+            ));
+        }
+        for _ in 0..count {
+            started
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap();
+        }
+        while submit(tx, Box::new(|| {})) {}
+    }
+    Saturation {
+        release: Some(release),
+        finished,
+    }
+}
+
+fn submit(tx: &Sender<Job>, job: Job) -> bool {
+    if tx.try_send(job).is_err() {
+        eprintln!("后台任务队列已满或不可用，请稍后重试");
+        false
+    } else {
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossbeam_channel::unbounded;
+
+    #[test]
+    fn saturated_pool_rejects_without_running_or_blocking_the_caller() {
+        let (tx, rx) = bounded::<Job>(1);
+        assert!(submit(&tx, Box::new(|| {})));
+        assert!(!submit(
+            &tx,
+            Box::new(|| panic!("must not run on submitting thread"))
+        ));
+        assert_eq!(rx.len(), 1);
+        drop(rx.recv().unwrap());
+        assert!(submit(&tx, Box::new(|| {})));
+        drop(rx);
+        assert!(!submit(&tx, Box::new(|| {})));
+    }
 
     #[test]
     fn panicking_job_does_not_consume_worker_capacity() {

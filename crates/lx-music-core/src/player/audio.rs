@@ -27,6 +27,7 @@ pub(super) enum AudioCmd {
         path: String,
         volume: f32,
         speed: f32,
+        gain: f32,
         start_ms: u64,
         /// One-shot result channel: the audio thread confirms that the device,
         /// file and decoder were really opened (or reports why they were not).
@@ -38,6 +39,7 @@ pub(super) enum AudioCmd {
         volume: f32,
         reply: StdSender<std::result::Result<(), String>>,
     },
+    ResetOutput,
     ControlWake,
     Pause,
     Resume,
@@ -104,11 +106,21 @@ impl AudioOutput {
 /// At 48 kHz, Fixed(16384) ≈ 85 ms period — about 1/4 the wake rate of period
 /// 1024 measured in PERFORMANCE_ANALYSIS.md. Asking for 48 kHz also avoids the
 /// alsa-lib speexrate plugin when dmix is locked to 48 kHz.
-fn open_audio_output() -> Result<AudioOutput, String> {
+fn open_audio_output(
+    selection: &str,
+    failed: Arc<AtomicBool>,
+) -> Result<(AudioOutput, String), String> {
     let host = rodio::cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| "no default output device".to_string())?;
+    let device = if selection.is_empty() {
+        host.default_output_device()
+            .ok_or_else(|| "no default output device".to_string())?
+    } else {
+        host.output_devices()
+            .map_err(|e| e.to_string())?
+            .find(|device| device.name().ok().as_deref() == Some(selection))
+            .ok_or_else(|| "所选音频设备不可用，请重新选择输出".to_string())?
+    };
+    let name = device.name().map_err(|e| e.to_string())?;
     let default_cfg = device.default_output_config().ok();
     let default_rate = default_cfg
         .as_ref()
@@ -133,21 +145,29 @@ fn open_audio_output() -> Result<AudioOutput, String> {
     for &rate in &rates {
         for &buffer_size in &buffers {
             for &sample_format in &formats {
-                if let Ok(out) =
-                    try_build_tuned_output(&device, channels, rate, buffer_size, sample_format)
-                {
-                    return Ok(out);
+                if let Ok(out) = try_build_tuned_output(
+                    &device,
+                    channels,
+                    rate,
+                    buffer_size,
+                    sample_format,
+                    failed.clone(),
+                ) {
+                    return Ok((out, name));
                 }
             }
         }
     }
 
-    let (stream, handle) =
-        OutputStream::try_default().map_err(|e| format!("OutputStream::try_default: {e}"))?;
-    Ok(AudioOutput::Default {
-        _stream: stream,
-        handle,
-    })
+    let (stream, handle) = OutputStream::try_from_device(&device)
+        .map_err(|e| format!("OutputStream::try_from_device: {e}"))?;
+    Ok((
+        AudioOutput::Default {
+            _stream: stream,
+            handle,
+        },
+        name,
+    ))
 }
 
 fn try_build_tuned_output(
@@ -156,6 +176,7 @@ fn try_build_tuned_output(
     sample_rate: u32,
     buffer_size: BufferSize,
     sample_format: SampleFormat,
+    failed: Arc<AtomicBool>,
 ) -> Result<AudioOutput, String> {
     let (mixer_tx, mut mixer_rx) = mixer(channels, sample_rate);
     let config = StreamConfig {
@@ -163,7 +184,9 @@ fn try_build_tuned_output(
         sample_rate: SampleRate(sample_rate),
         buffer_size,
     };
-    let err_cb = |err| eprintln!("audio stream error: {err}");
+    let err_cb = move |_err| {
+        failed.store(true, Ordering::Release);
+    };
 
     let stream = match sample_format {
         SampleFormat::F32 => device.build_output_stream(
@@ -222,10 +245,49 @@ pub(super) fn spawn_audio_thread(
             // Open the device on first Play so idle startup does not pull in
             // PipeWire/ALSA worker threads (~tens of MiB).
             let mut output: Option<AudioOutput> = None;
+            let mut output_name = String::new();
+            let failed = Arc::new(AtomicBool::new(false));
+            let mut device_check = std::time::Instant::now();
+            let mut gain = 1.0_f32;
             let mut sink: Option<Sink> = None;
             let mut loaded_path: Option<String> = None;
             let mut sink_generation: Option<u64> = None;
             loop {
+                if sink.is_some() {
+                    let mut disconnected = failed.swap(false, Ordering::AcqRel);
+                    if device_check.elapsed() >= Duration::from_secs(2) {
+                        device_check = std::time::Instant::now();
+                        if let Ok(names) = Player::output_devices() {
+                            disconnected |= !names.contains(&output_name);
+                        }
+                        if !disconnected {
+                            if let (Some(p), Some(generation)) = (player.upgrade(), sink_generation)
+                            {
+                                if p.output_config.lock().0.is_empty() {
+                                    if let Some(default) = rodio::cpal::default_host()
+                                        .default_output_device()
+                                        .and_then(|device| device.name().ok())
+                                    {
+                                        if default != output_name {
+                                            p.default_output_changed(generation);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if disconnected {
+                        if let Some(old) = sink.take() {
+                            old.stop();
+                        }
+                        output = None;
+                        if let (Some(p), Some(generation)) =
+                            (player.upgrade(), sink_generation.take())
+                        {
+                            p.output_failed(generation);
+                        }
+                    }
+                }
                 let ended_generation = if sink.as_ref().is_some_and(Sink::empty) {
                     sink = None;
                     sink_generation.take()
@@ -252,10 +314,17 @@ pub(super) fn spawn_audio_thread(
                 let Some(active_player) = player.upgrade() else {
                     break;
                 };
-                let timeout = active_player.sleep_timer.lock().receive_timeout(
+                let mut timeout = active_player.sleep_timer.lock().receive_timeout(
                     sink.as_ref().is_some_and(|s| !s.is_paused()),
                     std::time::Instant::now(),
                 );
+                if sink.is_some() {
+                    timeout = Some(
+                        timeout
+                            .unwrap_or(Duration::from_millis(250))
+                            .min(Duration::from_millis(250)),
+                    );
+                }
                 // Never hold a strong Player reference across a blocking recv:
                 // dropping the last owner must be able to shut this thread down.
                 drop(active_player);
@@ -309,12 +378,22 @@ pub(super) fn spawn_audio_thread(
                         }
                     }
                     match cmd {
+                        AudioCmd::ResetOutput => {
+                            if let Some(old) = sink.take() {
+                                old.stop();
+                            }
+                            sink_generation = None;
+                            loaded_path = None;
+                            output = None;
+                            failed.store(false, Ordering::Release);
+                        }
                         AudioCmd::ControlWake => {}
                         AudioCmd::Play {
                             generation,
                             path,
                             volume,
                             speed,
+                            gain: requested_gain,
                             start_ms,
                             reply,
                         } => {
@@ -328,8 +407,16 @@ pub(super) fn spawn_audio_thread(
                             }
                             loaded_path = None;
                             if output.is_none() {
-                                match open_audio_output() {
-                                    Ok(opened) => output = Some(opened),
+                                let selection = player
+                                    .upgrade()
+                                    .map(|p| p.output_config.lock().0.clone())
+                                    .unwrap_or_default();
+                                failed.store(false, Ordering::Release);
+                                match open_audio_output(&selection, failed.clone()) {
+                                    Ok((opened, name)) => {
+                                        output = Some(opened);
+                                        output_name = name;
+                                    }
                                     Err(e) => {
                                         eprintln!("open audio output: {e}");
                                         let _ = reply.send(Err(format!("音频设备打开失败: {e}")));
@@ -361,7 +448,8 @@ pub(super) fn spawn_audio_thread(
                                 continue;
                             };
                             let duration = decoder.total_duration();
-                            next.set_volume(volume);
+                            gain = requested_gain;
+                            next.set_volume(volume * gain);
                             next.set_speed(speed);
                             next.pause();
                             let samples = decoder.convert_samples::<f32>();
@@ -420,8 +508,16 @@ pub(super) fn spawn_audio_thread(
                             }
                             loaded_path = None;
                             if output.is_none() {
-                                match open_audio_output() {
-                                    Ok(opened) => output = Some(opened),
+                                let selection = player
+                                    .upgrade()
+                                    .map(|p| p.output_config.lock().0.clone())
+                                    .unwrap_or_default();
+                                failed.store(false, Ordering::Release);
+                                match open_audio_output(&selection, failed.clone()) {
+                                    Ok((opened, name)) => {
+                                        output = Some(opened);
+                                        output_name = name;
+                                    }
                                     Err(e) => {
                                         eprintln!("open audio output: {e}");
                                         let _ = reply.send(Err(format!("音频设备打开失败: {e}")));
@@ -437,6 +533,7 @@ pub(super) fn spawn_audio_thread(
                                 let _ = reply.send(Err("无法创建播放通道".into()));
                                 continue;
                             };
+                            gain = 1.0;
                             next.set_volume(volume);
                             next.set_speed(1.0);
                             next.pause();
@@ -481,7 +578,7 @@ pub(super) fn spawn_audio_thread(
                         }
                         AudioCmd::SetVolume(v) => {
                             if let Some(s) = sink.as_ref() {
-                                s.set_volume(v);
+                                s.set_volume(v * gain);
                             }
                         }
                         AudioCmd::SetSpeed(speed) => {

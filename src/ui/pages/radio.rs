@@ -519,6 +519,13 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
                 my_gen,
                 &pending,
                 UiWake::Data,
+                (
+                    cat,
+                    group.clone(),
+                    Vec::new(),
+                    RadioPage::default(),
+                    Some("后台任务繁忙，请稍后重试".into()),
+                ),
                 move || {
                     if !query.trim().is_empty() && !cat.has_groups() {
                         match state_w
@@ -1009,7 +1016,7 @@ fn bind_station_row(row: &GtkBox, state: &Arc<AppState>, station: &RadioStation)
             if should_fetch {
                 let http = state.sources.http().clone();
                 let ui_gen = UI_GENERATION.load(Ordering::Relaxed);
-                crate::core::worker::spawn_work(move || {
+                let _ = crate::core::worker::spawn_work(move || {
                     let bytes = fetch_cover_bytes(&http, &fav_url);
                     if UI_GENERATION.load(Ordering::Relaxed) != ui_gen {
                         return;

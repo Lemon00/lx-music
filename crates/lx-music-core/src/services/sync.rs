@@ -222,19 +222,7 @@ pub fn pull_snapshot(
 }
 
 fn export_snapshot(db: &Db) -> anyhow::Result<String> {
-    let (lists, dislikes) = db.export_library_snapshot()?;
-    let snapshot = serde_json::json!({
-        "ok": true,
-        "version": 1,
-        "lists": lists,
-        "dislikes": dislikes,
-    })
-    .to_string();
-    anyhow::ensure!(
-        snapshot.len() as u64 <= MAX_SNAPSHOT_BYTES,
-        "同步快照超过 2 MiB 限制"
-    );
-    Ok(snapshot)
+    db.export_sync_snapshot(MAX_SNAPSHOT_BYTES as usize)
 }
 
 const MAX_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024;

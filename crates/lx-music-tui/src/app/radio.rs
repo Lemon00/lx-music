@@ -87,7 +87,7 @@ impl App {
         let state = self.state.clone();
         let tx = self.async_tx.clone();
         let gen_arc = self.radio_gen.clone();
-        worker::spawn_urgent(move || {
+        if !worker::spawn_urgent(move || {
             let cancelled = || gen_arc.load(Ordering::Relaxed) != gen;
             if cancelled() {
                 return;
@@ -160,7 +160,10 @@ impl App {
                     result,
                 });
             }
-        });
+        }) {
+            self.radio.loading = false;
+            self.show_toast("后台任务繁忙，请稍后重试");
+        }
     }
 
     pub fn on_radio_loaded(

@@ -396,7 +396,7 @@ fn multi_source_discovery_detail_and_responsive_shell() {
     state.goto_page(Page::SongList);
     settle();
     ui::theme::apply_from_settings(&Settings {
-        theme_id: "nordic_mist_slate".into(),
+        theme_id: "tianqing_dark".into(),
         ..state.settings.read().clone()
     });
     settle();
@@ -463,7 +463,7 @@ fn verify_all_modules(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
             })
             .unwrap();
     }
-    for theme in ["morning_mint", "nordic_mist_slate"] {
+    for theme in ["tianqing", "tianqing_dark"] {
         ui::theme::apply_from_settings(&Settings {
             theme_id: theme.into(),
             ..state.settings.read().clone()

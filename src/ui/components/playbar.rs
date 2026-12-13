@@ -220,7 +220,7 @@ pub(in crate::ui) fn cover_palette(
     seed: u32,
 ) -> ((f64, f64, f64), (f64, f64, f64), (f64, f64, f64)) {
     const PALETTE: [((u32, u32, u32), (u32, u32, u32), (u32, u32, u32)); 6] = [
-        ((0x48, 0xb8, 0x94), (0x26, 0x94, 0x72), (0x16, 0x7a, 0x5c)),
+        ((0x9c, 0xcf, 0xcc), (0x65, 0xa9, 0xa5), (0x2f, 0x6d, 0x69)),
         ((0x68, 0xa2, 0xe0), (0x3e, 0x7c, 0xc4), (0x2a, 0x62, 0xa3)),
         ((0xe3, 0x98, 0x64), (0xc8, 0x74, 0x3e), (0xa8, 0x5c, 0x2c)),
         ((0xdc, 0x82, 0xa8), (0xbe, 0x59, 0x84), (0x9c, 0x41, 0x68)),
@@ -301,6 +301,7 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
         let request = generation.fetch_add(1, Ordering::Relaxed) + 1;
         let seeking_end = seeking_c.clone();
         let timer_slot = seek_timer.clone();
+        let state_w = state_seek.clone();
         let timer =
             glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
                 timer_slot.borrow_mut().take();
@@ -308,7 +309,7 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
                 if UI_GENERATION.load(Ordering::Relaxed) != ui_generation {
                     return;
                 }
-                crate::core::worker::spawn_urgent(move || {
+                let _ = crate::ui::spawn_action(state_w, true, move || {
                     if UI_GENERATION.load(Ordering::Relaxed) != ui_generation
                         || generation.load(Ordering::Relaxed) != request
                     {
@@ -630,7 +631,13 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
                 .name("lx-toggle-src".into())
                 .stack_size(crate::core::mem::WORKER_STACK)
                 .spawn(move || {
-                    let found = state_w.sources.find_other_sources(&music);
+                    let found = match state_w.sources.find_other_sources(&music) {
+                        Ok(found) => found,
+                        Err(error) => {
+                            state_w.toast(format!("查询换源候选失败: {error}"));
+                            return;
+                        }
+                    };
                     if gen_w.load(Ordering::Relaxed) != my_gen {
                         return;
                     }
@@ -877,17 +884,34 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
             // Keep the docked 收藏 heart in step with the current track or radio station.
             {
                 let (track_id, loved) = if let Some(station) = snap.station.as_ref() {
-                    (
-                        format!("radio:{}", station.uuid),
-                        state_tick.radio.is_favorite(&station.uuid),
-                    )
+                    (format!("radio:{}", station.uuid), {
+                        add_c.set_sensitive(true);
+                        state_tick.radio.is_favorite(&station.uuid)
+                    })
                 } else if let Some(m) = snap.track.as_ref() {
                     (
                         m.id.clone(),
-                        state_tick
-                            .db
-                            .try_has_in_list(LIST_LOVE, &m.id)
-                            .unwrap_or(false),
+                        match state_tick.db.try_has_in_list(LIST_LOVE, &m.id) {
+                            Ok(Some(loved)) => {
+                                add_c.set_sensitive(true);
+                                set_fav(&add_c, loved);
+                                loved
+                            }
+                            result => {
+                                add_c.set_sensitive(false);
+                                let message = match result {
+                                    Err(error) => format!("读取收藏失败: {error}"),
+                                    _ => "正在读取收藏状态".to_string(),
+                                };
+                                add_c.set_tooltip_text(Some(&message));
+                                let cache = last_fav.borrow();
+                                if cache.0 == m.id {
+                                    cache.1
+                                } else {
+                                    false
+                                }
+                            }
+                        },
                     )
                 } else {
                     (String::new(), false)
@@ -902,7 +926,11 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
                     }
                 };
                 if changed {
-                    set_fav(&add_c, loved);
+                    if add_c.is_sensitive() {
+                        set_fav(&add_c, loved);
+                    } else {
+                        add_c.set_label("?");
+                    }
                 }
             }
             if let Some(station) = snap.station.as_ref() {
@@ -923,7 +951,7 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
                         let url = station.favicon.clone();
                         let http = state_tick.sources.http().clone();
                         let gen_w = cover_gen.clone();
-                        crate::core::worker::spawn_work(move || {
+                        let _ = crate::core::worker::spawn_work(move || {
                             let bytes = fetch_cover_bytes(&http, &url);
                             if gen_w.load(Ordering::Relaxed) != my_gen {
                                 return;
@@ -953,7 +981,7 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
                     let state_w = state_tick.clone();
                     let music = (**m).clone();
                     let gen_w = cover_gen.clone();
-                    crate::core::worker::spawn_work(move || {
+                    let _ = crate::core::worker::spawn_work(move || {
                         let bytes = fetch_track_cover_bytes(&state_w, &music);
                         if gen_w.load(Ordering::Relaxed) != my_gen {
                             return;

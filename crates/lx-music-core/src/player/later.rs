@@ -54,8 +54,14 @@ impl Player {
             let Some(music) = music else {
                 return false;
             };
-            if self.db.is_disliked(&music) {
-                continue;
+            match self.db.check_disliked(&music) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    self.later.lock().push_front(music);
+                    self.set_status(&format!("读取不喜欢规则失败: {error}"));
+                    return true;
+                }
             }
             self.temporary.store(true, Ordering::Relaxed);
             self.emit(PlayerEvent::QueueChange);

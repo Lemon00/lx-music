@@ -245,7 +245,7 @@ fn fill_settings(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindo
 
     match tab {
         SettingTab::Basic => fill_basic(box_, state, window),
-        SettingTab::Play => fill_play(box_, state),
+        SettingTab::Play => fill_play(box_, state, window),
         SettingTab::PlayDetail => {
             let card = setting_card(box_, "详情页");
             setting_hint(
@@ -347,7 +347,7 @@ fn fill_settings(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindo
                 |s, v| s.open_api_token = v.trim().to_string(),
             );
         }
-        SettingTab::Backup => fill_backup(box_, state),
+        SettingTab::Backup => fill_backup(box_, state, window),
         SettingTab::SoundEffect => fill_sound(box_, state),
         SettingTab::HotKey => fill_hotkey(box_, state),
         SettingTab::About => {
@@ -674,6 +674,9 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     import_row.controls.append(&import_file);
 
     let active_api = state.sources.active_api_id();
+    if let Err(error) = &active_api {
+        setting_hint(&source, &format!("读取当前音源失败: {error}"));
+    }
     let apis = state.sources.user_apis().unwrap_or_else(|error| {
         state.toast(format!("读取音源索引失败: {error}"));
         Vec::new()
@@ -692,7 +695,7 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
             info.endpoint.clone()
         };
         let selected = if info.is_js() {
-            info.id == active_api
+            active_api.as_ref().is_ok_and(|id| &info.id == id)
         } else {
             info.endpoint.trim().trim_end_matches('/') == state.sources.endpoint()
         };
@@ -744,9 +747,11 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
         del.connect_clicked(move |_| {
             let state = state_d.clone();
             let id = id.clone();
-            crate::core::worker::spawn_urgent(move || match state.remove_user_api(&id) {
-                Ok(()) => state.toast("已删除源"),
-                Err(error) => state.toast(format!("删除音源失败: {error}")),
+            let _ = crate::ui::spawn_action(state.clone(), true, move || {
+                match state.remove_user_api(&id) {
+                    Ok(()) => state.toast("已删除源"),
+                    Err(error) => state.toast(format!("删除音源失败: {error}")),
+                }
             });
         });
         actions.append(&use_btn);
@@ -756,7 +761,30 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     }
 }
 
-fn fill_play(box_: &GtkBox, state: &Arc<AppState>) {
+fn feature_button(
+    parent: &GtkBox,
+    state: &Arc<AppState>,
+    window: &ApplicationWindow,
+    title: &str,
+    request: crate::application::commands::features::Request,
+) {
+    let button = Button::with_label(title);
+    style_capsule(&button, false);
+    let state = state.clone();
+    let weak = window.downgrade();
+    button.connect_clicked(move |_| {
+        if let Some(window) = weak.upgrade() {
+            crate::ui::tools::show(
+                &window,
+                &state,
+                crate::application::commands::ToolRequest::Feature(request.clone()),
+            );
+        }
+    });
+    parent.append(&button);
+}
+
+fn fill_play(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) {
     let play = setting_card(box_, "播放");
     let player = state.player.clone();
     setting_choice(
@@ -792,6 +820,27 @@ fn fill_play(box_: &GtkBox, state: &Arc<AppState>) {
         &[("128k", "128k"), ("320k", "320k"), ("flac", "FLAC")],
         |s| s.play_quality.as_str().to_string(),
         |s, v| s.play_quality = Quality::from_str(&v),
+    );
+    feature_button(
+        &play,
+        state,
+        window,
+        "选择音频输出设备…",
+        crate::application::commands::features::Request::Output,
+    );
+    feature_button(
+        &play,
+        state,
+        window,
+        "本地 ReplayGain 音量标准化…",
+        crate::application::commands::features::Request::Gain,
+    );
+    feature_button(
+        &play,
+        state,
+        window,
+        "播放诊断与电台线路…",
+        crate::application::commands::features::Request::Diagnostics,
     );
     setting_toggle(&play, state, "启动时自动播放", |s| {
         &mut s.startup_auto_play
@@ -1140,7 +1189,7 @@ fn fill_other(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     clean_btn.connect_clicked(move |btn| {
         btn.set_sensitive(false);
         let state = state_cache.clone();
-        crate::core::worker::spawn_work(move || {
+        if !crate::core::worker::spawn_work(move || {
             let report = match state.clear_audio_cache() {
                 Ok(report) => report,
                 Err(error) => {
@@ -1165,7 +1214,10 @@ fn fill_other(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
             }
             state.toast(msg);
             state.bump_settings_ui();
-        });
+        }) {
+            btn.set_sensitive(true);
+            state_cache.toast("后台任务繁忙，请稍后重试");
+        }
     });
     let cache_actions = setting_actions(&cache_card);
     cache_actions.append(&clean_btn);
@@ -1217,7 +1269,7 @@ fn fill_sync(box_: &GtkBox, state: &Arc<AppState>) {
         let done = pulling.clone();
         state_p.toast("正在从远端拉取…");
         // Never block the GTK main thread on DNS/HTTP/JSON/DB import.
-        crate::core::worker::spawn_urgent(move || {
+        if !crate::core::worker::spawn_urgent(move || {
             let msg = match crate::services::sync::pull_snapshot(
                 &state_w.db,
                 state_w.sources.http(),
@@ -1230,13 +1282,28 @@ fn fill_sync(box_: &GtkBox, state: &Arc<AppState>) {
             };
             state_w.toast(msg);
             done.store(false, Ordering::Release);
-        });
+        }) {
+            pulling.store(false, Ordering::Release);
+            state_p.toast("后台任务繁忙，请稍后重试");
+        }
     });
     let actions = setting_actions(&card);
     actions.append(&pull);
 }
 
-fn fill_backup(box_: &GtkBox, state: &Arc<AppState>) {
+fn fill_backup(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) {
+    let unified = setting_card(box_, "统一备份");
+    setting_hint(
+        &unified,
+        "备份歌单、手动歌词、偏移、播放历史、电台及设置。恢复前可预览，并自动保留恢复前快照。",
+    );
+    feature_button(
+        &unified,
+        state,
+        window,
+        "创建备份 / 预览恢复…",
+        crate::application::commands::features::Request::Backups,
+    );
     let lists = setting_card(box_, "列表");
     setting_action_grid(
         &lists,
@@ -1291,7 +1358,10 @@ fn fill_backup(box_: &GtkBox, state: &Arc<AppState>) {
     let dislike = setting_card(box_, "不喜欢规则");
     setting_hint(
         &dislike,
-        &format!("当前 {} 条规则。", state.db.dislikes().len()),
+        &match state.db.read_dislikes() {
+            Ok(rules) => format!("当前 {} 条规则。", rules.len()),
+            Err(error) => format!("读取规则失败: {error}"),
+        },
     );
     setting_action_grid(
         &dislike,
@@ -1318,14 +1388,20 @@ fn fill_backup(box_: &GtkBox, state: &Arc<AppState>) {
             action_btn("清空不喜欢规则", {
                 let state = state.clone();
                 move || {
-                    state.db.clear_dislike();
+                    if let Err(error) = state.db.clear_dislike() {
+                        state.toast(format!("清空失败: {error}"));
+                        return;
+                    }
                     state.toast("已清空不喜欢列表");
                 }
             }),
             action_btn("清空搜索历史", {
                 let state = state.clone();
                 move || {
-                    state.db.clear_history();
+                    if let Err(error) = state.db.clear_history() {
+                        state.toast(format!("清空失败: {error}"));
+                        return;
+                    }
                     state.toast("已清空搜索历史");
                 }
             }),
@@ -1368,7 +1444,7 @@ fn import_backup(
     import: fn(&AppState, &str) -> anyhow::Result<String>,
 ) {
     let state = state.clone();
-    crate::core::worker::spawn_work(move || {
+    let _ = crate::ui::spawn_action(state.clone(), false, move || {
         let path = crate::core::paths::app_dir().join(name);
         match read_backup(&path).and_then(|raw| import(&state, &raw)) {
             Ok(message) => state.toast(message),
@@ -1383,7 +1459,7 @@ fn export_backup(
     export: fn(&AppState) -> anyhow::Result<String>,
 ) {
     let state = state.clone();
-    crate::core::worker::spawn_work(move || {
+    let _ = crate::ui::spawn_action(state.clone(), false, move || {
         let path = crate::core::paths::app_dir().join(name);
         match export(&state)
             .and_then(|raw| crate::core::storage::atomic_write(&path, raw.as_bytes()))

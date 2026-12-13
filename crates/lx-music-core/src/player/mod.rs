@@ -1,10 +1,15 @@
 mod audio;
 mod audio_mixer;
+#[cfg(test)]
+mod control_tests;
+mod devices;
+pub mod diagnostics;
 pub mod download;
 mod history;
 mod later;
 mod local;
 pub mod queue;
+mod replaygain;
 pub mod resource;
 mod session;
 pub mod sound_effect;
@@ -87,6 +92,9 @@ pub struct NowPlayingSnapshot {
 pub type RadioStreamResolver = Arc<dyn Fn(&RadioStation) -> Vec<ResolvedStream> + Send + Sync>;
 
 pub struct Player {
+    output_config: Mutex<(String, diagnostics::ReplayGainMode)>,
+    diagnostics: Mutex<VecDeque<diagnostics::Diagnostic>>,
+    radio_routes: Mutex<diagnostics::RadioRoutes>,
     audio: Mutex<Option<StdSender<AudioCmd>>>,
     audio_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     closed: AtomicBool,
@@ -135,6 +143,7 @@ pub struct Player {
     meta_cache: Mutex<HashMap<String, serde_json::Value>>,
     /// Bumped on each `load`/`stop` so stale URL resolves are ignored.
     load_gen: Arc<AtomicU64>,
+    external_gen: AtomicU64,
     control: Arc<Mutex<()>>,
     desired_playing: Arc<AtomicBool>,
     loading: AtomicBool,
@@ -227,7 +236,14 @@ impl Player {
         let control = Arc::new(Mutex::new(()));
         let desired_playing = Arc::new(AtomicBool::new(false));
         let remember_enabled = settings.read().is_save_play_time;
+        let output_config = (
+            settings.read().output_device.clone(),
+            settings.read().replay_gain,
+        );
         let player = Arc::new(Self {
+            output_config: Mutex::new(output_config),
+            diagnostics: Mutex::new(VecDeque::new()),
+            radio_routes: Mutex::new(diagnostics::RadioRoutes::default()),
             audio: Mutex::new(None),
             audio_thread: Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -269,6 +285,7 @@ impl Player {
             list_add_to_top: AtomicBool::new(true),
             meta_cache: Mutex::new(HashMap::new()),
             load_gen,
+            external_gen: AtomicU64::new(0),
             control,
             desired_playing,
             loading: AtomicBool::new(false),
@@ -498,7 +515,7 @@ impl Player {
         self.emit(PlayerEvent::Volume(v));
     }
 
-    pub fn apply_playback_settings(&self, settings: &crate::core::settings::Settings) {
+    pub fn apply_playback_settings(self: &Arc<Self>, settings: &crate::core::settings::Settings) {
         if self
             .remember_enabled
             .swap(settings.is_save_play_time, Ordering::Relaxed)
@@ -506,6 +523,7 @@ impl Player {
         {
             self.session_writer.clear();
         }
+        self.apply_output_settings(settings);
         self.set_list_add_to_top(settings.list_add_location == "top");
         self.sleep_timer.lock().update(
             settings.play_timeout_minutes,
@@ -794,6 +812,7 @@ impl Player {
     ) -> bool {
         let _control = self.control.lock();
         if self.load_gen.load(Ordering::Relaxed) != 0
+            || self.external_gen.load(Ordering::Relaxed) != 0
             || self.current.lock().is_some()
             || self.closed.load(Ordering::Acquire)
             || musics.is_empty()
@@ -805,6 +824,7 @@ impl Player {
     }
 
     fn play_list_locked(self: &Arc<Self>, list_id: &str, musics: Arc<[MusicInfo]>, index: usize) {
+        self.external_gen.fetch_add(1, Ordering::Relaxed);
         if self.closed.load(Ordering::Acquire) || index >= musics.len() {
             return;
         }
@@ -826,6 +846,7 @@ impl Player {
     }
 
     fn play_music_locked(self: &Arc<Self>, music: MusicInfo) {
+        self.external_gen.fetch_add(1, Ordering::Relaxed);
         if self.closed.load(Ordering::Acquire) {
             return;
         }
@@ -895,6 +916,7 @@ impl Player {
     // Queue selection, generation validation and load transition form one command.
     // Callers of the *_locked helpers must hold `control` throughout.
     fn play_index_locked(self: &Arc<Self>, index: usize) {
+        self.external_gen.fetch_add(1, Ordering::Relaxed);
         let wrap = matches!(
             self.mode(),
             PlayMode::ListLoop | PlayMode::Random | PlayMode::SingleLoop
@@ -918,21 +940,37 @@ impl Player {
         } else {
             queue.len() - index
         };
-        let Some((index, music)) = (0..count)
-            .map(|offset| {
-                if backwards {
+        let selection = (|| -> anyhow::Result<Option<(usize, MusicInfo)>> {
+            for offset in 0..count {
+                let candidate = if backwards {
                     (index + queue.len() - offset) % queue.len()
                 } else {
                     (index + offset) % queue.len()
+                };
+                if !self.db.check_disliked(&queue[candidate])? {
+                    let music = self.enrich_meta(queue[candidate].clone())?;
+                    let to_top = self.list_add_to_top.load(Ordering::Relaxed);
+                    if !self.db.contains_music(LIST_TEMP, &music.id)? {
+                        self.db
+                            .add_musics(LIST_TEMP, std::slice::from_ref(&music), to_top)?;
+                    }
+                    return Ok(Some((candidate, music)));
                 }
-            })
-            .find(|&candidate| !self.db.is_disliked(&queue[candidate]))
-            .map(|candidate| (candidate, self.enrich_meta(queue[candidate].clone())))
-        else {
-            drop(queue);
-            self.stop_locked();
-            self.set_status("没有可播放的歌曲（其余歌曲已标记为不喜欢）");
-            return;
+            }
+            Ok(None)
+        })();
+        let (index, music) = match selection {
+            Ok(Some(selected)) => selected,
+            Err(error) => {
+                self.set_status(&format!("读取播放列表失败: {error}"));
+                return;
+            }
+            Ok(None) => {
+                drop(queue);
+                self.stop_locked();
+                self.set_status("没有可播放的歌曲（其余歌曲已标记为不喜欢）");
+                return;
+            }
         };
         drop(queue);
         self.temporary.store(false, Ordering::Relaxed);
@@ -946,12 +984,6 @@ impl Player {
             }
         }
         self.emit(PlayerEvent::QueueChange);
-        let to_top = self.list_add_to_top.load(Ordering::Relaxed);
-        if !self.db.has_in_list(LIST_TEMP, &music.id) {
-            let _ = self
-                .db
-                .add_musics(LIST_TEMP, std::slice::from_ref(&music), to_top);
-        }
         self.load_locked(music);
     }
 
@@ -979,22 +1011,22 @@ impl Player {
         musics
     }
 
-    fn enrich_meta(&self, mut music: MusicInfo) -> MusicInfo {
+    fn enrich_meta(&self, mut music: MusicInfo) -> anyhow::Result<MusicInfo> {
         if music.meta.is_some() {
-            return music;
+            return Ok(music);
         }
         if let Some(meta) = self.meta_cache.lock().get(&music.id).cloned() {
             music.meta = Some(meta);
-            return music;
+            return Ok(music);
         }
-        if let Some(meta) = self.db.get_music_meta(&music.id) {
+        if let Some(meta) = self.db.read_music_meta(&music.id)? {
             self.cache_meta(&MusicInfo {
                 meta: Some(meta.clone()),
                 ..music.clone()
             });
             music.meta = Some(meta);
         }
-        music
+        Ok(music)
     }
 
     pub fn set_list_add_to_top(&self, to_top: bool) {
@@ -1006,7 +1038,9 @@ impl Player {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        if let Some(station) = self.active_radio.lock().clone() {
+        // Snapshot through the accessor so no active_radio guard survives into
+        // pause/reload, which both acquire that mutex again.
+        if let Some(station) = self.current_radio() {
             if self.playing.load(Ordering::Relaxed)
                 || (self.loading.load(Ordering::Relaxed)
                     && self.desired_playing.load(Ordering::Relaxed))
@@ -1060,6 +1094,8 @@ impl Player {
     }
 
     fn pause_locked(&self) {
+        self.external_gen.fetch_add(1, Ordering::Relaxed);
+        self.diagnose("控制", "暂停");
         if self.active_radio.lock().is_some() {
             self.desired_playing.store(false, Ordering::Relaxed);
             self.loading.store(false, Ordering::Relaxed);
@@ -1071,6 +1107,11 @@ impl Player {
             self.playing.store(false, Ordering::Relaxed);
             self.load_gen.fetch_add(1, Ordering::Relaxed);
             self.send_audio(AudioCmd::Stop);
+            {
+                let mut routes = self.radio_routes.lock();
+                routes.generation = self.load_gen.load(Ordering::Relaxed);
+                routes.phase = "已暂停".into();
+            }
             self.set_status("已暂停（电台已断开）");
             self.emit(PlayerEvent::Pause);
             return;
@@ -1101,10 +1142,12 @@ impl Player {
     }
 
     fn resume_locked(self: &Arc<Self>) {
+        self.external_gen.fetch_add(1, Ordering::Relaxed);
+        self.diagnose("控制", "恢复");
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        if let Some(station) = self.active_radio.lock().clone() {
+        if let Some(station) = self.current_radio() {
             if !self.playing.load(Ordering::Relaxed) && !self.loading.load(Ordering::Relaxed) {
                 self.load_radio_locked((*station).clone());
             }
@@ -1149,6 +1192,8 @@ impl Player {
     }
 
     fn stop_locked(&self) {
+        self.external_gen.fetch_add(1, Ordering::Relaxed);
+        self.diagnose("控制", "停止");
         self.sleep_timer.lock().reset();
         self.stop_after_current.store(false, Ordering::Relaxed);
         self.halt_audio_locked();
@@ -1164,6 +1209,11 @@ impl Player {
         *self.active_audio_path.lock() = None;
         self.load_gen.fetch_add(1, Ordering::Relaxed);
         self.send_audio(AudioCmd::Stop);
+        {
+            let mut routes = self.radio_routes.lock();
+            routes.generation = self.load_gen.load(Ordering::Relaxed);
+            routes.phase = "已停止".into();
+        }
         self.loaded.store(false, Ordering::Relaxed);
         self.playing.store(false, Ordering::Relaxed);
         self.paused_at_ms.store(0, Ordering::Relaxed);
@@ -1220,6 +1270,7 @@ impl Player {
     }
 
     fn load_radio_locked(self: &Arc<Self>, station: RadioStation) {
+        self.external_gen.fetch_add(1, Ordering::Relaxed);
         if self.closed.load(Ordering::Acquire) {
             return;
         }
@@ -1236,6 +1287,13 @@ impl Player {
         self.emit_track_change();
         self.set_status(format!("正在连接电台 · {}…", station.name));
         let my_gen = self.load_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        *self.radio_routes.lock() = diagnostics::RadioRoutes {
+            station_id: station.uuid.clone(),
+            generation: my_gen,
+            phase: "解析中".into(),
+            ..Default::default()
+        };
+        self.diagnose("电台", "开始解析线路");
         self.lyric_request.fetch_add(1, Ordering::Relaxed);
         self.desired_playing.store(true, Ordering::Relaxed);
         self.loading.store(true, Ordering::Relaxed);
@@ -1248,16 +1306,16 @@ impl Player {
 
         if let Some(cb) = self.on_radio_played.lock().clone() {
             let station_rec = station.clone();
-            crate::core::worker::spawn_work(move || cb(&station_rec));
+            let _ = crate::core::worker::spawn_work(move || cb(&station_rec));
         }
 
         let player = Arc::clone(self);
-        crate::core::worker::spawn_urgent(move || {
+        if !crate::core::worker::spawn_urgent(move || {
             if player.load_gen.load(Ordering::Relaxed) != my_gen {
                 return;
             }
             let resolver = player.radio_resolver.lock().clone();
-            let candidates = if let Some(resolver) = resolver {
+            let mut candidates = if let Some(resolver) = resolver {
                 resolver(&station)
             } else {
                 let raw = station.primary_url();
@@ -1282,7 +1340,39 @@ impl Player {
                 return;
             }
 
+            let preferred = match player.db.read_kv(&format!("radio_route:{}", station.uuid)) {
+                Ok(preferred) => preferred,
+                Err(error) => {
+                    player.report_load_error(my_gen, format!("读取电台线路失败: {error}"));
+                    return;
+                }
+            };
+            {
+                let _control = player.control.lock();
+                if player.load_gen.load(Ordering::Relaxed) != my_gen {
+                    return;
+                }
+                if let Some(index) = preferred
+                    .as_ref()
+                    .and_then(|url| candidates.iter().position(|route| &route.url == url))
+                {
+                    candidates.swap(0, index);
+                }
+                let mut routes = player.radio_routes.lock();
+                routes.preferred = preferred
+                    .and_then(|url| candidates.iter().position(|candidate| candidate.url == url));
+                routes.candidates = candidates.clone();
+            }
+
             let callbacks = stream::LiveCallbacks {
+                on_route: {
+                    let weak = Arc::downgrade(&player);
+                    Arc::new(move |index, attempt, phase| {
+                        if let Some(p) = weak.upgrade() {
+                            p.update_radio_route(my_gen, index, attempt, phase);
+                        }
+                    })
+                },
                 on_meta: {
                     let weak = Arc::downgrade(&player);
                     Arc::new(move |title| {
@@ -1363,6 +1453,14 @@ impl Player {
             match outcome {
                 Ok(()) => {
                     let playing = player.desired_playing.load(Ordering::Relaxed);
+                    player.diagnose(
+                        "音频",
+                        if playing {
+                            "音频设备已确认播放"
+                        } else {
+                            "音频已加载，保持暂停"
+                        },
+                    );
                     player.loading.store(false, Ordering::Relaxed);
                     player.loaded.store(true, Ordering::Relaxed);
                     player.playing.store(playing, Ordering::Relaxed);
@@ -1386,7 +1484,9 @@ impl Player {
                     player.report_load_error(my_gen, e);
                 }
             }
-        });
+        }) {
+            self.reject_load_locked();
+        }
     }
 
     pub fn next(self: &Arc<Self>) {
@@ -1464,6 +1564,7 @@ impl Player {
     }
 
     fn load_at_locked(self: &Arc<Self>, music: MusicInfo, start_ms: u64) {
+        self.external_gen.fetch_add(1, Ordering::Relaxed);
         if self.closed.load(Ordering::Acquire) {
             return;
         }
@@ -1471,7 +1572,13 @@ impl Player {
         *self.active_radio.lock() = None;
         *self.radio_live_title.lock() = None;
         self.buffering.store(false, Ordering::Relaxed);
-        let music = self.enrich_meta(music);
+        let music = match self.enrich_meta(music) {
+            Ok(music) => music,
+            Err(error) => {
+                self.set_status(&format!("读取歌曲元数据失败: {error}"));
+                return;
+            }
+        };
         *self.current.lock() = Some(Arc::new(music.clone()));
         self.duration_ms.store(music.duration_ms, Ordering::Relaxed);
         self.paused_at_ms.store(start_ms, Ordering::Relaxed);
@@ -1480,6 +1587,7 @@ impl Player {
         self.emit_track_change();
         self.set_status("正在获取播放地址…");
         let my_gen = self.load_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.diagnose("歌曲", "开始加载播放资源");
         let lyric_request = self.lyric_request.fetch_add(1, Ordering::Relaxed) + 1;
         self.desired_playing.store(true, Ordering::Relaxed);
         self.loading.store(true, Ordering::Relaxed);
@@ -1493,7 +1601,7 @@ impl Player {
         let music_r = music.clone();
         // Resolve + optional cache download off the UI thread — previously
         // blocked GTK for the whole HTTP round-trip (felt like a freeze).
-        crate::core::worker::spawn_urgent(move || {
+        if !crate::core::worker::spawn_urgent(move || {
             if player.load_gen.load(Ordering::Relaxed) != my_gen {
                 return;
             }
@@ -1514,6 +1622,12 @@ impl Player {
             if player.load_gen.load(Ordering::Relaxed) != my_gen {
                 return;
             }
+            let gain = if music_r.source == crate::core::models::Source::Local {
+                let mode = player.settings.read().replay_gain;
+                replaygain::read(std::path::Path::new(&path), mode)
+            } else {
+                1.0
+            };
             // Re-read mute/volume/speed here — user may have toggled mute
             // while the URL was still resolving.
             let (reply_tx, reply_rx) = mpsc::channel();
@@ -1528,6 +1642,7 @@ impl Player {
                     path,
                     volume: player.output_volume(),
                     speed: player.effective_rate(),
+                    gain,
                     start_ms,
                     reply: reply_tx,
                 });
@@ -1544,6 +1659,14 @@ impl Player {
             match outcome {
                 Ok((decoded_duration, start_ms)) => {
                     let playing = player.desired_playing.load(Ordering::Relaxed);
+                    player.diagnose(
+                        "音频",
+                        if playing {
+                            "音频设备已确认播放"
+                        } else {
+                            "音频已加载，保持暂停"
+                        },
+                    );
                     player.loading.store(false, Ordering::Relaxed);
                     player.duration_ms.store(
                         decoded_duration
@@ -1582,13 +1705,18 @@ impl Player {
                     player.report_load_error(my_gen, e);
                 }
             }
-        });
+        }) {
+            self.reject_load_locked();
+            return;
+        }
         // Lyric fetch off the play path so URL resolve isn't blocked by lyric HTTP.
         let player = Arc::clone(self);
         let music_l = music;
-        crate::core::worker::spawn_urgent(move || {
+        if !crate::core::worker::spawn_urgent(move || {
             player.fetch_lyric_request(&music_l, my_gen, lyric_request);
-        });
+        }) {
+            self.diagnose("任务调度", "后台繁忙，歌词未加载，可稍后刷新");
+        }
     }
 
     /// Refresh a binding or a restored track without invalidating audio playback.
@@ -1600,9 +1728,11 @@ impl Player {
         let generation = self.load_gen.load(Ordering::Relaxed);
         let request = self.lyric_request.fetch_add(1, Ordering::Relaxed) + 1;
         let player = self.clone();
-        crate::core::worker::spawn_urgent(move || {
+        if !crate::core::worker::spawn_urgent(move || {
             player.fetch_lyric_request(&music, generation, request);
-        });
+        }) {
+            self.diagnose("任务调度", "后台繁忙，歌词刷新未执行");
+        }
     }
 
     fn fetch_lyric_request(&self, music: &MusicInfo, generation: u64, request: u64) {
@@ -1646,6 +1776,24 @@ impl Player {
         self.emit(PlayerEvent::QueueChange);
     }
 
+    // Called with control held. Queue pressure is temporary: preserve the item
+    // and position for retry without feeding the track-error auto-skip policy.
+    fn reject_load_locked(&self) {
+        self.load_gen.fetch_add(1, Ordering::Relaxed);
+        self.desired_playing.store(false, Ordering::Relaxed);
+        self.loading.store(false, Ordering::Relaxed);
+        self.loaded.store(false, Ordering::Relaxed);
+        self.playing.store(false, Ordering::Relaxed);
+        self.buffering.store(false, Ordering::Relaxed);
+        *self.load_error.lock() = None;
+        self.radio_routes.lock().phase = "后台繁忙".into();
+        self.set_status("后台任务繁忙，请稍后按播放重试");
+        self.diagnose("任务调度", "播放加载未入队，可稍后重试");
+        self.emit(PlayerEvent::LoadFailed);
+        self.emit(PlayerEvent::Pause);
+        self.save_session_locked();
+    }
+
     /// Publish a real error state for URL, cache, device, file and decoder
     /// failures alike. The audio loop advances policy without a GTK callback.
     fn report_load_error(&self, my_gen: u64, reason: String) {
@@ -1657,6 +1805,11 @@ impl Player {
         // An output device can finish opening after the worker timed out. Revoke
         // that Play command before recording the error for the policy loop.
         let error_generation = self.load_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut routes = self.radio_routes.lock();
+            routes.generation = error_generation;
+            routes.phase = "连接失败".into();
+        }
         self.send_audio(AudioCmd::Stop);
         self.loaded.store(false, Ordering::Relaxed);
         self.loading.store(false, Ordering::Relaxed);
@@ -1664,6 +1817,7 @@ impl Player {
         *self.started_at.lock() = None;
         *self.active_audio_path.lock() = None;
         self.consecutive_errors.fetch_add(1, Ordering::Relaxed);
+        self.diagnose_failure(&reason);
         self.set_status(format!("播放失败: {reason}"));
         self.emit(PlayerEvent::Stop);
         self.emit(PlayerEvent::QueueChange);

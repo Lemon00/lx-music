@@ -181,7 +181,8 @@ fn dispatch(
                     serde_json::json!({"ok": false, "error": "invalid volume"}).to_string(),
                 );
             };
-            player.set_volume(if value > 1.0 { value / 100.0 } else { value });
+            // The wire value is always a percentage, including values <= 1.
+            player.set_volume(value / 100.0);
             (200, status_json(player))
         }
         "/play" | "/api/play" | "/pause" | "/api/pause" | "/toggle" | "/api/toggle" | "/next"
@@ -429,6 +430,21 @@ mod tests {
             200
         );
         assert_eq!(player.volume(), 0.25);
+        for (value, expected) in [
+            (0.0, 0.0),
+            (0.5, 0.005),
+            (1.0, 0.01),
+            (1.01, 0.0101),
+            (100.0, 1.0),
+        ] {
+            let response = client
+                .post(format!("{url}/volume?value={value}"))
+                .header("Authorization", "Bearer secret")
+                .send()
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert!((player.volume() - expected).abs() < 0.00001);
+        }
         service.stop();
         service.stop();
         assert!(OpenApi::spawn(player.clone(), 0, false, " ".into()).bind_failed());

@@ -37,8 +37,9 @@ pub(in crate::ui) fn build_header(
 ) -> (gtk::WindowHandle, Button, Button) {
     let left = GtkBox::new(Orientation::Horizontal, 0);
     left.add_css_class("lx-brand");
-    left.set_size_request(196, -1);
-    left.set_valign(Align::Center);
+    left.set_size_request(208, -1);
+    left.set_valign(Align::Fill);
+    left.set_vexpand(true);
 
     let mark = Label::new(Some("♪"));
     mark.add_css_class("lx-brand-mark");
@@ -169,10 +170,10 @@ pub(in crate::ui) fn build_header(
                 let to_dark = !is_dark_setting(s);
                 s.theme_id = if to_dark {
                     let t = crate::ui::theme::Theme::by_id(&s.theme_dark_id);
-                    if t.is_dark { t.id } else { "nordic_mist_slate" }.into()
+                    if t.is_dark { t.id } else { "tianqing_dark" }.into()
                 } else {
                     let t = crate::ui::theme::Theme::by_id(&s.theme_light_id);
-                    if !t.is_dark { t.id } else { "morning_mint" }.into()
+                    if !t.is_dark { t.id } else { "tianqing" }.into()
                 };
                 to_dark
             });
@@ -282,7 +283,7 @@ pub(in crate::ui) fn build_header(
     window.connect_css_classes_notify(move |window| {
         let compact = window.has_css_class("lx-compact") || window.has_css_class("lx-mini");
         if let Some(brand) = brand.upgrade() {
-            brand.set_size_request(if compact { 44 } else { 196 }, -1);
+            brand.set_size_request(if compact { 60 } else { 208 }, -1);
         }
         if let Some(title) = brand_title.upgrade() {
             title.set_visible(!compact);
@@ -297,7 +298,7 @@ pub(in crate::ui) fn build_header(
     center.append(&right);
     center.set_hexpand(true);
     center.set_vexpand(true);
-    center.set_valign(Align::Center);
+    center.set_valign(Align::Fill);
 
     // 58px bar with a hairline; the WindowHandle makes it drag the frameless window.
     let bar = GtkBox::new(Orientation::Vertical, 0);
@@ -379,7 +380,11 @@ pub(in crate::ui) fn build_sidebar(
             content.append(&label);
 
             if page == Page::Download {
-                let badge = Label::new(Some(&pending_download_count(state).to_string()));
+                let badge = Label::new(Some(
+                    &pending_download_count(state)
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|_| "?".into()),
+                ));
                 badge.add_css_class("lx-nav-badge");
                 badge.set_widget_name("nav-badge");
                 badge.set_halign(Align::End);
@@ -459,8 +464,8 @@ pub(in crate::ui) fn set_compact_navigation(
     visit(sidebar.upcast_ref(), compact);
 }
 
-pub(in crate::ui) fn pending_download_count(state: &Arc<AppState>) -> usize {
-    state.db.pending_download_count()
+pub(in crate::ui) fn pending_download_count(state: &Arc<AppState>) -> anyhow::Result<usize> {
+    state.db.try_pending_download_count()
 }
 
 pub(in crate::ui) fn build_toolbar(
@@ -629,8 +634,10 @@ pub(in crate::ui) fn build_toolbar(
             let query = entry.text().trim().to_lowercase();
             // Never block the main loop on the DB: fall back to the last snapshot
             // when a worker is mid-write.
-            if let Some(fresh) = state.db.try_history(8) {
-                *snapshot.borrow_mut() = fresh;
+            match state.db.try_history(8) {
+                Ok(Some(fresh)) => *snapshot.borrow_mut() = fresh,
+                Ok(None) => {}
+                Err(error) => entry.set_tooltip_text(Some(&format!("读取搜索历史失败: {error}"))),
             }
             let items: Vec<String> = snapshot
                 .borrow()

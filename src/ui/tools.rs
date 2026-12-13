@@ -404,6 +404,7 @@ impl ToolPanel {
             ToolRequest::History(HistoryOrder::MostPlayed, _) => (2, ""),
             ToolRequest::Health | ToolRequest::Candidates(..) => (3, ""),
             ToolRequest::Files(_) => (4, ""),
+            ToolRequest::Feature(_) => (0, ""),
         };
         self.syncing_search.set(true);
         if self.search.text().as_str() != query {
@@ -602,7 +603,7 @@ impl ToolPanel {
         let state = self.state.clone();
         let cancel = self.cancel.clone();
         self.title.set_text("正在执行…");
-        crate::core::worker::spawn_work(move || {
+        if !crate::core::worker::spawn_work(move || {
             let result = commands::execute(&state, command, &cancel);
             glib::idle_add_once(move || {
                 if let Some(panel) = PANEL
@@ -622,7 +623,11 @@ impl ToolPanel {
                     }
                 }
             });
-        });
+        }) {
+            self.busy.set(false);
+            self.set_inputs_sensitive(true);
+            self.title.set_text("后台任务繁忙，请稍后重试");
+        }
     }
 
     fn set_inputs_sensitive(&self, sensitive: bool) {
@@ -636,6 +641,7 @@ impl ToolPanel {
 
 fn presentation(command: Option<&Command>) -> (&'static str, &'static str, &'static str) {
     match command {
+        Some(Command::Feature(_)) => ("preferences-system-symbolic", "执行当前工具操作", "工具"),
         Some(Command::Toggle) => (
             "media-playback-start-symbolic",
             "控制当前歌曲的播放状态",
@@ -693,6 +699,9 @@ fn presentation(command: Option<&Command>) -> (&'static str, &'static str, &'sta
         }
         Some(Command::View(ToolRequest::Candidates(..))) => {
             ("edit-find-symbolic", "为当前歌曲查找其他播放来源", "音源")
+        }
+        Some(Command::View(ToolRequest::Feature(_))) => {
+            ("preferences-system-symbolic", "打开工具", "工具")
         }
         Some(Command::View(_)) => (
             "network-workgroup-symbolic",

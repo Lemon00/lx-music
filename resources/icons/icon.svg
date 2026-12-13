@@ -1,21 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <path d="M168 210c-18-70 22-128 92-148 18-6 36-4 54 6 70-10 118 38 128 108 8 58-18 118-78 156-48 30-108 28-152-8-36-30-52-70-44-114z" fill="#f5d43a"/>
-  <path d="M214 118c28-18 62-18 86 2 8 6 4 16-6 14-22-4-46-2-66 10-10 6-20-4-14-26z" fill="#fff6a8" opacity=".45"/>
-  <path d="M92 168c8-54 62-86 118-62 18 8 22 36 6 48-38 28-86 22-118 8-10-4-12-18-6-28z" fill="#2f7a32"/>
-  <path d="M330 96c46-28 108 4 112 58 2 18-16 28-30 18-28-20-62-28-86-22-14 4-18-18 4-54z" fill="#2f7a32"/>
-  <path d="M118 248c-8-42 18-78 62-86 14-2 22 16 10 26-22 18-42 34-64 52-12 10-16 2-8-8z" fill="#246628"/>
-  <circle cx="292" cy="268" r="132" fill="#f2c83a"/>
-  <circle cx="292" cy="268" r="108" fill="#ffe566"/>
-  <g fill="#f5d43a">
-    <path d="M292 268 L292 160 A108 108 0 0 1 386 220 Z"/>
-    <path d="M292 268 L386 220 A108 108 0 0 1 400 300 Z"/>
-    <path d="M292 268 L400 300 A108 108 0 0 1 348 368 Z"/>
-    <path d="M292 268 L348 368 A108 108 0 0 1 236 368 Z"/>
-    <path d="M292 268 L236 368 A108 108 0 0 1 184 300 Z"/>
-    <path d="M292 268 L184 300 A108 108 0 0 1 198 220 Z"/>
-    <path d="M292 268 L198 220 A108 108 0 0 1 292 160 Z"/>
-  </g>
-  <circle cx="292" cy="268" r="14" fill="#fff8d6"/>
-  <path d="M56 392c40-28 120-44 200-44s160 16 200 44c8 6 8 18-2 22H58c-10-4-10-16-2-22z" fill="#1f5c24"/>
-  <text x="256" y="402" text-anchor="middle" font-family="sans-serif" font-size="36" font-weight="700" fill="#fff" letter-spacing="6">LEMON</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>LX Music · Celadon</title>
+  <defs>
+    <linearGradient id="tile" x1="48" y1="32" x2="456" y2="488" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#347b79"/><stop offset="1" stop-color="#123e47"/>
+    </linearGradient>
+    <linearGradient id="groove" x1="112" y1="104" x2="416" y2="400" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#b9e4d8"/><stop offset="1" stop-color="#70bbb6"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#tile)"/>
+  <rect x="17" y="17" width="478" height="478" rx="111" fill="none" stroke="#d5f1e9" stroke-opacity=".14" stroke-width="2"/>
+  <path d="M361 143A151 151 0 1 0 390 322" fill="none" stroke="url(#groove)" stroke-opacity=".52" stroke-width="18" stroke-linecap="round"/>
+  <path d="M334 176A108 108 0 1 0 349 313" fill="none" stroke="#b6ded3" stroke-opacity=".20" stroke-width="8" stroke-linecap="round"/>
+  <path d="M279 304V180Q279 165 294 161L358 142Q371 138 371 152V189Q371 200 359 204L310 218V305Z" fill="#faf3df"/>
+  <ellipse cx="266" cy="315" rx="48" ry="35" transform="rotate(-22 266 315)" fill="#faf3df"/>
+  <circle cx="365" cy="366" r="14" fill="#d9b577"/>
 </svg>

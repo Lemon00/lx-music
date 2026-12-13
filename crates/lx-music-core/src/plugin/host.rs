@@ -1,36 +1,30 @@
 //! Plugin host and coalescing worker-thread reconciler.
-
 use crate::application::state::AppState;
 use crate::plugin::service::{ServiceContext, ServicePlugin};
 use crate::plugin::{PluginSnapshot, PluginStatus};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-
 struct ManagedService {
     plugin: Box<dyn ServicePlugin>,
     status: PluginStatus,
     last_fp: String,
     failed_fp: Option<String>,
 }
-
 pub struct PluginHost {
     services: Vec<ManagedService>,
 }
-
 impl Default for PluginHost {
     fn default() -> Self {
         Self::new()
     }
 }
-
 impl PluginHost {
     pub fn new() -> Self {
         Self {
             services: Vec::new(),
         }
     }
-
     pub fn register_service(&mut self, plugin: Box<dyn ServicePlugin>) {
         self.services.push(ManagedService {
             plugin,
@@ -39,7 +33,6 @@ impl PluginHost {
             failed_fp: None,
         });
     }
-
     /// Idempotently reconcile every registered service against current settings.
     pub fn reconcile(&mut self, ctx: &ServiceContext) {
         for entry in &mut self.services {
@@ -48,7 +41,6 @@ impl PluginHost {
                 (entry.plugin.wants_enabled(&s), entry.plugin.fingerprint(&s))
             };
             let running = entry.plugin.is_running();
-
             match (want, running) {
                 (false, true) => {
                     entry.plugin.stop();
@@ -76,7 +68,6 @@ impl PluginHost {
             }
         }
     }
-
     fn start_entry(entry: &mut ManagedService, ctx: &ServiceContext, requested_fp: String) {
         match entry.plugin.start(ctx) {
             Ok(active_fp) => {
@@ -92,7 +83,6 @@ impl PluginHost {
             }
         }
     }
-
     pub fn statuses(&self) -> Vec<PluginSnapshot> {
         self.services
             .iter()
@@ -102,7 +92,6 @@ impl PluginHost {
             })
             .collect()
     }
-
     /// Stop all running plugins in reverse registration order.
     pub fn shutdown_all(&mut self) {
         for entry in self.services.iter_mut().rev() {
@@ -115,26 +104,49 @@ impl PluginHost {
         }
     }
 }
-
-/// Runs `PluginHost::reconcile` on the worker pool while coalescing rapid
-/// `SettingsChanged` notifications so the UI thread never blocks on `join()`.
+/// A single service worker with one coalesced pending notification.
+/// Lifecycle changes stay independent of the shared fetch pool's capacity.
 pub struct ServiceReconciler {
     host: Arc<Mutex<PluginHost>>,
-    dirty: Arc<AtomicBool>,
-    running: Arc<AtomicBool>,
+    wake: crossbeam_channel::Sender<Weak<AppState>>,
     stopped: Arc<AtomicBool>,
+    spawn_error: Option<String>,
 }
-
 impl ServiceReconciler {
     pub fn new(host: PluginHost) -> Self {
+        let host = Arc::new(Mutex::new(host));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (wake, pending) = crossbeam_channel::bounded::<Weak<AppState>>(1);
+        let worker_host = host.clone();
+        let worker_stopped = stopped.clone();
+        let result = std::thread::Builder::new()
+            .name("lx-services".into())
+            .stack_size(crate::core::mem::WORKER_STACK)
+            .spawn(move || {
+                while let Ok(state) = pending.recv() {
+                    if worker_stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Some(state) = state.upgrade() else {
+                        continue;
+                    };
+                    let mut guard = worker_host.lock();
+                    if worker_stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    guard.reconcile(&ServiceContext {
+                        state: state.clone(),
+                    });
+                    state.set_plugin_statuses(guard.statuses());
+                }
+            });
         Self {
-            host: Arc::new(Mutex::new(host)),
-            dirty: Arc::new(AtomicBool::new(false)),
-            running: Arc::new(AtomicBool::new(false)),
-            stopped: Arc::new(AtomicBool::new(false)),
+            host,
+            wake,
+            stopped,
+            spawn_error: result.err().map(|e| e.to_string()),
         }
     }
-
     pub fn reconcile_sync(&self, ctx: &ServiceContext) {
         let mut host = self.host.lock();
         if self.stopped.load(Ordering::Acquire) {
@@ -143,64 +155,27 @@ impl ServiceReconciler {
         host.reconcile(ctx);
         ctx.state.set_plugin_statuses(host.statuses());
     }
-
     pub fn schedule(&self, state: Weak<AppState>) {
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
-        self.dirty.store(true, Ordering::Release);
-        self.try_spawn(state);
-    }
-
-    fn try_spawn(&self, state: Weak<AppState>) {
-        if self.stopped.load(Ordering::Acquire) {
+        if let Some(error) = &self.spawn_error {
+            if let Some(state) = state.upgrade() {
+                state.toast(format!("服务设置未应用，无法创建服务线程: {error}"));
+            }
             return;
         }
-        if self
-            .running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
+        // Full means a reconcile is already pending. It reads current settings.
+        if let Err(crossbeam_channel::TrySendError::Disconnected(state)) = self.wake.try_send(state)
         {
-            return;
+            if let Some(state) = state.upgrade() {
+                state.toast("服务设置未应用：服务线程已退出，请重启应用");
+            }
         }
-        let host = self.host.clone();
-        let dirty = self.dirty.clone();
-        let running = self.running.clone();
-        let stopped = self.stopped.clone();
-        crate::core::worker::spawn_urgent(move || loop {
-            while !stopped.load(Ordering::Acquire) && dirty.swap(false, Ordering::AcqRel) {
-                let Some(state_arc) = state.upgrade() else {
-                    running.store(false, Ordering::Release);
-                    return;
-                };
-                let ctx = ServiceContext {
-                    state: state_arc.clone(),
-                };
-                {
-                    let mut guard = host.lock();
-                    if stopped.load(Ordering::Acquire) {
-                        break;
-                    }
-                    guard.reconcile(&ctx);
-                    // Publish before shutdown can acquire the host and publish
-                    // Stopped; an old worker must not resurrect Running status.
-                    state_arc.set_plugin_statuses(guard.statuses());
-                }
-            }
-            running.store(false, Ordering::Release);
-            if stopped.load(Ordering::Acquire)
-                || !dirty.load(Ordering::Acquire)
-                || running
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-            {
-                break;
-            }
-        });
     }
-
     pub fn shutdown(&self, state: &AppState) {
         self.stopped.store(true, Ordering::Release);
+        let _ = self.wake.try_send(Weak::new());
         let statuses = {
             let mut guard = self.host.lock();
             guard.shutdown_all();
@@ -209,7 +184,6 @@ impl ServiceReconciler {
         state.set_plugin_statuses(statuses);
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,7 +196,6 @@ mod tests {
     use crate::source::SourceHub;
     use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
-
     struct OfflineResources;
     impl MediaResources for OfflineResources {
         fn playable(
@@ -237,7 +210,6 @@ mod tests {
             Ok(Default::default())
         }
     }
-
     fn test_state(fixture: &crate::test_support::TestDb) -> Arc<AppState> {
         let file = SettingsFile::new(fixture.dir.join("settings.json"));
         let settings = Arc::new(RuntimeSettings::new(file.load().unwrap()));
@@ -254,13 +226,11 @@ mod tests {
                 .unwrap();
         AppState::from_components(fixture.db(), settings, sources, player, file)
     }
-
     struct MockLog {
         starts: AtomicUsize,
         stops: AtomicUsize,
         events: Mutex<Vec<String>>,
     }
-
     impl MockLog {
         fn new() -> Arc<Self> {
             Arc::new(Self {
@@ -270,7 +240,6 @@ mod tests {
             })
         }
     }
-
     struct MockPlugin {
         id: &'static str,
         log: Arc<MockLog>,
@@ -279,7 +248,6 @@ mod tests {
         mutate_token_on_start: bool,
         change_port_on_start: bool,
     }
-
     impl MockPlugin {
         fn new(id: &'static str, log: Arc<MockLog>) -> Self {
             Self {
@@ -292,7 +260,6 @@ mod tests {
             }
         }
     }
-
     impl ServicePlugin for MockPlugin {
         fn meta(&self) -> PluginMeta {
             PluginMeta {
@@ -335,7 +302,36 @@ mod tests {
             self.running
         }
     }
-
+    #[test]
+    fn shared_pool_saturation_cannot_lose_service_settings() {
+        crate::test_support::with_deadlock_timeout(|| {
+            let fixture = crate::test_support::TestDb::new();
+            let state = test_state(&fixture);
+            let log = MockLog::new();
+            let mut host = PluginHost::new();
+            host.register_service(Box::new(MockPlugin::new("saturated", log.clone())));
+            let reconciler = ServiceReconciler::new(host);
+            let saturated = crate::core::worker::saturate_for_test();
+            state.update_settings(|s| s.open_api_enable = true);
+            let start = Instant::now();
+            reconciler.schedule(Arc::downgrade(&state));
+            assert!(start.elapsed() < Duration::from_millis(100));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while log.starts.load(Ordering::Acquire) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "settings lost under pool pressure"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            reconciler.shutdown(&state);
+            reconciler.schedule(Arc::downgrade(&state));
+            drop(saturated);
+            assert_eq!(state.plugin_statuses()[0].status, PluginStatus::Stopped);
+            assert_eq!(log.starts.load(Ordering::Acquire), 1);
+            state.player.shutdown();
+        });
+    }
     #[test]
     fn host_reconciles_enable_fingerprint_failure_and_reverse_shutdown() {
         let fixture = crate::test_support::TestDb::new();
@@ -343,23 +339,19 @@ mod tests {
         let ctx = ServiceContext {
             state: state.clone(),
         };
-
         let log_a = MockLog::new();
         let log_b = MockLog::new();
         let mut p_a = MockPlugin::new("a", log_a.clone());
         p_a.mutate_token_on_start = true;
         let fail_a = p_a.fail_next.clone();
         let p_b = MockPlugin::new("b", log_b.clone());
-
         let mut host = PluginHost::new();
         host.register_service(Box::new(p_a));
         host.register_service(Box::new(p_b));
-
         // Disabled initially: 0 starts/stops.
         host.reconcile(&ctx);
         assert_eq!(log_a.starts.load(Ordering::SeqCst), 0);
         assert_eq!(host.statuses()[0].status, PluginStatus::Stopped);
-
         // Enable + self-mutating token inside start(): starts once without restart.
         state.update_settings(|s| s.open_api_enable = true);
         host.reconcile(&ctx);
@@ -367,37 +359,31 @@ mod tests {
         assert_eq!(log_a.stops.load(Ordering::SeqCst), 0);
         assert_eq!(state.settings.read().open_api_token, "generated-token");
         assert_eq!(host.statuses()[0].status, PluginStatus::Running);
-
         // Unrelated setting change (volume) does not restart.
         state.update_settings(|s| s.volume = 0.25);
         host.reconcile(&ctx);
         assert_eq!(log_a.starts.load(Ordering::SeqCst), 1);
         assert_eq!(log_a.stops.load(Ordering::SeqCst), 0);
-
         // Fingerprint change triggers stop + start once.
         state.update_settings(|s| s.open_api_port = 23331);
         host.reconcile(&ctx);
         assert_eq!(log_a.stops.load(Ordering::SeqCst), 1);
         assert_eq!(log_a.starts.load(Ordering::SeqCst), 2);
-
         // Failure stops retrying until config changes or toggled off/on.
         fail_a.store(true, Ordering::Release);
         state.update_settings(|s| s.open_api_port = 23332);
         host.reconcile(&ctx);
         assert!(matches!(host.statuses()[0].status, PluginStatus::Failed(_)));
         assert_eq!(log_a.starts.load(Ordering::SeqCst), 3);
-
         // Same config reconcile must NOT retry failed plugin.
         host.reconcile(&ctx);
         assert_eq!(log_a.starts.load(Ordering::SeqCst), 3);
-
         // Changing fingerprint retries and succeeds when failure clears.
         fail_a.store(false, Ordering::Release);
         state.update_settings(|s| s.open_api_port = 23333);
         host.reconcile(&ctx);
         assert_eq!(log_a.starts.load(Ordering::SeqCst), 4);
         assert_eq!(host.statuses()[0].status, PluginStatus::Running);
-
         // Reverse order shutdown: b stops before a.
         host.shutdown_all();
         assert_eq!(host.statuses()[0].status, PluginStatus::Stopped);
@@ -406,7 +392,6 @@ mod tests {
         assert_eq!(b_events.last().map(String::as_str), Some("stop:b"));
         state.player.shutdown();
     }
-
     #[test]
     fn settings_changed_during_start_are_applied_on_next_reconcile() {
         let fixture = crate::test_support::TestDb::new();
@@ -428,19 +413,16 @@ mod tests {
         host.shutdown_all();
         state.player.shutdown();
     }
-
     #[test]
     fn reconciler_coalesces_burst_updates_and_shuts_down_cleanly() {
         let fixture = crate::test_support::TestDb::new();
         let state = test_state(&fixture);
-
         let log = MockLog::new();
         let mut plugin = MockPlugin::new("reentrant", log.clone());
         plugin.mutate_token_on_start = true;
         let mut host = PluginHost::new();
         host.register_service(Box::new(plugin));
         let reconciler = Arc::new(ServiceReconciler::new(host));
-
         let weak = Arc::downgrade(&state);
         let rec_sub = reconciler.clone();
         let _sub = state.events.subscribe(move |ev| {
@@ -448,7 +430,6 @@ mod tests {
                 rec_sub.schedule(weak.clone());
             }
         });
-
         // Rapid burst of updates ending with open_api_enable = true.
         for port in 24000..24010 {
             state.update_settings(|s| {
@@ -456,7 +437,6 @@ mod tests {
                 s.open_api_port = port;
             });
         }
-
         let deadline = Instant::now() + Duration::from_secs(3);
         while !state
             .plugin_statuses()
@@ -469,7 +449,6 @@ mod tests {
         assert_eq!(state.settings.read().open_api_token, "generated-token");
         // Must NOT have restarted needlessly after token mutation.
         assert!(log.starts.load(Ordering::SeqCst) >= 1);
-
         drop(_sub);
         state.player.shutdown();
         reconciler.shutdown(&state);

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/org/lxmusic/gtk/icons">
+    <file alias="256x256/apps/org.lxmusic.gtk.png">hicolor/256x256/apps/org.lxmusic.gtk.png</file>
+    <file alias="scalable/apps/org.lxmusic.gtk.svg">hicolor/scalable/apps/org.lxmusic.gtk.svg</file>
+  </gresource>
+</gresources>

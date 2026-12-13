@@ -301,6 +301,11 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                 my_gen,
                 &grid_pending,
                 UiWake::Data,
+                (
+                    current.clone(),
+                    Source::from_id(&current.0),
+                    Err("后台任务繁忙，请稍后重试".into()),
+                ),
                 move || {
                     let source = Source::from_id(&current.0);
                     let lists = state_w
@@ -328,6 +333,7 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                 my_gen,
                 &tags_pending,
                 UiWake::Data,
+                (source_id.clone(), Err("后台任务繁忙，请稍后重试".into())),
                 move || {
                     let source = Source::from_id(&source_id);
                     let tags = state_w
@@ -747,6 +753,11 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                 my_gen,
                 &detail_pending,
                 UiWake::Data,
+                (
+                    list.name.clone(),
+                    list.author.clone(),
+                    Err("后台任务繁忙，请稍后重试".into()),
+                ),
                 move || {
                     let songs = state_w
                         .sources

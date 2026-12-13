@@ -33,7 +33,11 @@ fn search_keyword(arg: &OsStr) -> Option<&str> {
 /// - `lxmusic://play?keyword=...&source=...`
 /// - `--search <keyword>`
 pub fn apply_startup_args(state: &Arc<AppState>) {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    apply_args(state, std::env::args_os().skip(1));
+}
+
+pub(crate) fn apply_args(state: &Arc<AppState>, args: impl IntoIterator<Item = OsString>) {
+    let args: Vec<_> = args.into_iter().collect();
     let mut index = 0;
     while index < args.len() {
         let Some(arg) = args[index].to_str() else {
@@ -52,12 +56,16 @@ pub fn apply_startup_args(state: &Arc<AppState>) {
                 action.source.as_deref(),
                 action.kind.as_deref(),
             );
+            if action.play {
+                apply_play(state, &action);
+            }
         }
         index += 1;
     }
 }
 
 struct SchemeAction {
+    play: bool,
     keyword: String,
     source: Option<String>,
     kind: Option<String>,
@@ -114,8 +122,9 @@ fn parse_lxmusic_url(raw: &str) -> Option<SchemeAction> {
         return None;
     }
     Some(SchemeAction {
+        play: host == "play",
         keyword,
-        source,
+        source: source.or_else(|| (host == "play").then(|| "all".into())),
         kind: Some(kind.into()),
     })
 }
@@ -140,6 +149,7 @@ fn decode_component(raw: &str, query: bool) -> Option<String> {
 }
 
 fn apply_search(state: &Arc<AppState>, keyword: &str, source: Option<&str>, kind: Option<&str>) {
+    state.player.cancel_external_play();
     *state.navigation.search_text.lock() = keyword.trim().to_string();
     if let Some(source) = source.filter(|source| !source.trim().is_empty()) {
         *state.navigation.search_source.lock() = source.to_string();
@@ -149,6 +159,38 @@ fn apply_search(state: &Arc<AppState>, keyword: &str, source: Option<&str>, kind
     }
     state.request_search();
     state.toast(format!("已通过 Scheme URL 搜索：{keyword}"));
+}
+
+/// Play the first song on page one, using the requested platform (default all).
+/// Any later pause/stop/play command invalidates this delayed search result.
+fn apply_play(state: &Arc<AppState>, action: &SchemeAction) {
+    let generation = state.player.reserve_external_play();
+    let keyword = action.keyword.trim().to_string();
+    let source = action.source.clone().unwrap_or_else(|| "all".into());
+    let weak = Arc::downgrade(state);
+    if !crate::core::worker::spawn_urgent(move || {
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        if !state.player.external_play_is_current(generation) {
+            return;
+        }
+        let result = state.sources.search(&keyword, &source, 1);
+        if !state.player.external_play_is_current(generation) {
+            return;
+        }
+        match result {
+            Ok((result, _)) => match result.list.into_iter().next() {
+                Some(music) => {
+                    state.player.play_external_if_current(generation, music);
+                }
+                None => state.toast("Scheme 播放失败：没有匹配歌曲"),
+            },
+            Err(error) => state.toast(format!("Scheme 播放搜索失败: {error}")),
+        }
+    }) {
+        state.toast("后台任务繁忙，Scheme 播放未执行，请重试");
+    }
 }
 
 #[cfg(test)]
@@ -186,6 +228,12 @@ mod tests {
         assert_eq!(action.keyword, "a b+c");
         assert_eq!(action.source.as_deref(), Some("kw"));
         assert_eq!(action.kind.as_deref(), Some("music"));
+        assert!(!action.play);
+        assert!(
+            parse_lxmusic_url("lxmusic://play?keyword=test")
+                .unwrap()
+                .play
+        );
         let path = parse_lxmusic_url("lx-music://search/%E4%B8%AD%E6%96%87+song").unwrap();
         assert_eq!(path.keyword, "中文+song");
         let action = parse_lxmusic_url("lxmusic://search?q=test&type=songlist").unwrap();

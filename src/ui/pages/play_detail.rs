@@ -184,9 +184,9 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
 
             let dark = is_dark_theme(&state_bg.settings.read());
             if dark {
-                cr.set_source_rgba(0.157, 0.196, 0.267, 0.78);
+                cr.set_source_rgba(0.063, 0.125, 0.122, 0.82);
             } else {
-                cr.set_source_rgba(0.984, 0.992, 0.988, 0.85);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.86);
             }
             let _ = cr.paint();
         });
@@ -267,12 +267,13 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
             dialog.open(parent.as_ref(), None::<&gio::Cancellable>, move |res| {
                 if let Ok(file) = res {
                     if let Some(path) = file.path() {
-                        crate::core::worker::spawn_work(move || {
-                            match state_w.bind_manual_lyric_file(&music_id, &path) {
+                        let _ =
+                            crate::ui::spawn_action(state_w.clone(), false, move || match state_w
+                                .bind_manual_lyric_file(&music_id, &path)
+                            {
                                 Ok(()) => state_w.toast("已绑定本地歌词"),
                                 Err(error) => state_w.toast(format!("绑定歌词失败: {error}")),
-                            }
-                        });
+                            });
                     }
                 }
             });
@@ -291,9 +292,11 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
             }
             let state_w = state_c.clone();
             let music_id = music.id.clone();
-            crate::core::worker::spawn_work(move || match state_w.clear_manual_lyric(&music_id) {
-                Ok(()) => state_w.toast("已恢复自动匹配歌词"),
-                Err(error) => state_w.toast(format!("清除手动歌词失败: {error}")),
+            let _ = crate::ui::spawn_action(state_w.clone(), false, move || {
+                match state_w.clear_manual_lyric(&music_id) {
+                    Ok(()) => state_w.toast("已恢复自动匹配歌词"),
+                    Err(error) => state_w.toast(format!("清除手动歌词失败: {error}")),
+                }
             });
         });
         offset_box.append(&bind_btn);
@@ -655,7 +658,7 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
                 let state_w = state.clone();
                 let music_w = (*music).clone();
                 let gen_w = cover_gen.clone();
-                crate::core::worker::spawn_work(move || {
+                let _ = crate::core::worker::spawn_work(move || {
                     if DETAIL_GENERATION.load(Ordering::Relaxed) != detail_generation
                         || gen_w.load(Ordering::Relaxed) != my_gen
                     {
@@ -682,11 +685,23 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
             let revision = state.db.revision();
             let favorite_changed = last_favorite_revision.replace(Some(revision)) != Some(revision);
             if track_changed || favorite_changed {
-                let loved = state
+                match state
                     .db
                     .try_has_in_list(crate::core::models::LIST_LOVE, &music.id)
-                    .unwrap_or(false);
-                set_fav(&fav_btn, loved);
+                {
+                    Ok(Some(loved)) => {
+                        fav_btn.set_sensitive(true);
+                        set_fav(&fav_btn, loved);
+                    }
+                    Ok(None) => {
+                        last_favorite_revision.set(None);
+                    }
+                    Err(error) => {
+                        fav_btn.set_sensitive(false);
+                        fav_btn.set_tooltip_text(Some(&format!("读取收藏失败: {error}")));
+                        last_favorite_revision.set(None);
+                    }
+                }
             }
 
             let (
@@ -796,7 +811,7 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
                         btn.connect_clicked(move |_| {
                             let player = state_seek.player.clone();
                             let track_id = track_id.clone();
-                            crate::core::worker::spawn_urgent(move || {
+                            let _ = crate::ui::spawn_action(state_seek.clone(), true, move || {
                                 player.set_position(&track_id, time_ms);
                             });
                         });

@@ -60,7 +60,7 @@ impl UserData {
         })
     }
 
-    fn decode(bytes: &[u8]) -> anyhow::Result<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> anyhow::Result<Self> {
         ensure!(
             bytes.len() >= 44 && bytes.len() <= MAX_BYTES,
             "电台用户文件长度无效"
@@ -123,7 +123,7 @@ impl UserData {
         Ok(user)
     }
 
-    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+    pub(crate) fn encode(&self) -> anyhow::Result<Vec<u8>> {
         let mut raw = Vec::new();
         binary::put_u64(&mut raw, self.sequence);
         binary::put_u32(&mut raw, self.favorites.len() as u32);
@@ -148,6 +148,11 @@ impl UserData {
         bytes.extend(binary::compress(&raw)?);
         bytes.extend_from_slice(&Sha256::digest(&bytes));
         ensure!(bytes.len() <= MAX_BYTES, "电台用户文件超过 16 MiB");
+        Ok(bytes)
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        let bytes = self.encode()?;
         if let Some(previous) = storage::read_optional(path)? {
             if Self::decode(&previous).is_ok() {
                 storage::atomic_write(&path.with_extension("bin.bak"), &previous)?;

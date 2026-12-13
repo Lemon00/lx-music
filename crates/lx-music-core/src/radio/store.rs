@@ -26,6 +26,47 @@ pub struct RadioStore {
 }
 
 impl RadioStore {
+    pub fn export_user_backup(&self) -> anyhow::Result<Vec<u8>> {
+        let state = self.state.lock();
+        let mut user = state.user.clone();
+        for id in user
+            .favorites
+            .keys()
+            .chain(user.recent.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+        {
+            let record = find_record(&state, &id)?.context("电台资料丢失")?;
+            user.snapshots.insert(id, record);
+        }
+        user.encode()
+    }
+
+    pub fn validate_user_backup(bytes: &[u8]) -> anyhow::Result<(usize, usize, usize)> {
+        let user = UserData::decode(bytes)?;
+        ensure!(
+            user.favorites
+                .keys()
+                .chain(user.recent.keys())
+                .all(|id| user.snapshots.contains_key(id)),
+            "电台备份缺少引用资料"
+        );
+        Ok((
+            user.favorites.len(),
+            user.snapshots
+                .values()
+                .filter(|r| r.station.is_custom)
+                .count(),
+            user.recent.len(),
+        ))
+    }
+
+    pub fn restore_user_backup(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        Self::validate_user_backup(bytes)?;
+        let user = UserData::decode(bytes)?;
+        self.save_user(&mut self.state.lock(), user)
+    }
+
     /// The old database remains untouched; new state lives in the sibling `radio/` directory.
     pub fn open(legacy_path: &Path) -> anyhow::Result<Self> {
         Self::open_impl(legacy_path, true)

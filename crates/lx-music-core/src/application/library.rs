@@ -90,7 +90,7 @@ mod tests {
             }
         });
         assert_eq!(
-            fixture.db().try_has_in_list(LIST_LOVE, &song.id),
+            fixture.db().try_has_in_list(LIST_LOVE, &song.id).unwrap(),
             Some(false)
         );
     }

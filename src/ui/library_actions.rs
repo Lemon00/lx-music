@@ -161,7 +161,7 @@ pub(super) fn song_menu(
                 let state = state.clone();
                 let id = id.clone();
                 let music_id = music_id.clone();
-                crate::core::worker::spawn_urgent(move || {
+                let _ = crate::ui::spawn_action(state.clone(), true, move || {
                     if let Err(error) = state.library.move_music(&id, &music_id, dir) {
                         state.toast(format!("调整顺序失败: {error}"));
                     }
@@ -195,7 +195,7 @@ pub(super) fn batch_menu(
             move |_| {
                 let state = add_state.clone();
                 let songs = add_songs.clone();
-                crate::core::worker::spawn_urgent(move || {
+                let _ = crate::ui::spawn_action(state.clone(), true, move || {
                     match state.library.add_many(LIST_LOVE, &songs) {
                         Ok(()) => state.toast("已将歌单歌曲加入我喜欢"),
                         Err(error) => state.toast(format!("批量收藏失败: {error}")),
@@ -214,7 +214,7 @@ pub(super) fn batch_menu(
             let state = download_state.clone();
             let songs = download_songs.clone();
             let list = download_list.clone();
-            crate::core::worker::spawn_urgent(move || {
+            let _ = crate::ui::spawn_action(state.clone(), true, move || {
                 let (mut added, mut skipped, mut failed) = (0, 0, 0);
                 let mut last_error = String::new();
                 for song in songs.iter() {
@@ -269,7 +269,7 @@ pub(super) fn batch_menu(
                     let state = state.clone();
                     let list = list.clone();
                     let ids = ids.clone();
-                    crate::core::worker::spawn_urgent(move || {
+                    let _ = crate::ui::spawn_action(state.clone(), true, move || {
                         match state.db.remove_musics(&list, &ids) {
                             Ok(()) => state.toast("已从歌单移除歌曲"),
                             Err(error) => state.toast(format!("移除失败: {error}")),
@@ -308,7 +308,7 @@ pub(super) fn batch_menu(
         dialog.open(parent.as_ref(), None::<&gio::Cancellable>, move |res| {
             if let Ok(file) = res {
                 if let Some(path) = file.path() {
-                    crate::core::worker::spawn_work(move || {
+                    let _ = crate::ui::spawn_action(state.clone(), false, move || {
                         match state.import_playlist_m3u(&list, &path) {
                             Ok(report) => state.toast(format!(
                                 "已导入 {} 首（缺失 {} 首，无效 {} 条）",
@@ -341,14 +341,14 @@ pub(super) fn batch_menu(
             dialog.save(parent.as_ref(), None::<&gio::Cancellable>, move |res| {
                 if let Ok(file) = res {
                     if let Some(path) = file.path() {
-                        crate::core::worker::spawn_work(move || {
-                            match state.export_playlist_m3u(&list, &path) {
-                                Ok(report) => state.toast(format!(
-                                    "已导出 {} 首本地歌曲（跳过 {} 首在线歌曲）",
-                                    report.exported_tracks, report.skipped_online
-                                )),
-                                Err(error) => state.toast(format!("导出 M3U8 失败: {error}")),
-                            }
+                        let _ = crate::ui::spawn_action(state.clone(), false, move || match state
+                            .export_playlist_m3u(&list, &path)
+                        {
+                            Ok(report) => state.toast(format!(
+                                "已导出 {} 首本地歌曲（跳过 {} 首在线歌曲）",
+                                report.exported_tracks, report.skipped_online
+                            )),
+                            Err(error) => state.toast(format!("导出 M3U8 失败: {error}")),
                         });
                     }
                 }

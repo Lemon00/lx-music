@@ -25,8 +25,69 @@ const MAX_RECONNECTS: usize = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const HLS_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[cfg(test)]
+#[test]
+fn failed_route_falls_back_and_announces_only_decoded_success() {
+    crate::test_support::with_deadlock_timeout(|| {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let responder = std::thread::spawn(move || {
+            let first = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.url(), "/bad");
+            first.respond(tiny_http::Response::empty(404)).unwrap();
+            let second = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            assert_eq!(second.url(), "/good.wav");
+            second
+                .respond(tiny_http::Response::from_data(crate::test_support::wav()))
+                .unwrap();
+        });
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let collected = events.clone();
+        let generation = Arc::new(AtomicU64::new(1));
+        let source = open_live_source(
+            ["/bad", "/good.wav"]
+                .into_iter()
+                .map(|suffix| ResolvedStream {
+                    url: format!("{base}{suffix}"),
+                    kind: StreamKind::Progressive,
+                })
+                .collect(),
+            None,
+            1,
+            generation.clone(),
+            LiveCallbacks {
+                on_route: Arc::new(move |route, attempt, phase| {
+                    collected.lock().push((route, attempt, phase.to_string()))
+                }),
+                on_meta: Arc::new(|_| {}),
+                on_buffering: Arc::new(|_| {}),
+                on_fatal: Arc::new(|_| {}),
+            },
+        )
+        .unwrap();
+        assert_eq!(source.take(2).count(), 2);
+        generation.store(2, Ordering::Relaxed);
+        responder.join().unwrap();
+        assert!(events
+            .lock()
+            .iter()
+            .any(|(route, _, phase)| *route == 1 && phase == "已连接"));
+        assert!(!events
+            .lock()
+            .iter()
+            .any(|(route, _, phase)| *route == 0 && phase == "已连接"));
+    });
+}
+
 #[derive(Clone)]
 pub struct LiveCallbacks {
+    pub on_route: Arc<dyn Fn(usize, usize, &str) + Send + Sync>,
     pub on_meta: Arc<dyn Fn(String) + Send + Sync>,
     pub on_buffering: Arc<dyn Fn(bool) + Send + Sync>,
     pub on_fatal: Arc<dyn Fn(String) + Send + Sync>,
@@ -407,7 +468,7 @@ fn run_live_pipeline(
     let mut target_fmt: Option<(u16, u32)> = None;
     let mut last_err = String::from("无法连接或解码电台流");
 
-    for candidate in &candidates {
+    for (index, candidate) in candidates.iter().enumerate() {
         if cancelled() {
             break;
         }
@@ -416,6 +477,12 @@ fn run_live_pipeline(
             if cancelled() {
                 break;
             }
+            (callbacks.on_route)(index, reconnects + 1, "连接中");
+            let produced = std::cell::Cell::new(false);
+            let connected = || {
+                produced.set(true);
+                (callbacks.on_route)(index, reconnects + 1, "已连接");
+            };
             let result = match candidate.kind {
                 StreamKind::Progressive => stream_progressive(
                     &client,
@@ -423,6 +490,7 @@ fn run_live_pipeline(
                     &pcm,
                     &mut target_fmt,
                     &mut init_tx,
+                    &connected,
                     &callbacks,
                     cancelled.clone(),
                 ),
@@ -432,9 +500,11 @@ fn run_live_pipeline(
                     &pcm,
                     &mut target_fmt,
                     &mut init_tx,
+                    &connected,
                     cancelled.clone(),
                 ),
             };
+            (callbacks.on_route)(index, reconnects + 1, "连接中断");
             match result {
                 Ok(StreamExit::Cancelled) => {
                     pcm.finish(None);
@@ -446,7 +516,7 @@ fn run_live_pipeline(
                 }
                 Err(err) => {
                     last_err = err;
-                    if target_fmt.is_none() {
+                    if !produced.get() {
                         // Never produced audio on this candidate: fall back to next candidate immediately.
                         break;
                     }
@@ -456,6 +526,7 @@ fn run_live_pipeline(
             if reconnects > MAX_RECONNECTS || cancelled() {
                 break;
             }
+            (callbacks.on_route)(index, reconnects + 1, "等待重试");
             let backoff = Duration::from_millis((reconnects as u64) * 700);
             if !sleep_until(backoff, &*cancelled) {
                 pcm.finish(None);
@@ -485,6 +556,7 @@ fn stream_progressive(
     pcm: &Arc<PcmRing>,
     target_fmt: &mut Option<(u16, u32)>,
     init_tx: &mut Option<mpsc::Sender<Result<(u16, u32), String>>>,
+    connected: &dyn Fn(),
     callbacks: &LiveCallbacks,
     cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<StreamExit, String> {
@@ -507,7 +579,9 @@ fn stream_progressive(
     {
         let hls_url = resp.url().to_string();
         drop(resp);
-        return stream_hls(client, &hls_url, pcm, target_fmt, init_tx, cancelled);
+        return stream_hls(
+            client, &hls_url, pcm, target_fmt, init_tx, connected, cancelled,
+        );
     }
     let metaint = resp
         .headers()
@@ -549,7 +623,7 @@ fn stream_progressive(
         Box::new(resp)
     };
 
-    let mut produced_audio = target_fmt.is_some();
+    let mut produced_audio = false;
     let mut buf = [0u8; 16 * 1024];
     let mut read_err: Option<String> = None;
 
@@ -565,6 +639,7 @@ fn stream_progressive(
                     Ok(fmt) => {
                         *target_fmt = Some(fmt);
                         produced_audio = true;
+                        connected();
                         if let Some(tx) = init_tx.take() {
                             let _ = tx.send(Ok(fmt));
                         }
@@ -602,6 +677,7 @@ fn stream_progressive(
                 Ok(fmt) => {
                     *target_fmt = Some(fmt);
                     produced_audio = true;
+                    connected();
                     if let Some(tx) = init_tx.take() {
                         let _ = tx.send(Ok(fmt));
                     }
@@ -630,6 +706,7 @@ fn stream_hls(
     pcm: &Arc<PcmRing>,
     target_fmt: &mut Option<(u16, u32)>,
     init_tx: &mut Option<mpsc::Sender<Result<(u16, u32), String>>>,
+    connected: &dyn Fn(),
     cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<StreamExit, String> {
     let mut playlist_url = initial_url.to_string();
@@ -659,7 +736,7 @@ fn stream_hls(
     let mut ts_extractor = TsAudioExtractor::default();
     let mut seen_seqs: HashSet<u64> = HashSet::new();
     let mut last_seq: Option<u64> = None;
-    let mut produced_audio = target_fmt.is_some();
+    let mut produced_audio = false;
     let mut empty_polls = 0usize;
     let mut fatal_err: Option<String> = None;
 
@@ -766,6 +843,7 @@ fn stream_hls(
                         Ok(fmt) => {
                             *target_fmt = Some(fmt);
                             produced_audio = true;
+                            connected();
                             if let Some(tx) = init_tx.take() {
                                 let _ = tx.send(Ok(fmt));
                             }
@@ -792,6 +870,7 @@ fn stream_hls(
                     Ok(fmt) => {
                         *target_fmt = Some(fmt);
                         produced_audio = true;
+                        connected();
                         if let Some(tx) = init_tx.take() {
                             let _ = tx.send(Ok(fmt));
                         }
@@ -823,6 +902,7 @@ fn stream_hls(
                 Ok(fmt) => {
                     *target_fmt = Some(fmt);
                     produced_audio = true;
+                    connected();
                     if let Some(tx) = init_tx.take() {
                         let _ = tx.send(Ok(fmt));
                     }
@@ -1391,6 +1471,7 @@ mod tests {
             1,
             load_gen.clone(),
             LiveCallbacks {
+                on_route: Arc::new(|_, _, _| {}),
                 on_meta: Arc::new(move |t| titles_cb.lock().push(t)),
                 on_buffering: Arc::new(|_| {}),
                 on_fatal: Arc::new(|_| {}),

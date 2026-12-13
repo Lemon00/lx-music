@@ -1,4 +1,4 @@
-//! Application icon: lemon crate-label mark (fruit, slice, LEMON banner).
+//! Celadon music-note mark, embedded for standalone binaries and themed installs.
 
 use gtk::gdk;
 use gtk::prelude::*;
@@ -8,6 +8,24 @@ use std::path::PathBuf;
 use gtk::gdk_pixbuf::{Pixbuf, PixbufLoader};
 
 pub const APP_ICON_NAME: &str = "org.lxmusic.gtk";
+
+fn register_resources() {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        let bytes =
+            glib::Bytes::from_static(include_bytes!("../../resources/icons/icons.gresource"));
+        let resource = gio::Resource::from_data(&bytes).expect("invalid bundled icon resource");
+        gio::resources_register(&resource);
+    });
+}
+
+fn configure_theme(theme: &gtk::IconTheme) {
+    register_resources();
+    theme.add_resource_path("/org/lxmusic/gtk/icons");
+    for path in icon_search_paths() {
+        theme.add_search_path(path);
+    }
+}
 
 /// A rounded outline heart, independent of the platform's favorite/star icon.
 pub(in crate::ui) fn favorite_outline(size: i32) -> gtk::DrawingArea {
@@ -50,24 +68,39 @@ const ICON_32_PNG: &[u8] =
 pub fn install() {
     if let Some(display) = gdk::Display::default() {
         let theme = gtk::IconTheme::for_display(&display);
-        for path in icon_search_paths() {
-            theme.add_search_path(path);
-        }
+        configure_theme(&theme);
     }
     gtk::Window::set_default_icon_name(APP_ICON_NAME);
 }
 
 pub fn apply_to_window(window: &impl IsA<gtk::Window>) {
-    window.set_icon_name(Some(APP_ICON_NAME));
     if let Some(display) = gdk::Display::default() {
         let theme = gtk::IconTheme::for_display(&display);
         if !theme.has_icon(APP_ICON_NAME) {
-            for path in icon_search_paths() {
-                theme.add_search_path(path);
-            }
-            window.set_icon_name(Some(APP_ICON_NAME));
+            configure_theme(&theme);
         }
     }
+    window.set_icon_name(Some(APP_ICON_NAME));
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_icon_is_available_without_filesystem_search_paths() {
+    super::worker_saturation::isolated(|| {
+        gtk::init().expect("icon lookup test needs a display");
+        register_resources();
+        let theme = gtk::IconTheme::new();
+        theme.set_search_path(&[]);
+        theme.set_resource_path(&["/org/lxmusic/gtk/icons"]);
+        theme.set_theme_name(Some("hicolor"));
+        assert!(theme.has_icon(APP_ICON_NAME));
+        let bytes = gio::resources_lookup_data(
+            "/org/lxmusic/gtk/icons/256x256/apps/org.lxmusic.gtk.png",
+            gio::ResourceLookupFlags::NONE,
+        )
+        .unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    });
 }
 
 fn icon_search_paths() -> Vec<PathBuf> {

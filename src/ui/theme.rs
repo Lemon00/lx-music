@@ -19,7 +19,7 @@ thread_local! {
 }
 
 const DESIGN_FONT_PX: f32 = 20.0;
-const TYPE_BOOST: f32 = 1.12;
+const TYPE_BOOST: f32 = 1.25;
 
 /// All themes share one widget tree and stylesheet; only static colors vary.
 #[derive(Debug, Clone)]
@@ -78,18 +78,20 @@ impl Theme {
         let palette = &self.palette;
         let (danger_bg, danger_fg, warning_bg, warning_fg, info_bg, info_fg) = if dark {
             (
-                "#392329", "#ff8d99", "#382e1e", "#e8be74", "#1d3146", "#8dcafa",
+                "#3d2125", "#f49da5", "#3b2f1b", "#eab972", "#1d3533", "#a9d6d3",
             )
         } else {
             (
-                "#fdebec", "#c93545", "#fef3c7", "#925600", "#e6f2fe", "#0b6bcb",
+                "#f7e1e0", "#a13945", "#f6e7cd", "#875511", "#d7ecea", "#2f6d69",
             )
         };
 
         let spec = format!("{APP_SPEC}\n{}", include_str!("theme/interface.css"))
             .replace("@P@", &p)
             .replace("@ACCENTINK@", palette.accent_ink)
+            .replace("@ACCENTHOVER@", palette.accent_hover)
             .replace("@ONACCENT@", palette.on_accent)
+            .replace("@PLAYED@", palette.played)
             .replace("@BORDER@", palette.border)
             .replace("@BORDERSTRONG@", palette.border_strong)
             .replace("@CANVAS@", palette.canvas)
@@ -103,7 +105,14 @@ impl Theme {
             .replace("@FONT@", &font)
             .replace("@SUBTLE@", palette.subtle)
             .replace("@MUTED@", palette.muted)
-            .replace("@NAVFG@", palette.muted)
+            .replace("@NAVFG@", palette.nav_fg)
+            .replace("@NAVICON@", palette.nav_icon)
+            .replace("@NAVHEADING@", palette.nav_heading)
+            .replace("@NAVBADGEBG@", palette.nav_badge_bg)
+            .replace("@NAVBADGEFG@", palette.nav_badge_fg)
+            .replace("@EQACCENT@", palette.eq_accent)
+            .replace("@TOASTBG@", palette.toast_bg)
+            .replace("@TOASTFG@", palette.toast_fg)
             .replace("@SEARCHBG@", palette.search)
             .replace("@DANGERBG@", danger_bg)
             .replace("@DANGERFG@", danger_fg)
@@ -167,12 +176,9 @@ fn scale_font_sizes(css: &str, factor: f32) -> String {
             continue;
         }
         rest = &rest[2..];
-        let scaled = (value * factor * 10.0).round() / 10.0;
-        if scaled.fract().abs() < f32::EPSILON {
-            out.push_str(&format!("{}px", scaled as i32));
-        } else {
-            out.push_str(&format!("{scaled:.1}px"));
-        }
+        // Snap scaled sizes to whole pixels so CJK strokes stay crisp under Cairo/Pango.
+        let scaled = (value * factor).round().max(1.0) as i32;
+        out.push_str(&format!("{scaled}px"));
     }
     out.push_str(rest);
     out
@@ -211,6 +217,11 @@ pub fn apply_from_policy(settings: &Settings, policy: &EffectivePolicy) {
         .eq_ignore_ascii_case("cairo");
     if let Some(gtk_settings) = gtk::Settings::default() {
         gtk_settings.set_gtk_enable_animations(policy.animations && !is_cairo);
+        // Snap glyph metrics and strokes to the pixel grid (fixes fuzzy CJK text on Windows/Cairo).
+        gtk_settings.set_gtk_hint_font_metrics(true);
+        gtk_settings.set_gtk_xft_antialias(1);
+        gtk_settings.set_gtk_xft_hinting(1);
+        gtk_settings.set_gtk_xft_hintstyle(Some("hintmedium"));
     }
     let Some(display) = gtk::gdk::Display::default() else {
         eprintln!("lx-music-gtk: no GDK display; skip theme");
@@ -324,6 +335,67 @@ scrollbar slider:hover {
   opacity: 0.82;
 }
 
+selection {
+  background: @SOFT@;
+  color: @ACCENTINK@;
+}
+tooltip.background {
+  background: @TOASTBG@;
+  color: @TOASTFG@;
+  border: 1px solid @BORDERSTRONG@;
+  border-radius: 8px;
+}
+separator {
+  background: @BORDER@;
+}
+entry {
+  background: @SEARCHBG@;
+  color: @FONT@;
+  border: 1px solid @BORDER@;
+  border-radius: 8px;
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  box-shadow: none;
+  outline: none;
+}
+entry:focus-within {
+  background: @CARD@;
+  border-color: @EQACCENT@;
+  box-shadow: 0 0 0 2px @SOFT@;
+}
+entry > text > placeholder {
+  color: @SUBTLE@;
+  opacity: 1;
+}
+dropdown > button {
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid @BORDER@;
+  background: @CARD@;
+  color: @FONT@;
+  font-size: 11.5px;
+  font-weight: 500;
+  box-shadow: none;
+}
+dropdown > button:hover {
+  background: @INSET@;
+  border-color: @BORDERSTRONG@;
+}
+progressbar trough {
+  min-height: 6px;
+  background: @TRACK@;
+  border-radius: 999px;
+  border: none;
+}
+progressbar progress {
+  min-height: 6px;
+  background: linear-gradient(to right, @P@, @PLAYED@);
+  border-radius: 999px;
+  border: none;
+}
+
 popover > contents {
   background: @CARD@;
   color: @FONT@;
@@ -331,6 +403,23 @@ popover > contents {
   border-radius: 12px;
   padding: 6px;
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.22);
+}
+popover listview > row:hover {
+  background: @INSET@;
+}
+popover listview > row:selected {
+  background: @SOFT@;
+  color: @ACCENTINK@;
+}
+checkbutton > check {
+  border: 1px solid @BORDERSTRONG@;
+  background: @CARD@;
+  border-radius: 4px;
+}
+checkbutton > check:checked {
+  background: @P@;
+  border-color: @P@;
+  color: @ONACCENT@;
 }
 
 /* ---------- Application Dialogs & Command Palette ---------- */
@@ -357,7 +446,7 @@ window.lx-dialog {
   padding: 3px 12px;
   border: 1px solid @BORDER@;
   border-radius: 8px;
-  background: @SURFACESOFT@;
+  background: @CARD@;
   color: @FONT@;
   font-size: 11.5px;
   font-weight: 500;
@@ -369,7 +458,7 @@ window.lx-dialog {
   border-color: @BORDERSTRONG@;
 }
 .lx-dialog button:focus-visible {
-  outline: 2px solid @P@;
+  outline: 2px solid @EQACCENT@;
   outline-offset: 1px;
 }
 .lx-dialog button:disabled { opacity: 0.4; }
@@ -378,7 +467,10 @@ window.lx-dialog {
   color: @ONACCENT@;
   border-color: @P@;
 }
-.lx-dialog button.suggested-action:hover { opacity: 0.88; }
+.lx-dialog button.suggested-action:hover {
+  background: @ACCENTHOVER@;
+  border-color: @ACCENTHOVER@;
+}
 .lx-dialog button.destructive-action {
   background: @DANGERBG@;
   color: @DANGERFG@;
@@ -409,7 +501,7 @@ window.lx-dialog {
 }
 .lx-dialog entry:focus-within {
   background: @CARD@;
-  border-color: @P@;
+  border-color: @EQACCENT@;
   box-shadow: 0 0 0 2px @SOFT@;
 }
 .lx-dialog entry text.placeholder,
@@ -452,14 +544,14 @@ window.lx-dialog {
   box-shadow: none;
   outline: none;
 }
-.lx-command-results > row:hover { background: @SURFACESOFT@; }
+.lx-command-results > row:hover { background: @INSET@; }
 .lx-command-results > row:selected,
 .lx-command-results > row:selected:hover {
   background: @SOFT@;
   color: @FONT@;
   border-color: @SOFTBORDER@;
 }
-.lx-command-results > row:focus-visible { border-color: @P@; }
+.lx-command-results > row:focus-visible { border-color: @EQACCENT@; }
 .lx-command-icon {
   padding: 9px;
   border-radius: 10px;
@@ -563,14 +655,14 @@ window.lx-dialog {
 }
 .lx-search-capsule {
   background: @SEARCHBG@;
-  border: 1px solid @BORDER@;
-  border-radius: 999px;
+  border: 1px solid transparent;
+  border-radius: 10px;
   min-width: 240px;
   min-height: 32px;
   padding: 0;
 }
 .lx-search-capsule:focus-within {
-  border-color: @P@;
+  border-color: @EQACCENT@;
   background: @CARD@;
 }
 entry.lx-search-field {
@@ -589,6 +681,7 @@ entry.lx-search-field {
 entry.lx-search-field:focus,
 entry.lx-search-field:focus-within {
   background: transparent;
+  border: none;
   box-shadow: none;
   outline: none;
 }
@@ -603,12 +696,13 @@ button.lx-search-clear {
   border: none;
   outline: none;
   border-radius: 999px;
-  background: @BORDERSTRONG@;
-  color: @CARD@;
+  background: @SOFT@;
+  color: @ACCENTINK@;
   box-shadow: none;
 }
 button.lx-search-clear:hover {
-  background: @SUBTLE@;
+  background: @P@;
+  color: @ONACCENT@;
 }
 
 button.lx-header-pill {
@@ -731,7 +825,7 @@ button.lx-suggest-row:hover {
   padding: 0;
 }
 .lx-sidebar-group-title {
-  color: @SUBTLE@;
+  color: @NAVHEADING@;
   font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.4px;
@@ -743,7 +837,7 @@ button.lx-suggest-row:hover {
 .lx-nav button {
   background: transparent;
   border: none;
-  border-radius: 12px;
+  border-radius: 10px;
   min-height: 42px;
   padding: 0;
   margin: 2px 2px 0;
@@ -758,16 +852,19 @@ button.lx-suggest-row:hover {
   color: @FONT@;
 }
 .lx-nav button.active {
-  background: @SOFT@;
-  color: @ACCENTINK@;
-  font-weight: 600;
+  background: @P@;
+  color: @ONACCENT@;
+  font-weight: 700;
 }
 .lx-nav-icon {
-  color: inherit;
+  color: @NAVICON@;
+}
+.lx-nav button.active .lx-nav-icon {
+  color: @ONACCENT@;
 }
 .lx-nav-badge {
-  background: @SOFT@;
-  color: @ACCENTINK@;
+  background: @NAVBADGEBG@;
+  color: @NAVBADGEFG@;
   font-size: 10px;
   font-weight: 600;
   border-radius: 999px;
@@ -776,8 +873,8 @@ button.lx-suggest-row:hover {
   padding: 0 6px;
 }
 .lx-nav button.active .lx-nav-badge {
-  background: @P@;
-  color: @ONACCENT@;
+  background: @CARD@;
+  color: @ACCENTINK@;
 }
 button.lx-sidebar-library {
   background: @CARD@;
@@ -1013,6 +1110,11 @@ menubutton.lx-tab > button:hover {
   background: @INSET@;
   color: @FONT@;
 }
+menubutton.lx-tab > button:checked {
+  background: @SOFT@;
+  color: @ACCENTINK@;
+  border-color: @SOFTBORDER@;
+}
 
 .lx-segmented {
   background: @INSET@;
@@ -1042,10 +1144,10 @@ menubutton.lx-tab > button:hover {
 .lx-segmented button:checked,
 .lx-segmented togglebutton:checked,
 .lx-segmented togglebutton.active {
-  background: @CARD@;
-  color: @FONT@;
+  background: @SOFT@;
+  color: @ACCENTINK@;
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  box-shadow: none;
 }
 menubutton.lx-seg-more > button {
   background: transparent;
@@ -1114,7 +1216,7 @@ entry.lx-inline-search {
 }
 entry.lx-inline-search:focus,
 entry.lx-inline-search:focus-within {
-  border-color: @P@;
+  border-color: @EQACCENT@;
   background: @CARD@;
 }
 .lx-table-head {
@@ -1172,10 +1274,10 @@ listview.lx-music-list > row {
   min-width: 8px;
   min-height: 8px;
   border-radius: 999px;
-  background: @P@;
+  background: @ACCENTINK@;
 }
 .lx-eq-bar {
-  background: @P@;
+  background: @ACCENTINK@;
   border-radius: 2px;
   min-width: 3px;
 }
@@ -1298,7 +1400,7 @@ menubutton.lx-pill-primary > button {
 button.lx-pill-primary:hover,
 menubutton.lx-pill-primary > button:hover,
 menubutton.lx-pill-primary > button:checked {
-  opacity: 0.92;
+  background: @ACCENTHOVER@;
 }
 button.lx-pill-soft {
   background: @SOFT@;
@@ -1317,7 +1419,7 @@ button.lx-pill-soft:hover {
   border-color: @P@;
 }
 button.lx-pill-white {
-  background: @SURFACESOFT@;
+  background: @CARD@;
   color: @FONT@;
   border: 1px solid @BORDER@;
   border-radius: 999px;
@@ -1336,7 +1438,7 @@ button.lx-pill-white:disabled {
 }
 button.lx-secondary,
 menubutton.lx-secondary > button {
-  background: @SURFACESOFT@;
+  background: @CARD@;
   color: @FONT@;
   border: 1px solid @BORDER@;
   border-radius: 8px;
@@ -1366,7 +1468,8 @@ button.lx-btn-back {
   font-size: 11.5px;
   font-weight: 500;
 }
-button.lx-menu-item {
+button.lx-menu-item,
+button.flat {
   background: transparent;
   border: none;
   border-radius: 8px;
@@ -1376,7 +1479,8 @@ button.lx-menu-item {
   color: @NAVFG@;
   box-shadow: none;
 }
-button.lx-menu-item:hover {
+button.lx-menu-item:hover,
+button.flat:hover {
   background: @INSET@;
   color: @FONT@;
 }
@@ -1388,7 +1492,7 @@ button.lx-page-btn {
   min-height: 28px;
   padding: 0 8px;
   border-radius: 8px;
-  background: @SURFACESOFT@;
+  background: @CARD@;
   border: 1px solid @BORDER@;
   color: @MUTED@;
   font-size: 11px;
@@ -1502,7 +1606,7 @@ button.lx-dock-play {
   box-shadow: none;
 }
 button.lx-dock-play:hover {
-  opacity: 0.92;
+  background: @ACCENTHOVER@;
 }
 button.lx-dock-play > image {
   -gtk-icon-size: 18px;
@@ -1561,13 +1665,13 @@ scale.lx-dock-progress trough {
 }
 scale.lx-dock-progress highlight {
   border-radius: 999px;
-  background: @P@;
+  background: @PLAYED@;
 }
 scale.lx-dock-progress slider {
   min-width: 11px;
   min-height: 11px;
   border-radius: 999px;
-  background: @P@;
+  background: @PLAYED@;
   border: 2px solid @CARD@;
   box-shadow: none;
 }
@@ -1583,13 +1687,13 @@ scale.lx-dock-progress slider {
 }
 .lx-volume highlight {
   border-radius: 999px;
-  background: @P@;
+  background: @PLAYED@;
 }
 .lx-volume slider {
   min-width: 12px;
   min-height: 12px;
   border-radius: 999px;
-  background: @P@;
+  background: @PLAYED@;
   border: 2px solid @CARD@;
 }
 
@@ -1627,8 +1731,8 @@ button.lx-detail-lyric-btn:hover {
 }
 button.lx-detail-lyric-btn.active {
   background: transparent;
-  color: @FONT@;
-  font-weight: 600;
+  color: @ACCENTINK@;
+  font-weight: 700;
   opacity: 1.0;
 }
 button.lx-detail-lyric-btn.active-zoom {
@@ -1652,6 +1756,7 @@ button.lx-detail-lyric-btn.active-zoom {
   background: @SOFT@;
   color: @ACCENTINK@;
   font-weight: 600;
+  box-shadow: inset 3px 0 0 @P@;
 }
 
 /* ---------- Settings Page ---------- */
@@ -1764,9 +1869,14 @@ scrolledwindow.lx-setting-nav-scroll,
   border-radius: 8px;
   border: 1px solid @BORDER@;
   background: @CARD@;
+  color: @FONT@;
   padding: 0 10px;
   font-size: 11.5px;
   box-shadow: none;
+}
+.lx-setting-controls entry:focus-within {
+  border-color: @EQACCENT@;
+  box-shadow: 0 0 0 2px @SOFT@;
 }
 button.lx-setting-theme {
   min-width: 128px;
@@ -1785,7 +1895,7 @@ button.lx-setting-theme:hover {
   color: @FONT@;
 }
 button.lx-setting-theme.active {
-  border-color: @SOFTBORDER@;
+  border-color: @P@;
   background: @SOFT@;
   color: @ACCENTINK@;
   font-weight: 600;
@@ -1816,21 +1926,21 @@ scale trough {
 }
 scale highlight {
   border-radius: 999px;
-  background: @P@;
+  background: @EQACCENT@;
 }
 scale slider {
   min-width: 16px;
   min-height: 16px;
   border-radius: 999px;
   background: #ffffff;
-  border: 2px solid @P@;
+  border: 2px solid @EQACCENT@;
   box-shadow: none;
 }
 
 /* ---------- Toast & Lightweight Mode ---------- */
 .lx-toast {
-  background: @FONT@;
-  color: @CARD@;
+  background: @TOASTBG@;
+  color: @TOASTFG@;
   font-size: 11.5px;
   font-weight: 500;
   padding: 7px 16px;
@@ -1856,9 +1966,13 @@ mod tests {
     fn theme_catalog_and_legacy_migration() {
         use std::collections::HashSet;
         let ids: HashSet<&str> = Theme::all().iter().map(|t| t.id).collect();
-        assert_eq!(Theme::all().len(), 6);
-        assert_eq!(ids.len(), 6);
+        assert_eq!(Theme::all().len(), 8);
+        assert_eq!(ids.len(), 8);
 
+        assert_eq!(Theme::by_id("tianqing").id, "tianqing");
+        assert_eq!(Theme::by_id("tianqing_dark").id, "tianqing_dark");
+        assert_eq!(Theme::by_id("morning_mint").id, "morning_mint");
+        assert_eq!(Theme::by_id("nordic_mist_slate").id, "nordic_mist_slate");
         assert_eq!(Theme::by_id("ios_alpine_light").id, "morning_mint");
         assert_eq!(Theme::by_id("deep_space").id, "nordic_mist_slate");
         assert_eq!(Theme::by_id("quiet_paper").id, "glacier_azure");
@@ -1866,7 +1980,7 @@ mod tests {
         assert_eq!(Theme::by_id("camellia").id, "sakura_bloom");
         assert_eq!(Theme::by_id("midnight_blue").id, "nordic_mist_slate");
         assert_eq!(Theme::by_id("mist_pine").id, "nordic_mist_slate");
-        assert_eq!(Theme::by_id("unknown_id").id, "morning_mint");
+        assert_eq!(Theme::by_id("unknown_id").id, "tianqing");
     }
 
     #[test]

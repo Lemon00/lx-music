@@ -35,6 +35,37 @@ impl QueueSnapshot {
 }
 
 impl Player {
+    /// Reserve a delayed external command before startup restoration can run.
+    pub(crate) fn reserve_external_play(&self) -> u64 {
+        let _control = self.control.lock();
+        self.external_gen.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub(crate) fn cancel_external_play(&self) {
+        let _control = self.control.lock();
+        if self.external_gen.load(Ordering::Relaxed) != 0 {
+            self.external_gen.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn external_play_is_current(&self, generation: u64) -> bool {
+        !self.closed.load(Ordering::Acquire)
+            && self.external_gen.load(Ordering::Relaxed) == generation
+    }
+
+    pub(crate) fn play_external_if_current(
+        self: &Arc<Self>,
+        generation: u64,
+        music: MusicInfo,
+    ) -> bool {
+        let _control = self.control.lock();
+        if !self.external_play_is_current(generation) {
+            return false;
+        }
+        self.play_music_locked(music);
+        true
+    }
+
     pub fn current_request(&self) -> Option<(MusicInfo, u64)> {
         let _control = self.control.lock();
         self.current()
@@ -42,7 +73,7 @@ impl Player {
     }
     pub fn retry_current(self: &Arc<Self>) -> anyhow::Result<()> {
         let _control = self.control.lock();
-        if let Some(station) = self.active_radio.lock().clone() {
+        if let Some(station) = self.current_radio() {
             self.consecutive_errors.store(0, Ordering::Relaxed);
             self.load_radio_locked((*station).clone());
             return Ok(());
@@ -156,7 +187,7 @@ impl Player {
             QueueSection::Later => later.remove(key.index).unwrap(),
             QueueSection::Playlist => {
                 anyhow::ensure!(later.len() < later::MAX_LATER, "稍后播放队列已满");
-                let music = self.enrich_meta(self.queue.lock()[key.index].clone());
+                let music = self.enrich_meta(self.queue.lock()[key.index].clone())?;
                 anyhow::ensure!(
                     !music.id.is_empty() && serde_json::to_vec(&music)?.len() <= 64 * 1024,
                     "歌曲信息无效或过大，无法加入稍后播放"
@@ -235,7 +266,7 @@ impl Player {
             .iter()
             .cloned()
             .map(|song| self.enrich_meta(song))
-            .collect::<Vec<_>>();
+            .collect::<anyhow::Result<Vec<_>>>()?;
         self.db.create_playlist_snapshot(name, &songs)
     }
 }

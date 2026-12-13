@@ -523,7 +523,19 @@ pub(in crate::ui) fn bind_music_row(
         }
         None => parts.badge.set_visible(false),
     }
-    set_fav(&parts.fav, state.db.has_in_list(LIST_LOVE, &music.id));
+    match state.db.contains_music(LIST_LOVE, &music.id) {
+        Ok(loved) => {
+            parts.fav.set_sensitive(true);
+            set_fav(&parts.fav, loved);
+        }
+        Err(error) => {
+            parts.fav.set_sensitive(false);
+            parts.fav.set_label("?");
+            parts
+                .fav
+                .set_tooltip_text(Some(&format!("读取收藏失败: {error}")));
+        }
+    }
     parts.fav.set_visible(show_actions);
     parts.more.set_visible(show_actions);
 }

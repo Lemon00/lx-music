@@ -32,11 +32,11 @@ impl PlaylistFeature {
             rounded_rect(cr, w, h, 14.0);
             cr.clip();
             let sky = gtk::cairo::LinearGradient::new(0.0, 0.0, w, h);
-            sky.add_color_stop_rgb(0.0, 0.045, 0.14, 0.14);
-            sky.add_color_stop_rgb(1.0, 0.26, 0.43, 0.36);
+            sky.add_color_stop_rgb(0.0, 0.055, 0.145, 0.142);
+            sky.add_color_stop_rgb(1.0, 0.22, 0.43, 0.42);
             let _ = cr.set_source(&sky);
             let _ = cr.paint();
-            cr.set_source_rgba(0.65, 0.85, 0.67, 0.24);
+            cr.set_source_rgba(0.612, 0.812, 0.800, 0.26);
             cr.arc(w * 0.79, h * 0.3, h * 0.115, 0.0, std::f64::consts::TAU);
             let _ = cr.fill();
             for layer in 0..5 {
@@ -49,7 +49,7 @@ impl PlaylistFeature {
                 }
                 cr.line_to(w, h);
                 cr.close_path();
-                cr.set_source_rgba(0.025, 0.10, 0.12, 0.22 + f64::from(layer) * 0.10);
+                cr.set_source_rgba(0.035, 0.105, 0.102, 0.22 + f64::from(layer) * 0.10);
                 let _ = cr.fill();
             }
         });

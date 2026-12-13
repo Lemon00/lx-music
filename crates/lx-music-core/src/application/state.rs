@@ -1,3 +1,5 @@
+#[path = "backup.rs"]
+mod backup;
 use super::downloads::{DownloadService, EnqueueResult};
 use super::library::LibraryService;
 use super::navigation::NavigationState;
@@ -12,6 +14,7 @@ use crate::player::Player;
 use crate::plugin::PluginSnapshot;
 use crate::radio::{RadioEvent, RadioService};
 use crate::source::SourceHub;
+pub use backup::Backup;
 use parking_lot::{Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -28,6 +31,7 @@ pub enum AppEvent {
 }
 
 pub struct AppState {
+    backup_lock: Mutex<()>,
     pub events: EventBus<AppEvent>,
     pub downloads: DownloadService,
     pub library: LibraryService,
@@ -62,8 +66,9 @@ pub struct AppState {
 impl AppState {
     pub fn new() -> anyhow::Result<Arc<Self>> {
         let settings_file = SettingsFile::default();
-        let settings = settings_file.load()?;
         let db = Arc::new(Db::open(crate::core::paths::db_path())?);
+        backup::recover_pending_restore(&db, &settings_file)?;
+        let settings = settings_file.load()?;
         let runtime_settings = Arc::new(RuntimeSettings::new(settings.clone()));
         let sources = Arc::new(SourceHub::new(db.clone(), runtime_settings.clone()));
         // Validate the shared endpoint before constructing the playback service.
@@ -116,6 +121,7 @@ impl AppState {
                 }
             });
             Self {
+                backup_lock: Mutex::new(()),
                 events: EventBus::default(),
                 navigation: NavigationState::new(&settings),
                 downloads: DownloadService::new(
@@ -345,7 +351,8 @@ impl AppState {
         let before_fx = self.fx_policy_key();
         let downloads_enabled = self.settings.read().download_enable;
         let result = self.settings.update(change);
-        self.player.apply_playback_settings(&self.settings.read());
+        self.player
+            .apply_playback_settings(&self.settings.snapshot());
         if before_fx != self.fx_policy_key() {
             self.apply_effective_fx();
         }
@@ -422,7 +429,13 @@ impl AppState {
         settings
             .validate()
             .map_err(|error| anyhow::anyhow!("设置未应用，配置无效: {error}"))?;
-        let serial = self.persist_lock.lock();
+        self.install_settings(settings, self.persist_lock.lock());
+        self.persist_now()
+            .map_err(|error| anyhow::anyhow!("设置已应用，但保存失败: {error}"))
+    }
+
+    // Keep the live controls and settings snapshot in sync before a pending flush can run.
+    fn install_settings(&self, settings: Settings, serial: parking_lot::MutexGuard<'_, ()>) {
         let before = self.source_configuration();
         let downloads_enabled = self.settings.read().download_enable;
         self.player.set_volume(settings.volume);
@@ -442,7 +455,8 @@ impl AppState {
         *self.navigation.selected_board_id.lock() = settings.last_leaderboard_id.clone();
         self.settings.replace(settings);
         self.apply_effective_fx();
-        self.player.apply_playback_settings(&self.settings.read());
+        self.player
+            .apply_playback_settings(&self.settings.snapshot());
         drop(serial);
         if !downloads_enabled && self.settings.read().download_enable {
             self.start_download_worker_if_needed();
@@ -451,8 +465,6 @@ impl AppState {
             self.bump_source_epoch();
         }
         self.bump_settings_ui();
-        self.persist_now()
-            .map_err(|error| anyhow::anyhow!("设置已应用，但保存失败: {error}"))
     }
 
     fn flush_settings(&self) -> anyhow::Result<()> {
@@ -595,7 +607,7 @@ mod tests {
         }
     }
 
-    fn app(fixture: &crate::test_support::TestDb) -> Arc<AppState> {
+    pub(super) fn app(fixture: &crate::test_support::TestDb) -> Arc<AppState> {
         let file = SettingsFile::new(fixture.dir.join("settings.json"));
         let settings = Arc::new(RuntimeSettings::new(file.load().unwrap()));
         let sources = Arc::new(SourceHub::with_registry(
@@ -610,6 +622,25 @@ mod tests {
             Player::with_resources(fixture.db(), settings.clone(), Arc::new(OfflineResources))
                 .unwrap();
         AppState::from_components(fixture.db(), settings, sources, player, file)
+    }
+
+    #[test]
+    fn scheme_play_defaults_to_all_even_after_a_platform_search() {
+        crate::test_support::with_deadlock_timeout(|| {
+            let fixture = crate::test_support::TestDb::new();
+            let state = app(&fixture);
+            // Keep the real startup argument path offline.
+            let _busy = crate::core::worker::saturate_for_test();
+            let apply = |url: &str| super::super::scheme::apply_args(&state, [url.into()]);
+            apply("lxmusic://search?q=first&source=kw");
+            apply("lxmusic://search?q=second");
+            assert_eq!(&*state.navigation.search_source.lock(), "kw");
+            apply("lxmusic://play?q=third");
+            assert_eq!(&*state.navigation.search_source.lock(), "all");
+            apply("lxmusic://play?q=fourth&source=wy");
+            assert_eq!(&*state.navigation.search_source.lock(), "wy");
+            state.player.shutdown();
+        });
     }
 
     #[test]

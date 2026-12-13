@@ -8,6 +8,7 @@ REAL_TAR="$(command -v tar)"
 export REAL_TAR
 mkdir -p "$FIXTURE/repo/scripts" "$FIXTURE/repo/resources/icons" "$FIXTURE/repo/target/release" "$FIXTURE/bin"
 cp "$SCRIPT_DIR/build-linux.sh" "$FIXTURE/repo/scripts/build-linux.sh"
+cp "$SCRIPT_DIR/install-linux-desktop.py" "$FIXTURE/repo/scripts/install-linux-desktop.py"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$FIXTURE/repo/target/release/lx-music"
 chmod +x "$FIXTURE/repo/target/release/lx-music"
 printf 'icon' > "$FIXTURE/repo/resources/icons/fixture-icon"

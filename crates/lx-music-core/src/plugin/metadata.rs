@@ -105,10 +105,16 @@ impl ManualLyricProvider {
         format!("manual_lyric:{music_id}")
     }
 
-    pub fn load(db: &Db, music_id: &str) -> Option<LyricInfo> {
-        let raw = db.get_kv(&Self::kv_key(music_id))?;
-        let info: LyricInfo = serde_json::from_str(&raw).ok()?;
-        (!info.lyric.trim().is_empty()).then_some(info)
+    pub fn load(db: &Db, music_id: &str) -> anyhow::Result<Option<LyricInfo>> {
+        let Some(raw) = db.read_kv(&Self::kv_key(music_id))? else {
+            return Ok(None);
+        };
+        let info: LyricInfo = serde_json::from_str(&raw)?;
+        anyhow::ensure!(
+            !info.lyric.trim().is_empty(),
+            "手动歌词为空，请重新绑定或清除"
+        );
+        Ok(Some(info))
     }
 
     pub fn save(db: &Db, music_id: &str, info: &LyricInfo) -> anyhow::Result<()> {
@@ -137,13 +143,13 @@ mod tests {
             ..Default::default()
         };
         ManualLyricProvider::save(&db, "song_1", &info).unwrap();
-        let loaded = ManualLyricProvider::load(&db, "song_1").unwrap();
+        let loaded = ManualLyricProvider::load(&db, "song_1").unwrap().unwrap();
         assert_eq!(loaded.lyric, info.lyric);
         assert_eq!(loaded.tlyric, info.tlyric);
         assert!(db.get_lyric("song_1").is_none());
 
         ManualLyricProvider::clear(&db, "song_1").unwrap();
-        assert!(ManualLyricProvider::load(&db, "song_1").is_none());
+        assert!(ManualLyricProvider::load(&db, "song_1").unwrap().is_none());
     }
 
     #[test]

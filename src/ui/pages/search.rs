@@ -489,6 +489,18 @@ pub(in crate::ui) fn refresh_search_view(
         my_gen,
         pending,
         UiWake::Search,
+        if search_type == SearchType::SongList {
+            SearchPayload::SongLists(Err("后台任务繁忙，请稍后重试".into()))
+        } else {
+            SearchPayload::Music {
+                list: Vec::new(),
+                err: Some("后台任务繁忙，请稍后重试".into()),
+                source: source.clone(),
+                total: 0,
+                page,
+                pages: 0,
+            }
+        },
         move || {
             if search_type == SearchType::SongList {
                 SearchPayload::SongLists(

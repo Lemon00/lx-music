@@ -68,6 +68,7 @@ chmod +x "$OUT_DIR/$BIN_NAME"
 
 mkdir -p "$OUT_DIR/share/icons"
 cp -a "$ROOT/resources/icons/." "$OUT_DIR/share/icons/"
+cp "$ROOT/scripts/install-linux-desktop.py" "$OUT_DIR/install-desktop.py"
 
 cat > "$OUT_DIR/lx-music.desktop" <<EOF
 [Desktop Entry]
@@ -80,10 +81,14 @@ Terminal=false
 Categories=AudioVideo;Audio;Player;
 StartupWMClass=org.lxmusic.gtk
 EOF
+cp "$OUT_DIR/lx-music.desktop" "$OUT_DIR/org.lxmusic.gtk.desktop"
 
 cat > "$OUT_DIR/README.txt" <<EOF
 LX Music (Linux)
 Run: ./lx-music
+Register application menu and icon: python3 ./install-desktop.py
+Register after moving the package to its permanent location. No sudo required.
+The raw ELF executable may show a generic icon in file managers; use the menu entry.
 Needs GTK4 4.12+, ALSA and libxdo runtime libraries on the target system.
 Portable data: create a portable/ folder next to the binary.
 EOF

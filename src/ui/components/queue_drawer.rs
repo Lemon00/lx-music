@@ -81,10 +81,11 @@ pub(in crate::ui) fn build_queue_drawer(state: &Arc<AppState>) -> Revealer {
         .build();
     let section = gtk::DropDown::from_strings(&["当前列表", "稍后播放"]);
     let save = Button::with_label("保存");
+    save.add_css_class("lx-secondary");
     let state_save = state.clone();
     let name_weak = name.downgrade();
     let section_weak = section.downgrade();
-    save.connect_clicked(move |button| {
+    save.connect_clicked(move |save_button| {
         let (Some(name), Some(section)) = (name_weak.upgrade(), section_weak.upgrade()) else {
             return;
         };
@@ -95,9 +96,9 @@ pub(in crate::ui) fn build_queue_drawer(state: &Arc<AppState>) -> Revealer {
             QueueSection::Later
         };
         let state = state_save.clone();
-        button.set_sensitive(false);
-        let button: glib::SendWeakRef<Button> = button.downgrade().into();
-        crate::core::worker::spawn_work(move || {
+        save_button.set_sensitive(false);
+        let button: glib::SendWeakRef<Button> = save_button.downgrade().into();
+        if !crate::core::worker::spawn_work(move || {
             match state.player.save_queue_as_playlist(&name, section) {
                 Ok((_, count, merged)) => {
                     state.toast(format!("已保存 {count} 首，合并 {merged} 个重复项"))
@@ -109,7 +110,10 @@ pub(in crate::ui) fn build_queue_drawer(state: &Arc<AppState>) -> Revealer {
                     button.set_sensitive(true);
                 }
             });
-        });
+        }) {
+            save_button.set_sensitive(true);
+            state_save.toast("后台任务繁忙，请稍后重试");
+        }
     });
     save_row.append(&name);
     save_row.append(&section);
@@ -239,7 +243,7 @@ pub(in crate::ui) fn build_queue_drawer(state: &Arc<AppState>) -> Revealer {
                 let key = snapshot.key(QueueSection::Playlist, idx);
                 btn.connect_clicked(move |_| {
                     let state = state_p.clone();
-                    crate::core::worker::spawn_work(move || {
+                    let _ = crate::ui::spawn_action(state.clone(), false, move || {
                         if let Err(error) = state.player.play_queue_item(key) {
                             state.toast(error.to_string());
                         }
@@ -310,7 +314,7 @@ fn controls(state: &Arc<AppState>, key: QueueKey, len: usize, current: bool) -> 
         let state = state.clone();
         button.connect_clicked(move |_| {
             let state = state.clone();
-            crate::core::worker::spawn_work(move || {
+            let _ = crate::ui::spawn_action(state.clone(), false, move || {
                 let result = match action {
                     0 => state
                         .player
@@ -371,7 +375,7 @@ fn enable_drag(widget: &GtkBox, state: &Arc<AppState>, key: QueueKey) {
             return false;
         }
         let state = state.clone();
-        crate::core::worker::spawn_work(move || {
+        let _ = crate::ui::spawn_action(state.clone(), false, move || {
             if let Err(error) = state.player.move_queue_item(
                 QueueKey {
                     revision,

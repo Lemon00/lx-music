@@ -211,6 +211,7 @@ impl Drop for DownloadWorker {
 
 enum JobOutcome {
     Done,
+    SidecarWarning(String),
     Cancelled(String),
     Failed(String),
 }
@@ -228,6 +229,11 @@ fn finalize_download(db: &Db, result: &JobResult) -> anyhow::Result<()> {
         JobOutcome::Done => {
             task.status = DownloadStatus::Completed;
             task.status_text = "已完成".into();
+            db.finish_download(&task)
+        }
+        JobOutcome::SidecarWarning(reason) => {
+            task.status = DownloadStatus::Completed;
+            task.status_text = format!("音频已完成；歌词失败：{reason}");
             db.finish_download(&task)
         }
         JobOutcome::Failed(reason) => {
@@ -253,8 +259,10 @@ fn cancellation(
     if !runtime.read().download_enable {
         return Some("下载已被禁用".into());
     }
-    if !matches!(db.download_status(&task.id), Some(DownloadStatus::Run)) {
-        return Some("任务已暂停或被移除".into());
+    match db.read_download_status(&task.id) {
+        Ok(Some(DownloadStatus::Run)) => {}
+        Ok(_) => return Some("任务已暂停或被移除".into()),
+        Err(error) => return Some(format!("读取任务状态失败: {error}")),
     }
     None
 }
@@ -288,7 +296,7 @@ fn run_one(
         Ok(Some(size)) => {
             task.downloaded = size;
             task.total = task.downloaded;
-            return JobOutcome::Done;
+            return sidecar_outcome(sources, task, &settings);
         }
         Ok(None) => {}
         Err(error) => return JobOutcome::Failed(error.to_string()),
@@ -398,11 +406,17 @@ fn run_one(
     if let Err(error) = fs::rename(&partial.0, &destination) {
         return JobOutcome::Failed(error.to_string());
     }
-    write_sidecars(sources, task, &settings);
     if let Err(error) = db.save_url(&task.music.id, &task.save_path) {
         eprintln!("记录下载文件地址失败: {error}");
     }
-    JobOutcome::Done
+    sidecar_outcome(sources, task, &settings)
+}
+
+fn sidecar_outcome(sources: &SourceHub, task: &DownloadTask, settings: &Settings) -> JobOutcome {
+    match write_sidecars(sources, task, settings) {
+        Ok(()) => JobOutcome::Done,
+        Err(error) => JobOutcome::SidecarWarning(error.to_string()),
+    }
 }
 
 /// Resolve a download URL, optionally retrying alternate user APIs when
@@ -436,7 +450,7 @@ fn resolve_download_url(
         return Err("未获取到下载地址".into());
     }
 
-    let active = sources.active_api_id();
+    let active = sources.active_api_id().map_err(|error| error.to_string())?;
     let mut last_err = "未获取到下载地址".to_string();
     for api in sources.user_apis().map_err(|error| error.to_string())? {
         if api.id == active || !api.is_js() || !api.enabled {
@@ -470,45 +484,51 @@ pub(crate) fn existing_download(path: &Path, skip: bool) -> anyhow::Result<Optio
     }
 }
 
-fn write_sidecars(sources: &SourceHub, task: &DownloadTask, settings: &Settings) {
+pub(crate) fn write_sidecars(
+    sources: &SourceHub,
+    task: &DownloadTask,
+    settings: &Settings,
+) -> anyhow::Result<()> {
     if !settings.download_lrc {
-        return;
+        return Ok(());
     }
-    let Ok(lyric) = sources.lyric(&task.music) else {
-        return;
-    };
-    if !lyric.lyric.is_empty() {
-        write_text_sidecar(
-            &task.save_path,
-            "lrc",
-            &lyric.lyric,
-            &settings.download_lrc_format,
-        );
-    }
-    if settings.download_tlrc {
-        if let Some(t) = lyric.tlyric.as_deref().filter(|s| !s.is_empty()) {
-            write_text_sidecar(&task.save_path, "tlrc", t, &settings.download_lrc_format);
-        }
-    }
-    if settings.download_rlrc {
-        if let Some(r) = lyric.rlyric.as_deref().filter(|s| !s.is_empty()) {
-            write_text_sidecar(&task.save_path, "rlrc", r, &settings.download_lrc_format);
-        }
-    }
-    if settings.download_lxlrc {
-        if let Some(lx) = lyric.lxlyric.as_deref().filter(|s| !s.is_empty()) {
-            write_text_sidecar(&task.save_path, "lxlrc", lx, &settings.download_lrc_format);
-        }
-    }
+    let lyric = sources.lyric(&task.music)?;
+    write_lyric_sidecars(task, settings, &lyric)
 }
 
-fn write_text_sidecar(audio_path: &str, ext: &str, text: &str, format: &str) {
+fn write_lyric_sidecars(
+    task: &DownloadTask,
+    settings: &Settings,
+    lyric: &crate::core::models::LyricInfo,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(!lyric.lyric.trim().is_empty(), "未获取到歌词");
+    let mut failures = Vec::new();
+    for (enabled, ext, text) in [
+        (true, "lrc", Some(lyric.lyric.as_str())),
+        (settings.download_tlrc, "tlrc", lyric.tlyric.as_deref()),
+        (settings.download_rlrc, "rlrc", lyric.rlyric.as_deref()),
+        (settings.download_lxlrc, "lxlrc", lyric.lxlyric.as_deref()),
+    ] {
+        if let Some(text) = text.filter(|text| enabled && !text.is_empty()) {
+            if let Err(error) =
+                write_text_sidecar(&task.save_path, ext, text, &settings.download_lrc_format)
+            {
+                failures.push(format!("{ext}: {error}"));
+            }
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("；"));
+    Ok(())
+}
+
+fn write_text_sidecar(audio_path: &str, ext: &str, text: &str, format: &str) -> anyhow::Result<()> {
     let path = Path::new(audio_path).with_extension(ext);
     if format.eq_ignore_ascii_case("gbk") {
-        let (encoded, _, _) = encoding_rs::GBK.encode(text);
-        let _ = fs::write(path, encoded.as_ref());
+        let (encoded, _, replaced) = encoding_rs::GBK.encode(text);
+        anyhow::ensure!(!replaced, "歌词含 GBK 无法表示的字符，请切换 UTF-8");
+        crate::core::storage::atomic_write(&path, encoded.as_ref())
     } else {
-        let _ = fs::write(path, text);
+        crate::core::storage::atomic_write(&path, text.as_bytes())
     }
 }
 
@@ -703,6 +723,99 @@ mod tests {
             quality: Quality::Wav,
             save_path: fixture.dir.join("output.wav").to_str().unwrap().into(),
         }
+    }
+
+    #[test]
+    fn sidecar_failure_is_visible_and_retry_never_changes_audio() {
+        let fixture = TestDb::new();
+        let settings = Arc::new(RuntimeSettings::new(Settings {
+            download_enable: true,
+            download_lrc: true,
+            ..Settings::default()
+        }));
+        let sources = sources(&fixture, settings.clone());
+        let mut task = task(&fixture);
+        fixture
+            .db()
+            .save_lyric(
+                &task.music.id,
+                &crate::core::models::LyricInfo {
+                    lyric: "[00:01]测试歌词".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // A directory in the target's place forces the atomic rename to fail.
+        let lrc = Path::new(&task.save_path).with_extension("lrc");
+        fs::create_dir(&lrc).unwrap();
+        fixture.db().save_download(&task).unwrap();
+        let outcome = run_one(
+            &fixture.db(),
+            &sources,
+            &mut task,
+            &settings,
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(outcome, JobOutcome::SidecarWarning(_)));
+        finalize_download(
+            &fixture.db(),
+            &JobResult {
+                task: task.clone(),
+                outcome,
+            },
+        )
+        .unwrap();
+        let completed = fixture.db().try_downloads().unwrap().remove(0);
+        assert_eq!(completed.status, DownloadStatus::Completed);
+        assert!(completed.status_text.contains("歌词失败"));
+        let audio = fs::read(&task.save_path).unwrap();
+        fs::remove_dir(&lrc).unwrap();
+        let service =
+            crate::application::downloads::DownloadService::new(fixture.db(), sources, settings);
+        service.retry_sidecars(&task.id).unwrap();
+        assert_eq!(fs::read(&task.save_path).unwrap(), audio);
+        assert_eq!(fs::read_to_string(&lrc).unwrap(), "[00:01]测试歌词");
+        assert_eq!(
+            fixture.db().try_downloads().unwrap()[0].status_text,
+            "已完成"
+        );
+        fixture.db().remove_download(&task.id).unwrap();
+        assert!(!fixture
+            .db()
+            .finish_sidecar_retry(&task.id, &task.save_path, "已完成")
+            .unwrap());
+        assert!(service.retry_sidecars(&task.id).is_err());
+    }
+
+    #[test]
+    fn lyric_fetch_and_encoding_errors_do_not_claim_success_or_destroy_previous_file() {
+        let fixture = TestDb::new();
+        let settings = Arc::new(RuntimeSettings::new(Settings {
+            download_lrc: true,
+            ..Settings::default()
+        }));
+        let sources = sources(&fixture, settings.clone());
+        let task = task(&fixture);
+        // Malformed manual data must propagate rather than silently fall back.
+        fixture
+            .db()
+            .try_set_kv(&format!("manual_lyric:{}", task.music.id), "broken")
+            .unwrap();
+        assert!(matches!(
+            sidecar_outcome(&sources, &task, &settings.snapshot()),
+            JobOutcome::SidecarWarning(_)
+        ));
+        let lrc = Path::new(&task.save_path).with_extension("lrc");
+        fs::write(&lrc, "previous").unwrap();
+        assert!(write_text_sidecar(&task.save_path, "lrc", "🎵", "gbk").is_err());
+        assert_eq!(fs::read_to_string(&lrc).unwrap(), "previous");
+        write_text_sidecar(&task.save_path, "lrc", "updated", "utf8").unwrap();
+        assert_eq!(fs::read_to_string(&lrc).unwrap(), "updated");
+        assert!(!fs::read_dir(&fixture.dir).unwrap().any(|entry| entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "tmp")));
     }
 
     #[test]

@@ -48,11 +48,13 @@ impl SessionWriter {
         pending.scheduled = true;
         drop(pending);
         let writer = self.clone();
-        crate::core::worker::spawn_urgent(move || {
+        if !crate::core::worker::spawn_urgent(move || {
             if let Err(error) = writer.flush() {
                 eprintln!("保存播放进度失败: {error}");
             }
-        });
+        }) {
+            self.pending.lock().scheduled = false;
+        }
     }
 
     /// Serializes async writes with the final synchronous shutdown flush.
@@ -112,7 +114,7 @@ impl Player {
         if !self.settings.read().is_save_play_time {
             return Ok(false);
         }
-        let Some(raw) = self.db.get_kv(KEY) else {
+        let Some(raw) = self.db.read_kv(KEY)? else {
             return Ok(false);
         };
         anyhow::ensure!(raw.len() <= MAX_BYTES, "播放记录过大");
@@ -144,6 +146,7 @@ impl Player {
         let _control = self.control.lock();
         if self.closed.load(Ordering::Acquire)
             || self.load_gen.load(Ordering::Relaxed) != 0
+            || self.external_gen.load(Ordering::Relaxed) != 0
             || self.current().is_some()
         {
             return Ok(false);

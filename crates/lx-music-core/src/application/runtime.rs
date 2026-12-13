@@ -51,18 +51,16 @@ impl AppRuntime {
         let weak = Arc::downgrade(&state);
         let cancelled = runtime.startup_cancelled.clone();
         let startup_list = state.navigation.current_list_id.lock().clone();
-        crate::core::worker::spawn_urgent(move || {
+        if !crate::core::worker::spawn_urgent(move || {
             if cancelled.load(Ordering::Acquire) {
                 return;
             }
             let Some(state) = weak.upgrade() else {
                 return;
             };
-            if !state.sources.active_api_id().is_empty() {
-                if let Err(error) = state.sources.init_user_api() {
-                    if !cancelled.load(Ordering::Acquire) {
-                        state.toast(format!("音源初始化失败: {error}"));
-                    }
+            if let Err(error) = state.sources.init_user_api() {
+                if !cancelled.load(Ordering::Acquire) {
+                    state.toast(format!("音源初始化失败: {error}"));
                 }
             }
             if !cancelled.load(Ordering::Acquire) {
@@ -101,7 +99,9 @@ impl AppRuntime {
                     _ => {}
                 }
             }
-        });
+        }) {
+            state.toast("后台任务繁忙，音源初始化和播放进度恢复未执行，请稍后重试");
+        }
         runtime
     }
 }

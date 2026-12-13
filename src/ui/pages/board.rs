@@ -193,6 +193,10 @@ pub(in crate::ui) fn build_board_page(state: &Arc<AppState>) -> GtkBox {
                 my_gen,
                 &board_pending,
                 UiWake::Data,
+                (
+                    (source_id.clone(), epoch),
+                    Err("后台任务繁忙，请稍后重试".into()),
+                ),
                 move || {
                     let source = Source::from_id(&source_id);
                     (
@@ -402,6 +406,7 @@ pub(in crate::ui) fn build_board_page(state: &Arc<AppState>) -> GtkBox {
             my_gen,
             &songs_pending,
             UiWake::Data,
+            ("加载失败".into(), Err("后台任务繁忙，请稍后重试".into())),
             move || {
                 if let Some(board) = board {
                     let name = board.name.clone();

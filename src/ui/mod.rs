@@ -194,7 +194,13 @@ impl MainUi {
     }
 
     fn refresh_download_badge(&self) {
-        let count = pending_download_count(&self.state);
+        let count = match pending_download_count(&self.state) {
+            Ok(count) => count,
+            Err(error) => {
+                self.state.toast(format!("读取下载数量失败: {error}"));
+                return;
+            }
+        };
         for (page, btn) in self.nav_buttons.borrow().iter() {
             if *page != Page::Download {
                 continue;
@@ -417,12 +423,15 @@ pub(in crate::ui) fn spawn_fetch<T: Send + 'static>(
     my_gen: u64,
     pending: &Arc<SyncMutex<Option<(u64, T)>>>,
     wake: UiWake,
+    rejected: T,
     work: impl FnOnce() -> T + Send + 'static,
 ) {
+    let rejected_gen = gen.clone();
     let gen = gen.clone();
     let pending = pending.clone();
+    let rejected_pending = pending.clone();
     // Fetch pool (not the cover pool): page switches stay ahead of pic downloads.
-    crate::core::worker::spawn_urgent(move || {
+    if !crate::core::worker::spawn_urgent(move || {
         if gen.load(Ordering::Relaxed) != my_gen {
             return;
         }
@@ -434,6 +443,69 @@ pub(in crate::ui) fn spawn_fetch<T: Send + 'static>(
         *slot = Some((my_gen, data));
         drop(slot);
         bus::emit(wake);
+    }) {
+        // Deliver through the normal result path so loading flags, buttons and
+        // page messages are updated just as they are for an IO failure.
+        let mut slot = rejected_pending.lock();
+        if rejected_gen.load(Ordering::Relaxed) != my_gen {
+            return;
+        }
+        *slot = Some((my_gen, rejected));
+        drop(slot);
+        bus::emit(wake);
+    }
+}
+
+/// Schedule a user action and report when it could not be queued. Callers
+/// that disable controls also use the result to restore those controls.
+pub(in crate::ui) fn spawn_action(
+    state: Arc<AppState>,
+    urgent: bool,
+    work: impl FnOnce() + Send + 'static,
+) -> bool {
+    let accepted = if urgent {
+        crate::core::worker::spawn_urgent(work)
+    } else {
+        crate::core::worker::spawn_work(work)
+    };
+    if !accepted {
+        state.toast("后台任务繁忙，请稍后重试");
+    }
+    accepted
+}
+
+#[cfg(test)]
+#[path = "../../tests/common/worker_saturation.rs"]
+mod worker_saturation;
+
+#[cfg(test)]
+#[test]
+fn saturated_fetch_delivers_failure_and_discards_stale_requests() {
+    worker_saturation::isolated(|| {
+        let _saturated = worker_saturation::Saturation::new();
+        let generation = Arc::new(AtomicU64::new(2));
+        let pending = Arc::new(SyncMutex::new(None));
+        spawn_fetch(
+            "busy",
+            &generation,
+            2,
+            &pending,
+            UiWake::Data,
+            Err::<(), _>("busy"),
+            || panic!("rejected work ran"),
+        );
+        assert_eq!(take_if_current(&pending, &generation), Some(Err("busy")));
+        *pending.lock() = Some((2, Ok(())));
+        spawn_fetch(
+            "stale",
+            &generation,
+            1,
+            &pending,
+            UiWake::Data,
+            Err("stale"),
+            || panic!("stale work ran"),
+        );
+        assert_eq!(take_if_current(&pending, &generation), Some(Ok(())));
     });
 }
 
@@ -452,14 +524,15 @@ fn sync_window_hints(window: &ApplicationWindow, state: &Arc<AppState>) {
 }
 
 fn resize_player_window(window: &ApplicationWindow, width: i32, height: i32) {
-    let (minimum_width, natural_width, _, _) = window.measure(Orientation::Horizontal, -1);
+    // GtkWindow's measure includes its previous default geometry. Measure the
+    // contents so entering mini mode can actually shrink the existing surface.
+    let Some(content) = window.child() else {
+        return;
+    };
+    let (minimum_width, _, _, _) = content.measure(Orientation::Horizontal, -1);
     let compact = height <= 0;
-    let width = width.max(if compact {
-        natural_width
-    } else {
-        minimum_width
-    });
-    let (minimum_height, natural_height, _, _) = window.measure(Orientation::Vertical, width);
+    let width = width.max(minimum_width);
+    let (minimum_height, natural_height, _, _) = content.measure(Orientation::Vertical, width);
     let height = height.max(if compact {
         natural_height
     } else {
@@ -469,16 +542,21 @@ fn resize_player_window(window: &ApplicationWindow, width: i32, height: i32) {
     #[cfg(target_os = "windows")]
     {
         let mini = window.has_css_class("lx-mini");
-        let window = window.downgrade();
-        glib::idle_add_local_once(move || {
-            if let Some(window) = window.upgrade() {
-                if !window.is_maximized()
-                    && !window.is_fullscreen()
-                    && window.has_css_class("lx-mini") == mini
-                {
-                    native_window::resize_client(&window, width, height);
-                }
+        // Allow a layout frame to publish the new minimum size to GDK/Win32
+        // before requesting the surface size. An idle callback runs too early
+        // and Win32 clamps the resize to the old normal-window constraints.
+        let laid_out = Cell::new(false);
+        window.add_tick_callback(move |window, _| {
+            if window.has_css_class("lx-mini") != mini {
+                return glib::ControlFlow::Break;
             }
+            if !laid_out.replace(true) {
+                return glib::ControlFlow::Continue;
+            }
+            if !window.is_maximized() && !window.is_fullscreen() {
+                native_window::resize_client(window, width, height);
+            }
+            glib::ControlFlow::Break
         });
     }
 }
@@ -1033,7 +1111,7 @@ fn pick_local_files(window: &ApplicationWindow, state: Arc<AppState>) {
                             .and_then(|file| file.path())
                     })
                     .collect();
-                crate::core::worker::spawn_work(move || {
+                let _ = crate::ui::spawn_action(state.clone(), false, move || {
                     let mut musics = Vec::new();
                     let mut failed = 0u32;
                     for path in paths {
@@ -1082,7 +1160,7 @@ pub(in crate::ui) fn pick_local_dir(window: &ApplicationWindow, state: Arc<AppSt
         move |res| match res {
             Ok(file) => {
                 if let Some(path) = file.path() {
-                    crate::core::worker::spawn_work(move || {
+                    let _ = crate::ui::spawn_action(state.clone(), false, move || {
                         let musics = import_local_dir(&path);
                         let n = musics.len();
                         if n == 0 {
@@ -1184,7 +1262,7 @@ pub(crate) fn pick_custom_source_file(window: &ApplicationWindow, state: Arc<App
                     return;
                 };
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-                crate::core::worker::spawn_work(move || {
+                let _ = crate::ui::spawn_action(state.clone(), false, move || {
                     use std::io::Read;
                     let read = (|| -> anyhow::Result<String> {
                         let mut raw = String::new();

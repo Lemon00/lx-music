@@ -1,7 +1,19 @@
 [Icon Theme]
 Name=Hicolor
 Comment=LX Music fallback icon theme
-Directories=16x16/apps,32x32/apps,48x48/apps,64x64/apps,128x128/apps,256x256/apps,512x512/apps
+Directories=16x16/apps,24x24/apps,32x32/apps,48x48/apps,64x64/apps,128x128/apps,256x256/apps,512x512/apps,scalable/apps
+
+[24x24/apps]
+Size=24
+Context=Applications
+Type=Fixed
+
+[scalable/apps]
+Size=128
+MinSize=16
+MaxSize=1024
+Context=Applications
+Type=Scalable
 
 [16x16/apps]
 Size=16

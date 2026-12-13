@@ -108,7 +108,7 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
     );
     std::fs::create_dir_all(&directory.0).unwrap();
     let db = Arc::new(Db::open(directory.0.join("test.sqlite")).unwrap());
-    db.add_history("晴天");
+    db.save_search_history("晴天").unwrap();
     let settings = Arc::new(RuntimeSettings::new(Settings {
         is_agree_pact: true,
         last_search_source: "local".into(),
@@ -428,7 +428,7 @@ fn assert_library_split_resize(window: &gtk::ApplicationWindow, state: &Arc<AppS
             content.width() >= 420,
             "{page:?}: song controls must remain accessible"
         );
-        for theme in ["morning_mint", "nordic_mist_slate"] {
+        for theme in ["tianqing", "tianqing_dark"] {
             ui::theme::apply_from_settings(&Settings {
                 theme_id: theme.into(),
                 ..original.clone()
@@ -562,7 +562,7 @@ fn assert_player_modes(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
     capture_widget(popover.upcast_ref(), "detail-lyric-menu");
     let original = state.settings.read().clone();
     ui::theme::apply_from_settings(&Settings {
-        theme_id: "nordic_mist_slate".into(),
+        theme_id: "tianqing_dark".into(),
         ..original.clone()
     });
     settle();
@@ -602,9 +602,9 @@ fn assert_command_palette_lifecycle(window: &gtk::ApplicationWindow, state: &Arc
     let list = find_widget::<gtk::ListBox>(&panel, "lx-command-results").unwrap();
     let settings = state.settings.read().clone();
     for (theme, size) in [
-        ("morning_mint", 20),
-        ("nordic_mist_slate", 20),
-        ("nordic_mist_slate", 26),
+        ("tianqing", 20),
+        ("tianqing_dark", 20),
+        ("tianqing_dark", 26),
     ] {
         ui::theme::apply_from_settings(&Settings {
             theme_id: theme.into(),

@@ -34,7 +34,7 @@ pub(super) fn lyric_offset_controls(state: &Arc<AppState>) -> GtkBox {
                 return;
             };
             let state = state.clone();
-            crate::core::worker::spawn_work(move || {
+            let _ = crate::ui::spawn_action(state.clone(), false, move || {
                 match state.player.adjust_lyric_offset(&music.id, delta) {
                     Ok(offset) => state.toast(format!("歌词微调 {offset:+} 毫秒（正数为延后）")),
                     Err(error) => state.toast(format!("歌词微调失败: {error}")),
