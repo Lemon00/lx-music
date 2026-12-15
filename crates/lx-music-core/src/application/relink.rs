@@ -45,9 +45,18 @@ pub fn preview(
     cancel: &Cancellation,
 ) -> anyhow::Result<RelinkPreview> {
     let mut report = RelinkPreview::default();
+    let mut cursor: Option<(String, String)> = None;
     for page in 1..=100 {
         cancel.check()?;
-        let batch = db.search_library("", true, page)?;
+        let batch = db.local_songs_after(
+            cursor
+                .as_ref()
+                .map(|(id, path)| (id.as_str(), path.as_str())),
+        )?;
+        cursor = batch
+            .songs
+            .last()
+            .and_then(|song| Some((song.id.clone(), song.file_path.clone()?)));
         for music in batch.songs {
             cancel.check()?;
             report.checked += 1;
@@ -149,12 +158,14 @@ pub fn apply(
             .ok_or_else(|| anyhow::anyhow!("原路径为空"))?;
         anyhow::ensure!(!Path::new(old).is_file(), "原文件已恢复，请重新预览");
         anyhow::ensure!(row.candidates.contains(new), "请选择预览中的候选文件");
+        let fingerprint = row
+            .music
+            .local_fingerprint()
+            .ok_or_else(|| anyhow::anyhow!("缺少文件指纹，请重新导入: {}", row.music.name))?;
         let music = crate::player::import_local_file(new)?;
         anyhow::ensure!(
-            row.music.duration_ms == 0
-                || music.duration_ms == 0
-                || row.music.duration_ms.abs_diff(music.duration_ms) < 5_000,
-            "候选时长不匹配: {}",
+            music.local_fingerprint() == Some(fingerprint),
+            "候选文件内容不匹配: {}",
             row.music.name
         );
         changes.push((
@@ -171,7 +182,7 @@ pub fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::models::LIST_DEFAULT;
+    use crate::core::models::{LIST_DEFAULT, LIST_LOVE};
     #[test]
     fn relink_preview_requires_explicit_selection_and_preserves_identity() {
         let fixture = crate::test_support::TestDb::new();
@@ -183,6 +194,9 @@ mod tests {
         let new = new_dir.join("song.wav");
         std::fs::write(&old, crate::test_support::wav()).unwrap();
         let song = crate::player::import_local_file(&old).unwrap();
+        let db = fixture.db();
+        db.set_lyric_offset(&song.id, 600).unwrap();
+        db.toggle_favorite(&song, false).unwrap();
         fixture
             .db()
             .add_musics(LIST_DEFAULT, std::slice::from_ref(&song), false)
@@ -191,11 +205,81 @@ mod tests {
         let token = Cancellation::default();
         let report = preview(&fixture.db(), Some(&new_dir), &token).unwrap();
         assert_eq!(report.entries[0].state, FileState::Missing);
-        apply(&fixture.db(), &[(report.entries[0].clone(), new)], &token).unwrap();
-        let updated = fixture.db().list_musics(LIST_DEFAULT).unwrap().remove(0);
+        let selection = [(report.entries[0].clone(), new.clone())];
+        let mut other = crate::test_support::wav();
+        *other.last_mut().unwrap() = 1;
+        std::fs::write(&new, &other).unwrap();
+        assert!(apply(&db, &selection, &token).is_err());
+        std::fs::write(&new, crate::test_support::wav()).unwrap();
+        apply(&db, &selection, &token).unwrap();
+        db.add_musics(
+            LIST_DEFAULT,
+            &crate::player::import_local_dir(&new_dir),
+            false,
+        )
+        .unwrap();
+        let rows = db.list_musics(LIST_DEFAULT).unwrap();
+        assert_eq!(rows.len(), 1);
+        let updated = &rows[0];
         assert_eq!(updated.id, song.id);
         assert!(Path::new(updated.file_path.as_ref().unwrap()).is_file());
+        assert_eq!(db.lyric_offset(&updated.id).unwrap(), 600);
+        assert_eq!(
+            db.list_musics(LIST_LOVE).unwrap()[0].file_path,
+            updated.file_path
+        );
+        std::fs::copy(&new, &old).unwrap();
+        let copy = crate::player::import_local_file(&old).unwrap();
+        for _ in 0..2 {
+            db.add_musics(LIST_DEFAULT, std::slice::from_ref(&copy), false)
+                .unwrap();
+        }
+        let rows = db.list_musics(LIST_DEFAULT).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[1].id, song.id);
+        std::fs::write(&old, other).unwrap();
+        db.add_musics(
+            LIST_DEFAULT,
+            &[crate::player::import_local_file(&old).unwrap()],
+            false,
+        )
+        .unwrap();
+        let replaced = db.list_musics(LIST_DEFAULT).unwrap();
+        assert_eq!(replaced.len(), 2);
+        assert_ne!(replaced[1].id, rows[1].id);
+        assert_eq!(db.lyric_offset(&replaced[1].id).unwrap(), 0);
         token.cancel();
         assert!(preview(&fixture.db(), None, &token).is_err());
+    }
+
+    #[test]
+    fn relink_requires_a_fingerprint_and_an_unoccupied_destination() {
+        let fixture = crate::test_support::TestDb::new();
+        let db = fixture.db();
+        let path = fixture.dir.join("song.wav");
+        std::fs::write(&path, crate::test_support::wav()).unwrap();
+        let candidate = crate::player::import_local_file(&path).unwrap();
+        let mut original = candidate.clone();
+        original.id = "original".into();
+        original.file_path = Some(
+            fixture
+                .dir
+                .join("old/song.wav")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        db.add_musics(LIST_DEFAULT, &[original], false).unwrap();
+        let token = Cancellation::default();
+        let report = preview(&db, Some(&fixture.dir), &token).unwrap();
+        let mut selection = [(report.entries[0].clone(), path)];
+        db.toggle_favorite(&candidate, false).unwrap();
+        assert!(apply(&db, &selection, &token).is_err());
+        db.toggle_favorite(&candidate, false).unwrap();
+        selection[0].0.music.meta = None;
+        assert!(apply(&db, &selection, &token).is_err());
+        assert_eq!(
+            db.list_musics(LIST_DEFAULT).unwrap()[0].file_path,
+            report.entries[0].music.file_path
+        );
     }
 }

@@ -192,16 +192,48 @@ impl Db {
         page: u32,
     ) -> anyhow::Result<crate::core::models::MusicPage> {
         anyhow::ensure!(query.chars().count() <= 256, "关键词过长");
+        self.library_page(
+            query.trim(),
+            local_only,
+            i64::from(page.max(1) - 1) * 100,
+            None,
+        )
+    }
+
+    pub(crate) fn local_songs_after(
+        &self,
+        after: Option<(&str, &str)>,
+    ) -> anyhow::Result<crate::core::models::MusicPage> {
+        self.library_page("", true, 0, after)
+    }
+
+    fn library_page(
+        &self,
+        query: &str,
+        local_only: bool,
+        offset: i64,
+        after: Option<(&str, &str)>,
+    ) -> anyhow::Result<crate::core::models::MusicPage> {
+        // Keep the partial-index predicate visible to SQLite. The cursor includes
+        // the path because different copies of the same ID can span two pages.
+        let scope = if local_only {
+            "m.source='local' AND m.file_path IS NOT NULL"
+        } else {
+            "1"
+        };
+        let cursor = if after.is_some() {
+            "AND (m.id, m.file_path) > (?1, ?2)"
+        } else {
+            ""
+        };
+        let (id, path) = after.unwrap_or_default();
         let conn = self.reader.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT m.id, m.name, m.singer, m.album, m.source, m.interval, m.duration_ms,
+        let mut stmt = conn.prepare_cached(&format!("SELECT m.id, m.name, m.singer, m.album, m.source, m.interval, m.duration_ms,
             m.pic_url, m.file_path, m.song_id, m.qualitys, m.meta
-            FROM my_list_music_info m WHERE (?1 = 0 OR (m.source = 'local' AND m.file_path IS NOT NULL))
-            AND (instr(lower(m.name),lower(?2)) > 0 OR instr(lower(m.singer),lower(?2)) > 0 OR instr(lower(m.album),lower(?2)) > 0)
-            GROUP BY m.id, m.file_path ORDER BY m.id, m.file_path LIMIT 101 OFFSET ?3")?;
-        let rows = stmt.query_map(
-            params![local_only, query.trim(), i64::from(page.max(1) - 1) * 100],
-            map_music,
-        )?;
+            FROM my_list_music_info m WHERE {scope} {cursor}
+            AND (?3='' OR instr(lower(m.name),lower(?3)) > 0 OR instr(lower(m.singer),lower(?3)) > 0 OR instr(lower(m.album),lower(?3)) > 0)
+            GROUP BY m.id, m.file_path ORDER BY m.id, m.file_path LIMIT 101 OFFSET ?4"))?;
+        let rows = stmt.query_map(params![id, path, query, offset], map_music)?;
         let mut songs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         let has_more = songs.len() > 100;
         songs.truncate(100);
@@ -233,7 +265,15 @@ impl Db {
         let tx = conn.transaction()?;
         let mut count = 0;
         for (id, old, new) in changes {
-            let changed = tx.execute("UPDATE my_list_music_info SET file_path=?1 WHERE id=?2 AND file_path=?3 AND source='local'", params![new,id,old])?;
+            let occupied: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM my_list_music_info WHERE source='local' AND file_path=?1 AND id<>?2)",
+                params![new, id], |row| row.get(0),
+            )?;
+            anyhow::ensure!(!occupied, "候选文件已关联其他歌曲，请重新预览");
+            let changed = tx.execute(
+                "UPDATE my_list_music_info SET file_path=?1 WHERE id=?2 AND file_path=?3 AND source='local'",
+                params![new, id, old],
+            )?;
             anyhow::ensure!(changed > 0, "曲库已变化，请重新预览");
             tx.execute("UPDATE listening_history SET music_json=json_set(music_json,'$.file_path',?1) WHERE music_id=?2 AND json_extract(music_json,'$.file_path')=?3",params![new,id,old])?;
             count += 1;
@@ -250,6 +290,38 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_cursor_deduplicates_across_lists_and_keeps_distinct_paths_at_page_boundary() {
+        let fixture = crate::test_support::TestDb::new();
+        let db = fixture.db();
+        let songs: Vec<_> = (0..100)
+            .map(|i| MusicInfo {
+                id: format!("id-{i:03}"),
+                name: format!("Song {i}"),
+                source: Source::Local,
+                file_path: Some(format!("{i}.wav")),
+                ..Default::default()
+            })
+            .collect();
+        db.add_musics(LIST_DEFAULT, &songs, false).unwrap();
+        db.add_musics(LIST_LOVE, &songs[..99], false).unwrap();
+        // Legacy lists may assign one ID to two paths.
+        db.conn.lock().unwrap().execute("INSERT INTO my_list_music_info(id,list_id,name,singer,source,file_path) VALUES ('id-099','love','copy','','local','z.wav')", []).unwrap();
+        let first = db.local_songs_after(None).unwrap();
+        assert!(first.has_more);
+        assert_eq!(first.songs.len(), 100);
+        let last = first.songs.last().unwrap();
+        assert_eq!(last.id, "id-099");
+        db.remove_musics(LIST_DEFAULT, &[last.id.clone()]).unwrap();
+        let second = db
+            .local_songs_after(Some((&last.id, last.file_path.as_deref().unwrap())))
+            .unwrap();
+        assert!(!second.has_more);
+        assert_eq!(second.songs.len(), 1);
+        assert_eq!(second.songs[0].file_path.as_deref(), Some("z.wav"));
+        assert_eq!(db.search_library("COPY", true, 1).unwrap().songs.len(), 1);
+    }
+
     #[test]
     fn pending_history_checkpoint_preserves_a_relinked_path() {
         let fixture = crate::test_support::TestDb::new();

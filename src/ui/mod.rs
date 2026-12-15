@@ -81,12 +81,19 @@ struct MainUi {
     evict_timer: RefCell<Option<glib::SourceId>>,
 }
 
+struct SourceCandidates {
+    request: u64,
+    track_id: String,
+    generation: u64,
+    result: anyhow::Result<Vec<MusicInfo>>,
+}
+
 thread_local! {
     pub(in crate::ui) static PLAYBAR_RUNTIME: RefCell<Option<PlaybarRuntime>> = const { RefCell::new(None) };
     static MAIN_UI: RefCell<Option<Rc<MainUi>>> = const { RefCell::new(None) };
     pub(in crate::ui) static PLAYBAR_HOOK: RefCell<Option<Rc<dyn Fn(PlayerEvent)>>> = const { RefCell::new(None) };
     pub(in crate::ui) static PLAYBAR_POLICY_HOOK: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
-    pub(in crate::ui) static TOGGLE_SRC_APPLY: RefCell<Option<Rc<dyn Fn(u64, Vec<MusicInfo>)>>> =
+    static TOGGLE_SRC_APPLY: RefCell<Option<Rc<dyn Fn(SourceCandidates)>>> =
         const { RefCell::new(None) };
     pub(in crate::ui) static COVER_APPLY: RefCell<Option<Rc<dyn Fn(u64, Option<Vec<u8>>)>>> =
         const { RefCell::new(None) };
@@ -127,6 +134,11 @@ impl MainUi {
             }
             UiWake::Download => {
                 self.refresh_download_badge();
+                if *self.state.navigation.page.lock() == Page::Download {
+                    self.refresh_visible();
+                }
+            }
+            UiWake::DownloadProgress => {
                 if *self.state.navigation.page.lock() == Page::Download {
                     self.refresh_visible();
                 }
@@ -760,6 +772,7 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
             bus::emit(match event {
                 crate::core::events::DataEvent::LibraryChanged => UiWake::Data,
                 crate::core::events::DataEvent::DownloadsChanged => UiWake::Download,
+                crate::core::events::DataEvent::DownloadProgress { .. } => return,
             })
         }),
         _app_events: state.events.subscribe(|event| {

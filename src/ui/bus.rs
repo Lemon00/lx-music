@@ -9,6 +9,7 @@ pub enum UiWake {
     Data,
     /// Download-list only; ignored unless the Download page is visible.
     Download,
+    DownloadProgress,
     Toast,
     Search,
     Lyric,
@@ -67,6 +68,7 @@ fn coalesce_bit(ev: UiWake) -> Option<u8> {
     match ev {
         UiWake::Data => Some(BIT_DATA),
         UiWake::Download => Some(BIT_DOWNLOAD),
+        UiWake::DownloadProgress => Some(32),
         UiWake::Search => Some(BIT_SEARCH),
         UiWake::Lyric => Some(BIT_LYRIC),
         UiWake::Settings => Some(BIT_SETTINGS),

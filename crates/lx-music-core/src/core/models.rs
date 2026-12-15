@@ -5,6 +5,10 @@ pub const LIST_LOVE: &str = "love";
 pub const LIST_TEMP: &str = "temp";
 pub const LIST_DOWNLOAD: &str = "download";
 
+pub fn is_builtin_list(id: &str) -> bool {
+    matches!(id, LIST_DEFAULT | LIST_LOVE | LIST_TEMP | LIST_DOWNLOAD)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
@@ -140,6 +144,22 @@ pub struct MusicInfo {
 }
 
 impl MusicInfo {
+    pub(crate) fn local_import_id(path: &str, fingerprint: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(path.as_bytes());
+        hasher.update([0]);
+        hasher.update(fingerprint.as_bytes());
+        format!("local_{}", hex::encode(hasher.finalize()))
+    }
+
+    pub(crate) fn local_fingerprint(&self) -> Option<&str> {
+        if self.source != Source::Local {
+            return None;
+        }
+        self.meta.as_ref()?.get("lxLocalFingerprint")?.as_str()
+    }
+
     pub fn local(
         id: String,
         name: String,

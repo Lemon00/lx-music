@@ -17,7 +17,7 @@ New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
 cargo test --locked -p lx-music-core -p lx-music-tui --all-targets
 ```
 
-桌面完整回归使用 `cargo test --locked --workspace --all-targets`。Windows 还需将本机 GTK4 的 bin 加入 PATH，设置对应的 PKG_CONFIG 和 PKG_CONFIG_PATH；Linux 可用 `xvfb-run -a cargo test --locked --workspace --all-targets`。
+桌面完整回归使用 `cargo test --locked --workspace --all-targets`。Windows 还需将本机 GTK4 的 bin 加入 PATH，设置对应的 PKG_CONFIG 和 PKG_CONFIG_PATH；Linux GTK 测试中的窗口最大化需要窗口管理器，可使用 `xvfb-run -a bash -c 'openbox --sm-disable & sleep 1; cargo test --locked --workspace --all-targets'`。
 
 ## 队列饱和与恢复
 
@@ -48,5 +48,12 @@ cargo test --locked -p lx-music-core --lib player::control_tests
 `player::replaygain` 验证标签缺失、专辑回退、非法数值和峰值限制；`player::diagnostics` 验证记录数量上限与导出脱敏；`player::devices` 验证断连后的暂停、进度和旧设备错误隔离。音频命令测试不等于真实声卡测试，发布前仍需验证声卡/蓝牙设备的切换与拔插。
 
 `core::db::smart` 验证时间窗口、收藏过滤、去重和规则保存；`core::db::backup` 验证整笔回滚、歌词与偏移及迟到历史写入隔离；`application::state::backup` 通过真实设置文件、电台存储和工具命令验证备份往返、恢复前快照、文件被替换后的预览一致性及写入失败；`radio::store` 验证缺少原目录时收藏仍可恢复、损坏文件不覆盖当前数据。
+
+## 下载、恢复和大列表
+
+- `core::db::backup` 在恢复前快照回调中使用第二个 SQLite 连接尝试写入，验证写锁覆盖快照和替换，快照失败时不改数据库和提交标记。
+- `player::download` 使用临时数据库和本地 WAV，验证损坏历史、整批损坏的等待任务、空闲唤醒和单任务歌词重试。`core::db` 另测进度去重、暂停和删除后的迟到写入。
+- GTK 的 `tests/search_input.rs` 验证进度连续变化后原进度条更新到 75%，移除任务后控件解绑。TUI 测试覆盖进度与异步读取交错、同 ID 切榜、翻页失败、内置歌单、连续跳转和可见区收藏缓存失效。
+- 本地巡检回归在第 100 首的分页边界放入同 ID 不同路径的记录，检查跨歌单去重和并发删除后的下一页。完整歌单另测缺少排序记录、负序号和重号下的顺序与元数据。
 
 使用说明见 [播放与数据工具](playback-tools.md)。

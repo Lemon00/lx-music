@@ -49,6 +49,13 @@ impl DownloadWorker {
             .spawn(move || {
                 let _lease = lease;
                 let _alive = AliveGuard(alive_thread);
+                let scheduler = thread::current();
+                let wake = scheduler.clone();
+                let _subscription = db.subscribe(move |event| {
+                    if matches!(event, crate::core::events::DataEvent::DownloadsChanged) {
+                        wake.unpark();
+                    }
+                });
                 let (result_tx, result_rx) = mpsc::channel::<JobResult>();
                 let mut inflight = Transfers {
                     stop: flag.clone(),
@@ -88,19 +95,25 @@ impl DownloadWorker {
                         }
                         break;
                     }
-                    let snapshot = settings.snapshot();
-                    let jobs = snapshot.download_max_num.clamp(1, 8) as usize;
+                    let (enabled, jobs) = {
+                        let s = settings.read();
+                        (s.download_enable, s.download_max_num.clamp(1, 8) as usize)
+                    };
                     let free = jobs.saturating_sub(inflight.jobs.len());
-                    if !snapshot.download_enable || free == 0 || !pending.is_empty() {
-                        thread::sleep(Duration::from_millis(200));
+                    if !enabled || free == 0 || !pending.is_empty() {
+                        thread::park_timeout(if pending.is_empty() {
+                            Duration::from_secs(5)
+                        } else {
+                            Duration::from_millis(400)
+                        });
                         continue;
                     }
                     let mut started = 0usize;
-                    let tasks = match db.try_downloads() {
+                    let tasks = match db.waiting_downloads(jobs) {
                         Ok(tasks) => tasks,
                         Err(error) => {
                             eprintln!("读取下载任务失败: {error}");
-                            thread::sleep(Duration::from_millis(400));
+                            thread::park_timeout(Duration::from_millis(400));
                             continue;
                         }
                     };
@@ -137,6 +150,7 @@ impl DownloadWorker {
                         let task_id = task.id.clone();
                         let save_path = task.save_path.clone();
                         let job_lease = _lease.clone();
+                        let wake = scheduler.clone();
                         match thread::Builder::new()
                             .name("lx-download-job".into())
                             .stack_size(crate::core::mem::WORKER_STACK)
@@ -146,6 +160,7 @@ impl DownloadWorker {
                                     run_one(&db_c, &sources_c, &mut task, &settings_c, &stop_c)
                                 });
                                 let _ = tx.send(JobResult { task, outcome });
+                                wake.unpark();
                             }) {
                             Ok(job) => {
                                 inflight.jobs.insert(task_id, (save_path, job));
@@ -157,10 +172,13 @@ impl DownloadWorker {
                                     task: failed,
                                     outcome: JobOutcome::Failed("无法创建下载线程".into()),
                                 });
+                                scheduler.unpark();
                             }
                         }
                     }
-                    thread::sleep(Duration::from_millis(if started == 0 { 400 } else { 100 }));
+                    // unpark retains an early notification. The timeout also catches
+                    // jobs enqueued by a different process with its own event bus.
+                    thread::park_timeout(Duration::from_secs(5));
                 }
             });
         let thread = spawned?;
@@ -173,6 +191,13 @@ impl DownloadWorker {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub(crate) fn wake(&self) {
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
     }
 }
 
@@ -726,6 +751,64 @@ mod tests {
     }
 
     #[test]
+    fn scheduler_skips_corrupt_history_and_quarantines_a_full_bad_batch() {
+        let fixture = TestDb::new();
+        let db = fixture.db();
+        let settings = Arc::new(RuntimeSettings::new(Settings {
+            download_enable: true,
+            download_max_num: 1,
+            download_lrc: false,
+            ..Settings::default()
+        }));
+        let mut job = task(&fixture);
+        for (id, status) in [
+            ("history", DownloadStatus::Completed),
+            ("broken", DownloadStatus::Waiting),
+        ] {
+            job.id = id.into();
+            job.status = status;
+            db.save_download(&job).unwrap();
+        }
+        rusqlite::Connection::open(db.path())
+            .unwrap()
+            .execute("UPDATE download_list SET music_json='{'", [])
+            .unwrap();
+        let worker =
+            DownloadWorker::spawn(db.clone(), sources(&fixture, settings.clone()), settings)
+                .unwrap();
+        let wait_for = |id: &str, status| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while db.download_status(id) != Some(status) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{id}: {:?}",
+                    db.download_status(id)
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for("broken", DownloadStatus::Error);
+        job.id = "valid".into();
+        db.enqueue_download(&job).unwrap();
+        wait_for("valid", DownloadStatus::Completed);
+        assert_eq!(
+            fs::read(&job.save_path).unwrap(),
+            crate::test_support::wav()
+        );
+        assert_eq!(
+            db.download_status("history"),
+            Some(DownloadStatus::Completed)
+        );
+        let list = db.download_list().unwrap();
+        assert_eq!(list.skipped, 2);
+        assert_eq!(list.tasks.len(), 1);
+        assert_eq!(list.tasks[0].id, "valid");
+        assert!(db.try_downloads().is_err());
+        assert!(!db.has_pending_downloads().unwrap());
+        drop(worker);
+    }
+
+    #[test]
     fn sidecar_failure_is_visible_and_retry_never_changes_audio() {
         let fixture = TestDb::new();
         let settings = Arc::new(RuntimeSettings::new(Settings {
@@ -772,7 +855,19 @@ mod tests {
         fs::remove_dir(&lrc).unwrap();
         let service =
             crate::application::downloads::DownloadService::new(fixture.db(), sources, settings);
+        let mut broken = completed.clone();
+        broken.id = "broken".into();
+        fixture.db().save_download(&broken).unwrap();
+        rusqlite::Connection::open(fixture.db().path())
+            .unwrap()
+            .execute(
+                "UPDATE download_list SET music_json='{' WHERE id='broken'",
+                [],
+            )
+            .unwrap();
         service.retry_sidecars(&task.id).unwrap();
+        assert!(service.retry_sidecars("broken").is_err());
+        fixture.db().remove_download("broken").unwrap();
         assert_eq!(fs::read(&task.save_path).unwrap(), audio);
         assert_eq!(fs::read_to_string(&lrc).unwrap(), "[00:01]测试歌词");
         assert_eq!(

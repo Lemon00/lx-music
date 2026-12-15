@@ -97,6 +97,7 @@ fn main() -> anyhow::Result<()> {
         DataEvent::DownloadsChanged => {
             let _ = db_tx.send(AsyncMsg::DownloadsChanged);
         }
+        DataEvent::DownloadProgress { .. } => {}
     });
 
     let mut last_tick = Instant::now();

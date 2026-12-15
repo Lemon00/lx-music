@@ -3,6 +3,8 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
+pub(crate) const PLAYBACK_SESSION_KEY: &str = "playback_session_v1";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BackupList {
     pub id: String,
@@ -16,6 +18,64 @@ pub struct BackupList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_and_replace_exclude_other_writers_even_on_another_connection() {
+        let fixture = crate::test_support::TestDb::new();
+        let db = fixture.db();
+        let other = Db::open(db.path().to_owned()).unwrap();
+        other
+            .conn
+            .lock()
+            .unwrap()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        let empty = db.export_data_backup().unwrap();
+        let song = |id: &str| MusicInfo {
+            id: id.into(),
+            ..Default::default()
+        };
+        other
+            .add_musics(LIST_DEFAULT, &[song("before")], false)
+            .unwrap();
+        db.restore_data_backup_marked(
+            &empty,
+            Some("restore"),
+            |previous| {
+                assert_eq!(previous.lists[0].list[0].id, "before");
+                let error = other
+                    .add_musics(LIST_DEFAULT, &[song("during")], false)
+                    .unwrap_err();
+                assert_eq!(
+                    error
+                        .downcast_ref::<rusqlite::Error>()
+                        .unwrap()
+                        .sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        other
+            .add_musics(LIST_DEFAULT, &[song("after")], false)
+            .unwrap();
+        assert_eq!(db.list_musics(LIST_DEFAULT).unwrap()[0].id, "after");
+        assert!(db
+            .restore_data_backup_marked(
+                &empty,
+                Some("failed"),
+                |_| anyhow::bail!("snapshot failed"),
+                || panic!("external write")
+            )
+            .is_err());
+        assert!(db.contains_music(LIST_DEFAULT, "after").unwrap());
+        assert_eq!(
+            db.read_kv("restore_committed").unwrap().as_deref(),
+            Some("restore")
+        );
+    }
     #[test]
     fn restore_is_atomic_and_invalidates_late_history_checkpoints() {
         let fixture = crate::test_support::TestDb::new();
@@ -162,8 +222,23 @@ impl Db {
     pub fn export_data_backup(&self) -> anyhow::Result<DatabaseBackup> {
         let mut conn = self.reader.lock().unwrap();
         let tx = conn.transaction()?;
-        let lists = serde_json::from_value(Self::export_lists_on(&tx)?)?;
-        let dislikes = Self::dislikes_on(&tx)?;
+        let backup = Self::export_data_on(&tx)?;
+        tx.commit()?;
+        Ok(backup)
+    }
+
+    fn export_data_on(tx: &Connection) -> anyhow::Result<DatabaseBackup> {
+        let mut lists = Vec::new();
+        for playlist in Self::lists_on(tx)? {
+            lists.push(BackupList {
+                list: Self::list_musics_on(tx, &playlist.id)?,
+                id: playlist.id,
+                name: playlist.name,
+                source: playlist.source,
+                source_list_id: playlist.source_list_id,
+            });
+        }
+        let dislikes = Self::dislikes_on(tx)?;
         let mut kv = tx.prepare("SELECT k,v FROM kv WHERE k GLOB 'manual_lyric:*' OR k GLOB 'radio_route:*' OR k='smart_playlist_rules'")?;
         let lyrics_and_rules = kv
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -185,8 +260,6 @@ impl Db {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop((kv, offsets_stmt, history_stmt));
-        tx.commit()?;
         Ok(DatabaseBackup {
             lists,
             dislikes,
@@ -204,18 +277,25 @@ impl Db {
         backup: &DatabaseBackup,
         other_stores: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        self.restore_data_backup_marked(backup, None, other_stores)
+        self.restore_data_backup_marked(backup, None, |_| Ok(()), other_stores)?;
+        self.bump();
+        Ok(())
     }
 
     pub(crate) fn restore_data_backup_marked(
         &self,
         backup: &DatabaseBackup,
         operation: Option<&str>,
+        snapshot: impl FnOnce(DatabaseBackup) -> anyhow::Result<()>,
         other_stores: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         backup.validate()?;
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        // Reserve the writer before reading: a second process cannot commit a
+        // song between the recovery snapshot and the destructive replacement.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        snapshot(Self::export_data_on(&tx)?)?;
+        tx.execute("DELETE FROM kv WHERE k=?1", [PLAYBACK_SESSION_KEY])?;
         tx.execute_batch("DELETE FROM my_list_music_info_order; DELETE FROM my_list_music_info; DELETE FROM my_list;
             DELETE FROM dislike; DELETE FROM lyric_offset; DELETE FROM listening_history;
             DELETE FROM kv WHERE k GLOB 'manual_lyric:*' OR k GLOB 'radio_route:*' OR k='smart_playlist_rules';
@@ -251,7 +331,6 @@ impl Db {
         tx.commit()?;
         drop(conn);
         *self.dislikes.lock().unwrap() = None;
-        self.bump();
         Ok(())
     }
 }

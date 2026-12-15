@@ -5,9 +5,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use lx_music_core::{
     application::state::AppState,
     core::{
+        events::{DataEvent, Subscription},
         models::{
-            Board, DownloadStatus, DownloadTask, MusicInfo, MusicPage, OnlineSongList, Playlist,
-            Quality, Source, UserApiInfo, LIST_DEFAULT, LIST_LOVE,
+            is_builtin_list, Board, DownloadStatus, DownloadTask, MusicInfo, MusicPage,
+            OnlineSongList, Playlist, Quality, Source, UserApiInfo,
         },
         worker,
     },
@@ -106,25 +107,40 @@ pub enum AsyncMsg {
         result: anyhow::Result<Vec<OnlineSongList>>,
     },
     BoardsDone {
+        gen: u64,
         source: Source,
         result: anyhow::Result<Vec<Board>>,
     },
     BoardSongsDone {
+        gen: u64,
         board_id: String,
         result: anyhow::Result<Vec<MusicInfo>>,
     },
     SongListsDone {
-        source: Source,
+        gen: u64,
         result: anyhow::Result<Vec<OnlineSongList>>,
     },
     SongListDetailDone {
-        list_id: String,
-        result: anyhow::Result<Vec<MusicInfo>>,
+        gen: u64,
+        result: anyhow::Result<MusicPage>,
     },
     StateNotification,
+    SeekDone {
+        target: (u64, u64),
+        success: bool,
+    },
     SettingsChanged,
     LibraryChanged,
     DownloadsChanged,
+    DownloadProgress {
+        id: String,
+        downloaded: u64,
+        total: u64,
+    },
+    DownloadsLoaded {
+        revision: u64,
+        result: anyhow::Result<lx_music_core::core::db::DownloadList>,
+    },
     RadioChanged,
     RadioLoaded {
         gen: u64,
@@ -168,6 +184,7 @@ pub struct App {
     tool_busy: bool,
     tool_cancel: Cancellation,
     pub tick: u64,
+    seek_target: Option<(u64, u64)>,
 
     pub spectrum: [f32; 16],
     pub spectrum_peaks: [f32; 16],
@@ -200,6 +217,7 @@ pub struct App {
     pub playlist_page: u32,
     pub playlist_has_more: bool,
     pub playlist_loading: bool,
+    pub favorite_cache: std::cell::RefCell<FavoriteCache>,
     playlist_gen: Arc<AtomicU64>,
     playlist_loaded_id: Option<String>,
 
@@ -211,6 +229,7 @@ pub struct App {
     pub board_song_idx: usize,
     pub board_focus_right: bool,
     pub board_loading: bool,
+    board_gen: Arc<AtomicU64>,
 
     // Tab 4: Online SongList
     pub songlist_source_idx: usize,
@@ -219,11 +238,21 @@ pub struct App {
     pub active_songlist: Option<OnlineSongList>,
     pub songlist_detail_songs: Vec<MusicInfo>,
     pub songlist_detail_idx: usize,
+    pub songlist_page: u32,
+    pub songlist_requested_page: u32,
+    pub songlist_has_more: bool,
+    songlist_gen: Arc<AtomicU64>,
+    songlist_from_search: bool,
     pub songlist_loading: bool,
 
     // Tab 5: Downloads
     pub downloads: Vec<DownloadTask>,
     pub download_idx: usize,
+    download_revision: u64,
+    download_loading: bool,
+    download_progress: Option<Subscription<DataEvent>>,
+    download_running: std::collections::HashMap<String, usize>,
+    download_pending: std::collections::HashMap<String, (u64, u64)>,
 
     // Tab 7: Settings
     pub settings_idx: usize,
@@ -262,6 +291,7 @@ impl App {
             tool_busy: false,
             tool_cancel: Cancellation::default(),
             tick: 0,
+            seek_target: None,
             spectrum: [0.0; 16],
             spectrum_peaks: [0.0; 16],
             fx: FxState::with_enabled(fx_on),
@@ -288,6 +318,7 @@ impl App {
             playlist_page: 1,
             playlist_has_more: false,
             playlist_loading: false,
+            favorite_cache: Default::default(),
             playlist_gen: Arc::new(AtomicU64::new(0)),
             playlist_loaded_id: None,
             board_source_idx: 0,
@@ -297,15 +328,26 @@ impl App {
             board_song_idx: 0,
             board_focus_right: false,
             board_loading: false,
+            board_gen: Arc::new(AtomicU64::new(0)),
             songlist_source_idx: 0,
             songlists: Vec::new(),
             songlist_idx: 0,
             active_songlist: None,
             songlist_detail_songs: Vec::new(),
             songlist_detail_idx: 0,
+            songlist_page: 1,
+            songlist_requested_page: 1,
+            songlist_has_more: false,
+            songlist_gen: Arc::new(AtomicU64::new(0)),
+            songlist_from_search: false,
             songlist_loading: false,
             downloads: Vec::new(),
             download_idx: 0,
+            download_revision: 0,
+            download_loading: false,
+            download_progress: None,
+            download_running: Default::default(),
+            download_pending: Default::default(),
             settings_idx: 0,
             user_apis: Vec::new(),
             radio: radio::RadioState::default(),
@@ -313,7 +355,6 @@ impl App {
             lyric_fetched_for: None,
         };
         app.refresh_library();
-        app.refresh_downloads();
         app.refresh_history();
         app.refresh_user_apis();
         app.ensure_current_lyric_loaded();
@@ -558,8 +599,14 @@ impl App {
                     Err(e) => self.show_toast(format!("歌单搜索失败: {e}")),
                 }
             }
-            AsyncMsg::BoardsDone { source, result } => {
-                if source != ONLINE_SOURCES[self.board_source_idx] {
+            AsyncMsg::BoardsDone {
+                gen,
+                source,
+                result,
+            } => {
+                if gen != self.board_gen.load(Ordering::Relaxed)
+                    || source != ONLINE_SOURCES[self.board_source_idx]
+                {
                     return;
                 }
                 self.board_loading = false;
@@ -575,8 +622,14 @@ impl App {
                     Err(e) => self.show_toast(format!("获取榜单失败: {e}")),
                 }
             }
-            AsyncMsg::BoardSongsDone { board_id, result } => {
-                if self.boards.get(self.board_idx).map(|b| &b.id) != Some(&board_id) {
+            AsyncMsg::BoardSongsDone {
+                gen,
+                board_id,
+                result,
+            } => {
+                if gen != self.board_gen.load(Ordering::Relaxed)
+                    || self.boards.get(self.board_idx).map(|b| &b.id) != Some(&board_id)
+                {
                     return;
                 }
                 self.board_loading = false;
@@ -588,8 +641,10 @@ impl App {
                     Err(e) => self.show_toast(format!("获取榜单歌曲失败: {e}")),
                 }
             }
-            AsyncMsg::SongListsDone { source, result } => {
-                if source != ONLINE_SOURCES[self.songlist_source_idx] {
+            AsyncMsg::SongListsDone { gen, result } => {
+                if gen != self.songlist_gen.load(Ordering::Relaxed)
+                    || self.active_songlist.is_some()
+                {
                     return;
                 }
                 self.songlist_loading = false;
@@ -601,17 +656,43 @@ impl App {
                     Err(e) => self.show_toast(format!("获取歌单广场失败: {e}")),
                 }
             }
-            AsyncMsg::SongListDetailDone { list_id, result } => {
-                if self.active_songlist.as_ref().map(|l| &l.id) != Some(&list_id) {
+            AsyncMsg::SongListDetailDone { gen, result } => {
+                if gen != self.songlist_gen.load(Ordering::Relaxed)
+                    || self.active_songlist.is_none()
+                {
                     return;
                 }
                 self.songlist_loading = false;
                 match result {
-                    Ok(songs) => {
-                        self.songlist_detail_songs = songs;
+                    Ok(page) if page.songs.is_empty() && !self.songlist_detail_songs.is_empty() => {
+                        if self.songlist_requested_page > self.songlist_page {
+                            self.songlist_has_more = false;
+                        }
+                        self.songlist_requested_page = self.songlist_page;
+                        self.show_toast("该页没有可用歌曲，已保留当前页");
+                    }
+                    Ok(page) => {
+                        self.songlist_page = self.songlist_requested_page;
+                        self.songlist_has_more = page.has_more && self.songlist_page < 100_000;
+                        self.songlist_detail_songs = page.songs;
                         self.songlist_detail_idx = 0;
                     }
                     Err(e) => self.show_toast(format!("获取歌单详情失败: {e}")),
+                }
+            }
+            AsyncMsg::SeekDone { target, success } => {
+                if let Some(latest) = self.seek_target.take() {
+                    if latest != target {
+                        self.start_seek(latest);
+                    } else if !success
+                        && self
+                            .state
+                            .player
+                            .current_request()
+                            .is_some_and(|(_, gen)| gen == target.0)
+                    {
+                        self.show_toast("当前歌曲无法跳转");
+                    }
                 }
             }
             AsyncMsg::StateNotification => {
@@ -631,7 +712,29 @@ impl App {
                     self.spectrum_peaks = [0.0; 16];
                 }
             }
-            AsyncMsg::DownloadsChanged => self.refresh_downloads(),
+            AsyncMsg::DownloadsChanged => {
+                if self.tab == Tab::Downloads {
+                    self.refresh_downloads();
+                }
+            }
+            AsyncMsg::DownloadProgress {
+                id,
+                downloaded,
+                total,
+            } => {
+                if self.download_loading {
+                    self.download_pending
+                        .insert(id.clone(), (downloaded, total));
+                }
+                if let Some(&index) = self.download_running.get(&id) {
+                    let task = &mut self.downloads[index];
+                    task.downloaded = downloaded;
+                    task.total = total;
+                }
+            }
+            AsyncMsg::DownloadsLoaded { revision, result } => {
+                self.install_downloads(revision, result)
+            }
             AsyncMsg::RadioChanged => {
                 self.radio.syncing = self.state.radio.sync_progress().active;
                 if self.tab == Tab::Radio
@@ -743,22 +846,68 @@ impl App {
             self.input_buf = self.radio.query.clone();
             self.input_mode = InputMode::RadioSearch;
         } else {
-            self.tab = Tab::Search;
+            self.switch_tab(Tab::Search);
             self.input_buf = self.search_query.clone();
             self.input_mode = InputMode::SearchQuery;
         }
     }
 
     pub fn refresh_downloads(&mut self) {
-        match self.state.db.try_downloads() {
-            Ok(tasks) => self.downloads = tasks,
+        let revision = self.state.db.download_revision();
+        if self.download_loading || revision == self.download_revision {
+            return;
+        }
+        let db = self.state.db.clone();
+        let tx = self.async_tx.clone();
+        self.download_pending.clear();
+        self.download_loading = worker::spawn_work(move || {
+            let _ = tx.send(AsyncMsg::DownloadsLoaded {
+                revision,
+                result: db.download_list(),
+            });
+        });
+        if !self.download_loading {
+            self.show_toast("后台任务繁忙，请稍后重试");
+        }
+    }
+
+    fn install_downloads(
+        &mut self,
+        revision: u64,
+        result: anyhow::Result<lx_music_core::core::db::DownloadList>,
+    ) {
+        self.download_loading = false;
+        let list = match result {
+            Ok(list) => list,
             Err(error) => {
                 self.show_toast(format!("读取下载失败: {error}"));
                 return;
             }
+        };
+        if list.skipped > 0 {
+            self.show_toast(format!("已跳过 {} 条损坏的下载记录", list.skipped));
         }
+        self.download_revision = revision;
+        self.download_running.clear();
+        self.downloads = list.tasks;
+        for (i, task) in self
+            .downloads
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, t)| t.status == DownloadStatus::Run)
+        {
+            self.download_running.insert(task.id.clone(), i);
+            if let Some(&(downloaded, total)) = self.download_pending.get(&task.id) {
+                task.downloaded = downloaded;
+                task.total = total;
+            }
+        }
+        self.download_pending.clear();
         if self.download_idx >= self.downloads.len() {
             self.download_idx = self.downloads.len().saturating_sub(1);
+        }
+        if self.tab == Tab::Downloads {
+            self.refresh_downloads();
         }
     }
 
@@ -828,14 +977,35 @@ impl App {
             KeyCode::Char(' ') => self.state.player.toggle(),
             KeyCode::Char('>') | KeyCode::Char('N') => self.state.player.next(),
             KeyCode::Char('<') | KeyCode::Char('P') => self.state.player.prev(),
-            KeyCode::Left if self.tab != Tab::Settings => {
-                let pos = self.state.player.position_ms().saturating_sub(5000);
-                self.state.player.seek(pos);
-            }
-            KeyCode::Right if self.tab != Tab::Settings => {
-                let pos = self.state.player.position_ms().saturating_add(5000);
-                let dur = self.state.player.duration_ms();
-                self.state.player.seek(pos.min(dur));
+            KeyCode::Left | KeyCode::Right if self.tab != Tab::Settings => {
+                let player = &self.state.player;
+                let Some((_, generation)) = player.current_request() else {
+                    return;
+                };
+                let base = self
+                    .seek_target
+                    .filter(|&(gen, _)| gen == generation)
+                    .map(|(_, pos)| pos)
+                    .unwrap_or_else(|| player.position_ms());
+                let pos = if key.code == KeyCode::Right {
+                    base.saturating_add(5000)
+                } else {
+                    base.saturating_sub(5000)
+                };
+                let duration = player.duration_ms();
+                let target = (
+                    generation,
+                    if duration == 0 {
+                        pos
+                    } else {
+                        pos.min(duration)
+                    },
+                );
+                if self.seek_target.is_some() {
+                    self.seek_target = Some(target);
+                } else {
+                    self.start_seek(target);
+                }
             }
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 let v = (self.state.player.volume() + 0.05).min(1.0);
@@ -878,12 +1048,59 @@ impl App {
         }
     }
 
+    fn start_seek(&mut self, target: (u64, u64)) {
+        let player = self.state.player.clone();
+        let tx = self.async_tx.clone();
+        if worker::spawn_urgent(move || {
+            let success = player.seek_generation(target.1, target.0);
+            let _ = tx.send(AsyncMsg::SeekDone { target, success });
+        }) {
+            self.seek_target = Some(target);
+        } else {
+            self.show_toast("后台任务繁忙，请稍后重试");
+        }
+    }
+
     fn switch_tab(&mut self, tab: Tab) {
+        if tab != Tab::Downloads {
+            self.download_progress = None;
+        }
+        if self.tab == Tab::SongList && tab != self.tab && self.songlist_loading {
+            self.cancel_songlist_load();
+            if self.songlist_detail_songs.is_empty() {
+                self.active_songlist = None;
+            }
+        }
         self.tab = tab;
         match tab {
             Tab::Leaderboard if self.boards.is_empty() => self.fetch_boards(),
-            Tab::SongList if self.songlists.is_empty() => self.fetch_songlists(),
-            Tab::Downloads => self.refresh_downloads(),
+            Tab::SongList
+                if self.active_songlist.is_none()
+                    && !self.songlist_loading
+                    && self.songlists.is_empty() =>
+            {
+                self.fetch_songlists()
+            }
+            Tab::Downloads => {
+                let tx = self.async_tx.clone();
+                self.download_progress = Some(self.state.db.subscribe(move |event| {
+                    if let DataEvent::DownloadProgress {
+                        id,
+                        downloaded,
+                        total,
+                    } = event
+                    {
+                        let _ = tx.send(AsyncMsg::DownloadProgress {
+                            id,
+                            downloaded,
+                            total,
+                        });
+                    }
+                }));
+                // A second frontend has its own revision counter and event bus.
+                self.download_revision = 0;
+                self.refresh_downloads();
+            }
             Tab::Settings => self.refresh_user_apis(),
             Tab::Playlists => self.refresh_library(),
             Tab::Radio => self.refresh_radio(),
@@ -1240,7 +1457,7 @@ impl App {
             }
             KeyCode::Char('r') => {
                 if let Some((pl, _)) = self.playlists.get(self.playlist_idx) {
-                    if pl.id != LIST_DEFAULT && pl.id != LIST_LOVE {
+                    if !is_builtin_list(&pl.id) {
                         self.input_buf = pl.name.clone();
                         self.input_mode = InputMode::RenamePlaylist;
                     } else {
@@ -1266,7 +1483,7 @@ impl App {
                         }
                     }
                 } else if let Some((pl, _)) = self.playlists.get(self.playlist_idx) {
-                    if pl.id != LIST_DEFAULT && pl.id != LIST_LOVE {
+                    if !is_builtin_list(&pl.id) {
                         let id = pl.id.clone();
                         if let Err(e) = self.state.db.remove_list(&id) {
                             self.show_toast(format!("删除歌单失败: {e}"));
@@ -1361,8 +1578,23 @@ impl App {
             let len = self.songlist_detail_songs.len();
             match key.code {
                 KeyCode::Esc | KeyCode::Backspace => {
+                    self.cancel_songlist_load();
                     self.active_songlist = None;
                     self.songlist_detail_songs.clear();
+                    self.songlist_detail_idx = 0;
+                    if self.songlist_from_search {
+                        self.switch_tab(Tab::Search);
+                    }
+                }
+                _ if self.songlist_loading => {}
+                KeyCode::Char(']') | KeyCode::PageDown if self.songlist_has_more => {
+                    self.fetch_songlist_page(self.songlist_page + 1);
+                }
+                KeyCode::Char('[') | KeyCode::PageUp if self.songlist_page > 1 => {
+                    self.fetch_songlist_page(self.songlist_page - 1);
+                }
+                KeyCode::Char('r') => {
+                    self.fetch_songlist_page(self.songlist_requested_page);
                 }
                 KeyCode::Down | KeyCode::Char('j') if len > 0 => {
                     self.songlist_detail_idx = (self.songlist_detail_idx + 1) % len;
@@ -1395,8 +1627,12 @@ impl App {
 
         let len = self.songlists.len();
         match key.code {
+            KeyCode::Esc | KeyCode::Backspace => self.cancel_songlist_load(),
+            KeyCode::Char('r') if !self.songlist_loading => self.fetch_songlists(),
             KeyCode::Tab => {
                 self.songlist_source_idx = (self.songlist_source_idx + 1) % ONLINE_SOURCES.len();
+                self.songlists.clear();
+                self.songlist_idx = 0;
                 self.fetch_songlists();
             }
             KeyCode::Down | KeyCode::Char('j') if len > 0 => {
@@ -1415,17 +1651,38 @@ impl App {
     }
 
     fn open_songlist_detail(&mut self, list: OnlineSongList) {
-        self.active_songlist = Some(list.clone());
+        self.songlist_from_search = self.tab == Tab::Search;
+        self.active_songlist = Some(list);
+        self.songlist_detail_songs.clear();
+        self.songlist_detail_idx = 0;
+        self.songlist_page = 1;
+        self.songlist_has_more = false;
+        self.fetch_songlist_page(1);
+    }
+
+    fn cancel_songlist_load(&mut self) {
+        self.songlist_gen.fetch_add(1, Ordering::Relaxed);
+        self.songlist_loading = false;
+    }
+
+    fn fetch_songlist_page(&mut self, page: u32) {
+        let Some(list) = self.active_songlist.clone() else {
+            return;
+        };
+        self.songlist_requested_page = page;
+        let generation = self.songlist_gen.clone();
+        let gen = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         self.songlist_loading = true;
         let sources = self.state.sources.clone();
         let tx = self.async_tx.clone();
-        let list_id = list.id.clone();
         if !worker::spawn_work(move || {
-            let res = sources.song_list_detail(&list);
-            let _ = tx.send(AsyncMsg::SongListDetailDone {
-                list_id,
-                result: res,
-            });
+            if generation.load(Ordering::Relaxed) != gen {
+                return;
+            }
+            let result = sources.song_list_detail_page(&list, page);
+            if generation.load(Ordering::Relaxed) == gen {
+                let _ = tx.send(AsyncMsg::SongListDetailDone { gen, result });
+            }
         }) {
             self.songlist_loading = false;
             self.show_toast("后台任务繁忙，请稍后重试");
@@ -1649,7 +1906,6 @@ impl App {
                     EnqueueResult::AlreadyExists => "本地文件已存在",
                 };
                 self.show_toast(msg);
-                self.refresh_downloads();
             }
             Err(e) => self.show_toast(format!("下载失败: {e}")),
         }
@@ -1697,13 +1953,24 @@ impl App {
     }
 
     fn fetch_boards(&mut self) {
+        let generation = self.board_gen.clone();
+        let gen = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        self.boards.clear();
+        self.board_songs.clear();
+        self.board_idx = 0;
+        self.board_song_idx = 0;
+        self.board_focus_right = false;
         let source = ONLINE_SOURCES[self.board_source_idx];
         self.board_loading = true;
         let sources = self.state.sources.clone();
         let tx = self.async_tx.clone();
         if !worker::spawn_work(move || {
+            if generation.load(Ordering::Relaxed) != gen {
+                return;
+            }
             let res = sources.boards(source);
             let _ = tx.send(AsyncMsg::BoardsDone {
+                gen,
                 source,
                 result: res,
             });
@@ -1714,13 +1981,21 @@ impl App {
     }
 
     fn fetch_board_songs(&mut self, board: Board) {
+        let generation = self.board_gen.clone();
+        let gen = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        self.board_songs.clear();
+        self.board_song_idx = 0;
         self.board_loading = true;
         let board_id = board.id.clone();
         let sources = self.state.sources.clone();
         let tx = self.async_tx.clone();
         if !worker::spawn_work(move || {
+            if generation.load(Ordering::Relaxed) != gen {
+                return;
+            }
             let res = sources.board_songs(&board);
             let _ = tx.send(AsyncMsg::BoardSongsDone {
+                gen,
                 board_id,
                 result: res,
             });
@@ -1732,19 +2007,46 @@ impl App {
 
     fn fetch_songlists(&mut self) {
         let source = ONLINE_SOURCES[self.songlist_source_idx];
+        let generation = self.songlist_gen.clone();
+        let gen = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         self.songlist_loading = true;
         let sources = self.state.sources.clone();
         let tx = self.async_tx.clone();
         if !worker::spawn_work(move || {
-            let res = sources.song_lists(source, "hot", "");
-            let _ = tx.send(AsyncMsg::SongListsDone {
-                source,
-                result: res,
-            });
+            if generation.load(Ordering::Relaxed) != gen {
+                return;
+            }
+            let result = sources.song_lists(source, "hot", "");
+            if generation.load(Ordering::Relaxed) == gen {
+                let _ = tx.send(AsyncMsg::SongListsDone { gen, result });
+            }
         }) {
             self.songlist_loading = false;
             self.show_toast("后台任务繁忙，请稍后重试");
         }
+    }
+}
+
+#[derive(Default)]
+pub struct FavoriteCache {
+    revision: u64,
+    ids: Vec<String>,
+    favorites: std::collections::HashSet<String>,
+}
+
+impl FavoriteCache {
+    pub fn for_rows(
+        &mut self,
+        db: &lx_music_core::core::db::Db,
+        rows: &[MusicInfo],
+    ) -> Option<&std::collections::HashSet<String>> {
+        let revision = db.revision();
+        if revision != self.revision || !self.ids.iter().eq(rows.iter().map(|m| &m.id)) {
+            self.favorites = db.try_favorites(rows).ok()??;
+            self.ids = rows.iter().map(|m| m.id.clone()).collect();
+            self.revision = revision;
+        }
+        Some(&self.favorites)
     }
 }
 

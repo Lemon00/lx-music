@@ -71,6 +71,13 @@ impl Player {
         self.current()
             .map(|music| ((*music).clone(), self.load_gen.load(Ordering::Relaxed)))
     }
+
+    pub fn is_current_request(&self, expected: &str, generation: u64) -> bool {
+        !self.closed.load(Ordering::Acquire)
+            && self.current_id_eq(expected)
+            && self.load_gen.load(Ordering::Relaxed) == generation
+    }
+
     pub fn retry_current(self: &Arc<Self>) -> anyhow::Result<()> {
         let _control = self.control.lock();
         if let Some(station) = self.current_radio() {
@@ -94,7 +101,7 @@ impl Player {
     ) -> anyhow::Result<()> {
         let _control = self.control.lock();
         anyhow::ensure!(
-            self.current_id_eq(expected) && generation == self.load_gen.load(Ordering::Relaxed),
+            self.is_current_request(expected, generation),
             "歌曲已切换，请重新查找候选"
         );
         self.replace_current_locked(music);
@@ -304,6 +311,25 @@ mod tests {
         assert!(after.later.is_empty());
         assert_eq!(after.songs[0].id, "large");
         assert_eq!(after.revision, before.revision);
+    }
+
+    #[test]
+    fn source_candidate_cannot_replace_another_track() {
+        let fixture = crate::test_support::TestDb::new();
+        let player = super::super::tests::player(&fixture);
+        let song = |id: &str| MusicInfo {
+            id: id.into(),
+            ..Default::default()
+        };
+        *player.current.lock() = Some(Arc::new(song("first")));
+        let (first, generation) = player.current_request().unwrap();
+        assert!(player.is_current_request(&first.id, generation));
+        *player.current.lock() = Some(Arc::new(song("second")));
+        assert!(!player.is_current_request(&first.id, generation));
+        assert!(player
+            .replace_current_if(&first.id, generation, song("other"))
+            .is_err());
+        assert!(player.current_id_eq("second"));
     }
 
     #[test]

@@ -759,8 +759,9 @@ impl Player {
         self.seek_generation(pos_ms, generation)
     }
 
-    fn seek_generation(&self, pos_ms: u64, generation: u64) -> bool {
-        if self.is_live() {
+    /// A queued seek must target the same playback, even after replaying the same ID.
+    pub fn seek_generation(&self, pos_ms: u64, generation: u64) -> bool {
+        if self.is_live() || generation != self.load_gen.load(Ordering::Relaxed) {
             return false;
         }
         let dur = self.duration_ms.load(Ordering::Relaxed);

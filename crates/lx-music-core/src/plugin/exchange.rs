@@ -51,6 +51,8 @@ impl ExchangePlugin for M3uExchangePlugin {
     ) -> anyhow::Result<ExportReport> {
         let mut out = String::from("#EXTM3U\n");
         let mut report = ExportReport::default();
+        let mut base = None;
+        let mut base_resolved = false;
 
         for music in musics {
             let Some(raw_path) = music.file_path.as_deref().filter(|p| !p.trim().is_empty()) else {
@@ -80,11 +82,11 @@ impl ExchangePlugin for M3uExchangePlugin {
                     sanitize_extinf_text(&music.name)
                 )
             };
-            let path = portable_path(&std::path::absolute(raw_path)?);
-            let base = base_dir
-                .map(std::path::absolute)
-                .transpose()?
-                .map(|base| portable_path(&base));
+            let path = export_path(Path::new(raw_path))?;
+            if !base_resolved {
+                base = base_dir.map(export_path).transpose()?;
+                base_resolved = true;
+            }
             let relative = base.as_ref().and_then(|base| path.strip_prefix(base).ok());
             let mut formatted_path = relative.unwrap_or(&path).to_string_lossy().into_owned();
             #[cfg(windows)]
@@ -187,6 +189,16 @@ fn portable_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+fn export_path(path: &Path) -> anyhow::Result<PathBuf> {
+    // Existing local tracks are canonicalized before they enter MusicInfo.  Do
+    // the same for the playlist directory so Windows path comparisons use the
+    // same spelling even when the caller supplied a differently-cased path.
+    // A missing track or destination still needs to be exportable, so retain
+    // the absolute-path fallback.
+    let path = path.canonicalize().or_else(|_| std::path::absolute(path))?;
+    Ok(portable_path(&path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,8 +210,12 @@ mod tests {
         std::fs::write(&path, crate::test_support::wav()).unwrap();
         let music = crate::player::import_local_file(&path).unwrap();
         let plugin = M3uExchangePlugin;
+        #[cfg(windows)]
+        let export_base = PathBuf::from(fixture.dir.to_string_lossy().to_ascii_uppercase());
+        #[cfg(not(windows))]
+        let export_base = fixture.dir.clone();
         let export = plugin
-            .export_playlist(std::slice::from_ref(&music), Some(&fixture.dir))
+            .export_playlist(std::slice::from_ref(&music), Some(&export_base))
             .unwrap();
         assert!(export.content.contains("\n./#曲目 with spaces.wav\n"));
         let imported = plugin

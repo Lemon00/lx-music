@@ -556,13 +556,25 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
         let toggle_popover = toggle_popover.clone();
         let toggle_gen_ui = toggle_gen.clone();
         TOGGLE_SRC_APPLY.with(|slot| {
-            *slot.borrow_mut() = Some(Rc::new(move |gen: u64, found: Vec<MusicInfo>| {
-                if toggle_gen_ui.load(Ordering::Relaxed) != gen {
+            *slot.borrow_mut() = Some(Rc::new(move |reply: SourceCandidates| {
+                if toggle_gen_ui.load(Ordering::Relaxed) != reply.request {
                     return;
                 }
                 while let Some(child) = toggle_list.first_child() {
                     toggle_list.remove(&child);
                 }
+                let generation = reply.generation;
+                if !state.player.is_current_request(&reply.track_id, generation) {
+                    toggle_status.set_text("歌曲已切换，请重新查找候选");
+                    return;
+                }
+                let found = match reply.result {
+                    Ok(found) => found,
+                    Err(error) => {
+                        toggle_status.set_text(&format!("查询换源候选失败: {error}"));
+                        return;
+                    }
+                };
                 if found.is_empty() {
                     toggle_status.set_text("未找到可换源的结果");
                     return;
@@ -594,20 +606,26 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
                     row.set_child(Some(&row_box));
                     let state_c = state.clone();
                     let pop_c = toggle_popover.downgrade();
+                    let expected = reply.track_id.clone();
                     row.connect_clicked(move |_| {
-                        state_c.toast(format!(
-                            "已换源为 {} · {}",
-                            alt.source.short(),
-                            alt.display_title()
-                        ));
-                        state_c.player.replace_current(alt.clone());
+                        match state_c
+                            .player
+                            .replace_current_if(&expected, generation, alt.clone())
+                        {
+                            Ok(()) => state_c.toast(format!(
+                                "已换源为 {} · {}",
+                                alt.source.short(),
+                                alt.display_title()
+                            )),
+                            Err(error) => state_c.toast(error.to_string()),
+                        }
                         if let Some(pop) = pop_c.upgrade() {
                             pop.popdown();
                         }
                     });
                     toggle_list.append(&row);
                 }
-            }) as Rc<dyn Fn(u64, Vec<MusicInfo>)>);
+            }));
         });
     }
     {
@@ -619,41 +637,46 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
             while let Some(child) = toggle_list.first_child() {
                 toggle_list.remove(&child);
             }
-            let Some(music) = state.player.current().map(|m| (*m).clone()) else {
+            let my_gen = toggle_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            let Some((music, generation)) = state.player.current_request() else {
                 toggle_status.set_text("当前没有正在播放的歌曲");
                 return;
             };
             toggle_status.set_text("正在查找其他音源…");
-            let my_gen = toggle_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let state_w = state.clone();
             let gen_w = toggle_gen.clone();
-            let _ = std::thread::Builder::new()
-                .name("lx-toggle-src".into())
-                .stack_size(crate::core::mem::WORKER_STACK)
-                .spawn(move || {
-                    let found = match state_w.sources.find_other_sources(&music) {
-                        Ok(found) => found,
-                        Err(error) => {
-                            state_w.toast(format!("查询换源候选失败: {error}"));
-                            return;
-                        }
-                    };
-                    if gen_w.load(Ordering::Relaxed) != my_gen {
+            if !crate::core::worker::spawn_work(move || {
+                let result = state_w.sources.find_music_cancellable(&music, &|| {
+                    gen_w.load(Ordering::Relaxed) != my_gen
+                        || UI_GENERATION.load(Ordering::Relaxed) != ui_generation
+                        || !state_w.player.is_current_request(&music.id, generation)
+                });
+                if gen_w.load(Ordering::Relaxed) != my_gen {
+                    return;
+                }
+                let _ = glib::idle_add_once(move || {
+                    if UI_GENERATION.load(Ordering::Relaxed) != ui_generation {
                         return;
                     }
-                    let _ = glib::idle_add_once(move || {
-                        if UI_GENERATION.load(Ordering::Relaxed) != ui_generation {
-                            return;
+                    TOGGLE_SRC_APPLY.with(|slot| {
+                        if let Some(apply) = slot.borrow().clone() {
+                            apply(SourceCandidates {
+                                request: my_gen,
+                                track_id: music.id,
+                                generation,
+                                result,
+                            });
                         }
-                        TOGGLE_SRC_APPLY.with(|slot| {
-                            if let Some(apply) = slot.borrow().clone() {
-                                apply(my_gen, found);
-                            }
-                        });
                     });
                 });
+            }) {
+                toggle_status.set_text("后台任务繁忙，请稍后重试");
+            }
         });
     }
+    toggle_popover.connect_hide(move |_| {
+        toggle_gen.fetch_add(1, Ordering::Relaxed);
+    });
 
     // Secondary lyric & sleep-timer toggles tuck neatly into the popover.
     let extras = MenuButton::new();

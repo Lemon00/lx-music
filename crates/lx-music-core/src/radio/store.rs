@@ -25,9 +25,14 @@ pub struct RadioStore {
     _lock: File,
 }
 
-impl RadioStore {
-    pub fn export_user_backup(&self) -> anyhow::Result<Vec<u8>> {
-        let state = self.state.lock();
+pub(crate) struct UserBackupGuard<'a> {
+    store: &'a RadioStore,
+    state: parking_lot::MutexGuard<'a, State>,
+}
+
+impl UserBackupGuard<'_> {
+    pub(crate) fn export(&self) -> anyhow::Result<Vec<u8>> {
+        let state = &*self.state;
         let mut user = state.user.clone();
         for id in user
             .favorites
@@ -36,10 +41,29 @@ impl RadioStore {
             .cloned()
             .collect::<BTreeSet<_>>()
         {
-            let record = find_record(&state, &id)?.context("电台资料丢失")?;
+            let record = find_record(state, &id)?.context("电台资料丢失")?;
             user.snapshots.insert(id, record);
         }
         user.encode()
+    }
+
+    pub(crate) fn restore(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        RadioStore::validate_user_backup(bytes)?;
+        self.store
+            .save_user(&mut self.state, UserData::decode(bytes)?)
+    }
+}
+
+impl RadioStore {
+    pub(crate) fn lock_user_backup(&self) -> UserBackupGuard<'_> {
+        UserBackupGuard {
+            store: self,
+            state: self.state.lock(),
+        }
+    }
+
+    pub fn export_user_backup(&self) -> anyhow::Result<Vec<u8>> {
+        self.lock_user_backup().export()
     }
 
     pub fn validate_user_backup(bytes: &[u8]) -> anyhow::Result<(usize, usize, usize)> {
@@ -62,9 +86,7 @@ impl RadioStore {
     }
 
     pub fn restore_user_backup(&self, bytes: &[u8]) -> anyhow::Result<()> {
-        Self::validate_user_backup(bytes)?;
-        let user = UserData::decode(bytes)?;
-        self.save_user(&mut self.state.lock(), user)
+        self.lock_user_backup().restore(bytes)
     }
 
     /// The old database remains untouched; new state lives in the sibling `radio/` directory.

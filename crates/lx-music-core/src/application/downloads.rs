@@ -133,9 +133,7 @@ impl DownloadService {
         anyhow::ensure!(!self.closed.load(Ordering::Acquire), "下载服务已关闭");
         let task = self
             .db
-            .try_downloads()?
-            .into_iter()
-            .find(|task| task.id == id)
+            .download_by_id(id)?
             .ok_or_else(|| anyhow::anyhow!("任务已不存在"))?;
         anyhow::ensure!(task.status == DownloadStatus::Completed, "请先完成音频下载");
         let settings = self.settings.snapshot();
@@ -162,10 +160,14 @@ impl DownloadService {
     pub fn start_if_needed(&self) -> anyhow::Result<()> {
         let mut worker = self.worker.lock();
         anyhow::ensure!(!self.closed.load(Ordering::Acquire), "下载服务已关闭");
-        if !self.settings.read().download_enable || !self.db.has_pending_downloads()? {
+        if !self.settings.read().download_enable {
             return Ok(());
         }
-        if worker.as_ref().is_some_and(DownloadWorker::is_alive) {
+        if let Some(active) = worker.as_ref().filter(|w| w.is_alive()) {
+            active.wake();
+            return Ok(());
+        }
+        if !self.db.has_pending_downloads()? {
             return Ok(());
         }
         *worker = Some(DownloadWorker::spawn(

@@ -3,7 +3,7 @@ use crossbeam_channel::Receiver;
 use lx_music_core::{
     core::{
         db::Db,
-        models::Page,
+        models::{Page, LIST_DEFAULT, LIST_DOWNLOAD, LIST_LOVE, LIST_TEMP},
         runtime_settings::{RuntimeHints, RuntimeSettings},
         settings::{LightweightMode, Settings, SettingsFile},
     },
@@ -416,6 +416,344 @@ fn queue_tools_save_and_reorder_the_selected_occurrence() {
 
 fn key(app: &mut App, code: KeyCode) {
     app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+#[test]
+fn repeated_seeks_coalesce_and_a_stopped_playback_rejects_the_pending_target() {
+    with_app(|app, rx| {
+        app.state
+            .update_settings(|settings| settings.is_save_play_time = true);
+        app.state.db.try_set_kv("playback_session_v1", r#"{
+            "music":{"id":"song-000","name":"test","singer":"","album":"","source":"local","duration_ms":18000,"qualitys":[]},
+            "list_id":"default","temporary":false,"position_ms":5000,"playing":false
+        }"#).unwrap();
+        assert!(app.state.player.restore_session(false).unwrap());
+        let (_, generation) = app.state.player.current_request().unwrap();
+        key(app, KeyCode::Right);
+        key(app, KeyCode::Right);
+        key(app, KeyCode::Right);
+        assert_eq!(app.seek_target, Some((generation, 18000)));
+        key(app, KeyCode::Left);
+        assert_eq!(app.seek_target, Some((generation, 13000)));
+        app.state.player.stop();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut replies = Vec::new();
+        while app.seek_target.is_some() {
+            let msg = rx.recv_deadline(deadline).unwrap();
+            if let AsyncMsg::SeekDone { target, .. } = &msg {
+                replies.push(target.1);
+            }
+            app.on_async(msg);
+        }
+        assert_eq!(replies, [10000, 13000]);
+        assert!(!app.state.player.seek_generation(13000, generation));
+        assert_ne!(app.state.player.position_ms(), 13000);
+    });
+}
+
+#[test]
+fn builtin_playlists_reject_delete_and_rename_without_false_success() {
+    with_app(|app, _| {
+        app.playlist_focus_right = false;
+        let revision = app.state.db.revision();
+        for id in [LIST_DEFAULT, LIST_LOVE, LIST_TEMP, LIST_DOWNLOAD] {
+            app.playlist_idx = app
+                .playlists
+                .iter()
+                .position(|(pl, _)| pl.id == id)
+                .unwrap();
+            key(app, KeyCode::Delete);
+            assert_eq!(app.toast.as_ref().unwrap().0, "内置歌单不可删除");
+            key(app, KeyCode::Char('r'));
+            assert_eq!(app.input_mode, InputMode::Normal);
+            assert!(app.state.db.remove_list(id).is_err());
+        }
+        assert!(app.state.db.remove_list("missing").is_err());
+        assert_eq!(app.state.db.revision(), revision);
+    });
+}
+
+#[test]
+fn failed_board_switch_and_late_same_id_results_never_show_old_songs() {
+    with_app(|app, _| {
+        app.tab = Tab::Leaderboard;
+        app.boards = ["one", "two"]
+            .into_iter()
+            .map(|name| Board {
+                id: "same".into(),
+                name: name.into(),
+                source: Source::Local,
+            })
+            .collect();
+        app.board_songs = app.playlist_songs[..2].to_vec();
+        app.board_song_idx = 1;
+        key(app, KeyCode::Down);
+        assert!(app.board_songs.is_empty());
+        assert_eq!(app.board_song_idx, 0);
+        let old = app.board_gen.load(Ordering::Relaxed);
+        key(app, KeyCode::Up);
+        app.on_async(AsyncMsg::BoardSongsDone {
+            gen: old,
+            board_id: "same".into(),
+            result: Ok(app.playlist_songs[..1].to_vec()),
+        });
+        assert!(app.board_loading && app.board_songs.is_empty());
+        app.on_async(AsyncMsg::BoardSongsDone {
+            gen: app.board_gen.load(Ordering::Relaxed),
+            board_id: "same".into(),
+            result: Err(anyhow::anyhow!("offline")),
+        });
+        assert!(!app.board_loading && app.board_songs.is_empty());
+        assert!(app.toast.as_ref().unwrap().0.contains("offline"));
+    });
+}
+
+#[test]
+fn radio_paging_commits_only_on_success_and_category_switch_clears_stations() {
+    with_app(|app, _| {
+        app.tab = Tab::Radio;
+        app.radio.stations = vec![Default::default(), Default::default()];
+        app.radio.station_idx = 1;
+        app.radio.has_more = true;
+        let complete = |app: &mut App, result| {
+            app.on_radio_loaded(
+                app.radio_gen.load(Ordering::Relaxed),
+                app.radio.category(),
+                String::new(),
+                false,
+                vec![],
+                result,
+            )
+        };
+        key(app, KeyCode::PageDown);
+        assert_eq!(app.radio.page, 1);
+        complete(app, Err("offline".into()));
+        assert_eq!(
+            (
+                app.radio.page,
+                app.radio.station_idx,
+                app.radio.stations.len()
+            ),
+            (1, 1, 2)
+        );
+        key(app, KeyCode::PageDown);
+        complete(
+            app,
+            Ok(RadioPage {
+                stations: vec![Default::default()],
+                total: 51,
+                has_more: false,
+            }),
+        );
+        assert_eq!((app.radio.page, app.radio.station_idx), (2, 0));
+        key(app, KeyCode::Char('c'));
+        assert!(app.radio.stations.is_empty());
+        complete(app, Err("offline".into()));
+        assert!(app.radio.stations.is_empty() && !app.radio.has_more);
+        assert_eq!(app.radio.total, 0);
+    });
+}
+
+#[test]
+fn download_progress_survives_inflight_reads_and_does_not_revive_paused_rows() {
+    with_app(|app, rx| {
+        let db = app.state.db.clone();
+        let task = DownloadTask {
+            id: "job".into(),
+            music: app.playlist_songs[0].clone(),
+            status: DownloadStatus::Run,
+            status_text: "下载中".into(),
+            downloaded: 0,
+            total: 100,
+            quality: Quality::Wav,
+            save_path: "test.wav".into(),
+        };
+        db.save_download(&task).unwrap();
+        app.on_async(AsyncMsg::DownloadsChanged);
+        assert!(!app.download_loading);
+        app.switch_tab(Tab::Downloads);
+        let loaded = loop {
+            let message = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if matches!(message, AsyncMsg::DownloadsLoaded { .. }) {
+                break message;
+            }
+            app.on_async(message);
+        };
+        let progress = |downloaded| AsyncMsg::DownloadProgress {
+            id: "job".into(),
+            downloaded,
+            total: 100,
+        };
+        db.try_set_download_progress("job", 75, 100).unwrap();
+        app.on_async(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        app.on_async(loaded);
+        assert_eq!(app.downloads[0].downloaded, 75);
+        app.on_async(progress(80));
+        assert_eq!(app.downloads[0].downloaded, 80);
+        assert!(!app.download_loading);
+        db.set_download_status("job", DownloadStatus::Pause, "暂停")
+            .unwrap();
+        app.on_async(AsyncMsg::DownloadsChanged);
+        while app.download_loading {
+            app.on_async(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        app.on_async(progress(99));
+        assert_eq!(app.downloads[0].status, DownloadStatus::Pause);
+        assert_eq!(app.downloads[0].downloaded, 75);
+        app.switch_tab(Tab::Lyrics);
+        assert!(app.download_progress.is_none());
+    });
+}
+
+#[test]
+fn song_viewport_tracks_selection_and_invalidates_favorites_on_mutation() {
+    with_app(|app, _| {
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        app.playlist_song_idx = app.playlist_songs.len() - 1;
+        app.playlist_songs.last_mut().unwrap().name = "last-visible".into();
+        let mut render = |app: &App| {
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol.as_str())
+                .collect::<String>()
+        };
+        let last = app.playlist_songs.last().unwrap();
+        let screen = render(app);
+        assert!(screen.contains("last-visible"));
+        assert!(!app.favorite_cache.borrow().favorites.contains(&last.id));
+        assert!(app.favorite_cache.borrow().ids.len() < 32);
+        app.state.db.toggle_favorite(last, false).unwrap();
+        render(app);
+        assert!(app.favorite_cache.borrow().favorites.contains(&last.id));
+        app.playlist_song_idx = 0;
+        assert!(!render(app).contains("last-visible"));
+    });
+}
+
+fn offline_songlist() -> OnlineSongList {
+    OnlineSongList {
+        id: "same-id".into(),
+        name: "offline".into(),
+        author: String::new(),
+        desc: String::new(),
+        img: String::new(),
+        source: Source::Local,
+        play_count: String::new(),
+        total: 201,
+    }
+}
+
+fn songlist_result(app: &mut App, result: anyhow::Result<MusicPage>) {
+    app.on_async(AsyncMsg::SongListDetailDone {
+        gen: app.songlist_gen.load(Ordering::Relaxed),
+        result,
+    });
+}
+
+#[test]
+fn closing_and_reopening_the_same_songlist_discards_late_results() {
+    with_app(|app, _| {
+        app.tab = Tab::SongList;
+        app.songlists.push(offline_songlist());
+        let grid_gen = app.songlist_gen.load(Ordering::Relaxed);
+        key(app, KeyCode::Enter);
+        let first = app.songlist_gen.load(Ordering::Relaxed);
+        assert!(app.songlist_loading);
+        key(app, KeyCode::Esc);
+        assert!(app.active_songlist.is_none());
+        assert!(!app.songlist_loading);
+        let now = Instant::now();
+        assert_eq!(app.next_redraw(now, now), None);
+        key(app, KeyCode::Enter);
+        app.on_async(AsyncMsg::SongListsDone {
+            gen: grid_gen,
+            result: Ok(Vec::new()),
+        });
+        app.on_async(AsyncMsg::SongListDetailDone {
+            gen: first,
+            result: Err(anyhow::anyhow!("stale")),
+        });
+        assert!(app.songlist_loading && app.toast.is_none());
+        assert_eq!(app.songlists.len(), 1);
+        songlist_result(
+            app,
+            Ok(MusicPage {
+                songs: app.playlist_songs[..2].to_vec(),
+                has_more: true,
+            }),
+        );
+        key(app, KeyCode::Backspace);
+        assert!(app.songlist_detail_songs.is_empty());
+        assert_eq!(app.next_redraw(now, now), None);
+        key(app, KeyCode::Char('1'));
+        app.search_is_songlist = true;
+        app.search_songlists.push(offline_songlist());
+        key(app, KeyCode::Enter);
+        assert_eq!(app.tab, Tab::SongList);
+        key(app, KeyCode::Esc);
+        assert_eq!(app.tab, Tab::Search);
+        assert!(!app.songlist_loading);
+    });
+}
+
+#[test]
+fn songlist_pagination_retries_and_keeps_the_last_good_selection() {
+    with_app(|app, _| {
+        app.tab = Tab::SongList;
+        app.open_songlist_detail(offline_songlist());
+        let first_songs = app.playlist_songs[..2].to_vec();
+        let first_page = || MusicPage {
+            songs: first_songs.clone(),
+            has_more: true,
+        };
+        songlist_result(app, Ok(first_page()));
+        key(app, KeyCode::Down);
+        key(app, KeyCode::PageDown);
+        let requested = app.songlist_gen.load(Ordering::Relaxed);
+        key(app, KeyCode::Char(']'));
+        key(app, KeyCode::Enter);
+        assert_eq!(app.songlist_gen.load(Ordering::Relaxed), requested);
+        assert!(app.state.player.queue().is_empty());
+        assert_eq!(app.songlist_requested_page, 2);
+        songlist_result(app, Err(anyhow::anyhow!("offline")));
+        assert_eq!((app.songlist_page, app.songlist_detail_idx), (1, 1));
+        assert!(!app.songlist_loading && app.songlist_has_more);
+        key(app, KeyCode::Char('r'));
+        assert_eq!(app.songlist_requested_page, 2);
+        assert!(app.songlist_loading);
+        songlist_result(
+            app,
+            Ok(MusicPage {
+                songs: app.playlist_songs[2..4].to_vec(),
+                has_more: true,
+            }),
+        );
+        assert_eq!((app.songlist_page, app.songlist_detail_idx), (2, 0));
+        assert_eq!(app.songlist_detail_songs[0].id, "song-002");
+        key(app, KeyCode::Char(']'));
+        songlist_result(app, Ok(MusicPage::default()));
+        assert_eq!(app.songlist_page, 2);
+        assert!(!app.songlist_has_more);
+        assert_eq!(app.songlist_detail_songs[0].id, "song-002");
+        key(app, KeyCode::PageDown);
+        assert!(!app.songlist_loading);
+        key(app, KeyCode::PageUp);
+        assert_eq!(app.songlist_requested_page, 1);
+        songlist_result(app, Ok(first_page()));
+        assert_eq!(app.songlist_page, 1);
+        key(app, KeyCode::Char('['));
+        assert!(!app.songlist_loading);
+        key(app, KeyCode::Char(']'));
+        key(app, KeyCode::Char('1'));
+        assert!(!app.songlist_loading);
+        key(app, KeyCode::Char('4'));
+        assert_eq!(app.songlist_detail_songs[0].id, "song-000");
+        assert!(!app.songlist_loading);
+    });
 }
 
 fn search(app: &mut App, query: &str) {

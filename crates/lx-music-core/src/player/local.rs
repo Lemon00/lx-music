@@ -1,12 +1,33 @@
 //! Local metadata import.
 use crate::core::models::MusicInfo;
+use sha2::{Digest, Sha256};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+
+fn local_content_fingerprint(path: &Path) -> anyhow::Result<String> {
+    const SAMPLE: u64 = 16 * 1024;
+    let mut file = std::fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    let mut hasher = Sha256::new();
+    hasher.update(length.to_le_bytes());
+    if length <= SAMPLE * 3 {
+        let mut bytes = vec![0; length as usize];
+        file.read_exact(&mut bytes)?;
+        hasher.update(bytes);
+    } else {
+        let mut buffer = [0; SAMPLE as usize];
+        for offset in [0, (length - SAMPLE) / 2, length - SAMPLE] {
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut buffer)?;
+            hasher.update(buffer);
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
 
 pub fn import_local_file(path: &Path) -> anyhow::Result<MusicInfo> {
     use lofty::file::AudioFile;
     use lofty::prelude::{Accessor, TaggedFileExt};
-    use sha2::{Digest, Sha256};
-
     let canonical = path.canonicalize()?;
     let path = canonical.as_path();
     let path_text = path
@@ -38,17 +59,17 @@ pub fn import_local_file(path: &Path) -> anyhow::Result<MusicInfo> {
         let duration_ms = tagged.properties().duration().as_millis() as u64;
         (name, singer, album, duration_ms)
     };
-    let mut hasher = Sha256::new();
-    hasher.update(path_text.as_bytes());
-    let id = format!("local_{}", hex::encode(hasher.finalize()));
-    Ok(MusicInfo::local(
-        id,
+    let fingerprint = local_content_fingerprint(path)?;
+    let mut music = MusicInfo::local(
+        MusicInfo::local_import_id(path_text, &fingerprint),
         name,
         singer,
         album,
         path_text.into(),
         duration_ms,
-    ))
+    );
+    music.meta = Some(serde_json::json!({"lxLocalFingerprint": fingerprint}));
+    Ok(music)
 }
 
 pub fn import_local_dir(dir: &Path) -> Vec<MusicInfo> {
@@ -108,5 +129,19 @@ mod tests {
         assert_eq!(first.id, second.id);
         assert_eq!(first.file_path, second.file_path);
         assert!(Path::new(first.file_path.as_ref().unwrap()).is_absolute());
+    }
+
+    #[test]
+    fn different_file_contents_have_different_identities() {
+        let fixture = TestDb::new();
+        let path = fixture.dir.join("track.wav");
+        let first = crate::test_support::wav();
+        let mut second = first.clone();
+        *second.last_mut().unwrap() = 1;
+        std::fs::write(&path, &first).unwrap();
+        let first_info = import_local_file(&path).unwrap();
+        std::fs::write(&path, &second).unwrap();
+        let second_info = import_local_file(&path).unwrap();
+        assert_ne!(first_info.id, second_info.id);
     }
 }

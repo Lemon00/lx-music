@@ -3,7 +3,31 @@ use crate::core::{db::backup::DatabaseBackup, storage};
 use crate::radio::store::RadioStore;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+
+const MAX_BACKUP_BYTES: u64 = 256 * 1024 * 1024;
+const BACKUP_TOO_LARGE: &str = "备份超过 256 MiB 限制";
+
+struct BackupWriter<'a> {
+    file: &'a mut std::fs::File,
+    remaining: u64,
+}
+
+impl Write for BackupWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(std::io::Error::other(BACKUP_TOO_LARGE));
+        }
+        let written = self.file.write(bytes)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Backup {
@@ -60,6 +84,124 @@ pub(super) fn recover_pending_restore(db: &Db, file: &SettingsFile) -> anyhow::R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::models::LIST_DEFAULT;
+
+    #[test]
+    fn oversized_settings_are_rejected_before_preview_or_snapshot() {
+        let fixture = crate::test_support::TestDb::new();
+        let state = super::super::tests::app(&fixture);
+        let mut backup = state.capture_backup().unwrap();
+        backup.settings.font = "x".repeat(storage::MAX_JSON_BYTES);
+        let path = fixture.dir.join("oversized-settings.json");
+        std::fs::write(&path, serde_json::to_vec(&backup).unwrap()).unwrap();
+        assert!(path.metadata().unwrap().len() < MAX_BACKUP_BYTES);
+        assert!(Backup::read(&path).is_err());
+        assert!(state.restore_backup(&backup).is_err());
+        assert!(!state.backup_directory().exists());
+        assert!(backup.write(&fixture.dir.join("snapshot.json")).is_err());
+        state.player.shutdown();
+    }
+
+    #[test]
+    fn large_library_can_export_restore_and_snapshot_before_restore() {
+        let fixture = crate::test_support::TestDb::new();
+        let state = super::super::tests::app(&fixture);
+        let empty = state.capture_backup().unwrap();
+        let songs = (0..17)
+            .map(|index| MusicInfo {
+                id: format!("large-{index}"),
+                meta: Some(serde_json::json!({"data": "x".repeat(1024 * 1024)})),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        state.db.add_musics(LIST_DEFAULT, &songs, false).unwrap();
+        drop(songs);
+        let path = state.export_backup().unwrap();
+        assert!(path.metadata().unwrap().len() > storage::MAX_JSON_BYTES as u64);
+        let snapshot = state.restore_backup(&empty).unwrap();
+        assert!(state.db.list_musics(LIST_DEFAULT).unwrap().is_empty());
+        assert_eq!(
+            Backup::read(&snapshot).unwrap().database.lists[0]
+                .list
+                .len(),
+            17
+        );
+        state.restore_backup(&Backup::read(&path).unwrap()).unwrap();
+        let restored = state.db.list_musics(LIST_DEFAULT).unwrap();
+        assert_eq!(restored.len(), 17);
+        assert_eq!(
+            restored[16].meta.as_ref().unwrap()["data"]
+                .as_str()
+                .unwrap()
+                .len(),
+            1024 * 1024
+        );
+        state.player.shutdown();
+    }
+
+    #[test]
+    fn backup_limits_and_truncation_never_publish_partial_output() {
+        let fixture = crate::test_support::TestDb::new();
+        let path = fixture.dir.join("backup.json");
+        std::fs::write(&path, b"{\"version\": 1").unwrap();
+        assert!(Backup::read(&path).is_err());
+        let result = storage::atomic_write_with(&path, |file| {
+            let mut writer = BackupWriter { file, remaining: 1 };
+            writer.write_all(b"{")?;
+            writer.write_all(b"}")?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"version\": 1");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_BACKUP_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            Backup::read(&path).unwrap_err().to_string(),
+            BACKUP_TOO_LARGE
+        );
+    }
+
+    #[test]
+    fn restore_clears_playback_and_prevents_old_session_from_resuming() {
+        let fixture = crate::test_support::TestDb::new();
+        let state = super::super::tests::app(&fixture);
+        state.update_settings(|settings| settings.is_save_play_time = true);
+        let backup = state.capture_backup().unwrap();
+        let song = MusicInfo {
+            id: "old".into(),
+            ..Default::default()
+        };
+        state
+            .player
+            .play_list("old-list", Arc::from([song.clone()]), 0);
+        state.player.enqueue_later(song, false).unwrap();
+        state.player.adjust_lyric_offset("old", Some(600)).unwrap();
+        state.player.set_stop_after_current(true);
+        let events = state.player.subscribe();
+        state.restore_backup(&backup).unwrap();
+        let queue = state.player.queue_snapshot();
+        assert!(queue.songs.is_empty() && queue.later.is_empty() && !queue.temporary);
+        assert_eq!(state.player.queue_list_id(), LIST_DEFAULT);
+        assert_eq!(state.player.lyric_offset_ms(), 0);
+        assert!(state.player.current().is_none());
+        assert!(!state.player.stop_after_current());
+        assert!(events.try_iter().any(
+            |event| matches!(event, crate::player::PlayerEvent::TrackChange(id) if id.is_empty())
+        ));
+        assert!(state
+            .db
+            .read_kv(crate::core::db::backup::PLAYBACK_SESSION_KEY)
+            .unwrap()
+            .is_none());
+        state.player.shutdown();
+        drop(state);
+        let restarted = super::super::tests::app(&fixture);
+        assert!(restarted.settings.read().is_save_play_time);
+        assert!(!restarted.player.restore_session(false).unwrap());
+        restarted.player.shutdown();
+    }
 
     #[test]
     fn restore_keeps_the_previous_disk_settings_as_recovery_copy() {
@@ -255,7 +397,18 @@ mod tests {
             let blocked = fixture.dir.join("radio/user.bin.bak");
             std::fs::remove_file(&blocked).unwrap();
             std::fs::create_dir(blocked).unwrap();
+            state
+                .player
+                .enqueue_later(
+                    MusicInfo {
+                        id: "pending".into(),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
             assert!(state.restore_backup(&backup).is_err());
+            assert_eq!(state.player.later_queue()[0].id, "pending");
             assert_eq!(
                 serde_json::to_value(state.db.export_data_backup().unwrap()).unwrap(),
                 serde_json::to_value(&before.database).unwrap()
@@ -492,8 +645,11 @@ mod tests {
 
 impl Backup {
     pub fn read(path: &Path) -> anyhow::Result<Self> {
-        let raw = storage::read_optional(path)?.ok_or_else(|| anyhow::anyhow!("备份文件不存在"))?;
-        let backup: Self = serde_json::from_slice(&raw)?;
+        let file = std::fs::File::open(path)?;
+        anyhow::ensure!(file.metadata()?.len() <= MAX_BACKUP_BYTES, BACKUP_TOO_LARGE);
+        let mut reader = BufReader::new(file.take(MAX_BACKUP_BYTES + 1));
+        let backup: Self = serde_json::from_reader(&mut reader)?;
+        anyhow::ensure!(reader.get_ref().limit() > 0, BACKUP_TOO_LARGE);
         backup.validate()?;
         Ok(backup)
     }
@@ -508,7 +664,8 @@ impl Backup {
             "不支持的备份格式或版本"
         );
         self.database.validate()?;
-        self.settings.validate()?;
+        // Settings still have to fit their own file, including on journal recovery.
+        self.settings.export_json()?;
         RadioStore::validate_user_backup(&self.radio_bytes()?)?;
         Ok(())
     }
@@ -523,12 +680,15 @@ impl Backup {
 
     pub fn write(&self, path: &Path) -> anyhow::Result<()> {
         self.validate()?;
-        let raw = serde_json::to_vec_pretty(self)?;
-        anyhow::ensure!(
-            raw.len() <= storage::MAX_JSON_BYTES,
-            "备份超过 16 MiB 限制，尚未写入"
-        );
-        storage::atomic_write(path, &raw)
+        storage::atomic_write_with(path, |file| {
+            let mut writer = BufWriter::new(BackupWriter {
+                file,
+                remaining: MAX_BACKUP_BYTES,
+            });
+            serde_json::to_writer(&mut writer, self)?;
+            writer.flush()?;
+            Ok(())
+        })
     }
 }
 
@@ -543,16 +703,23 @@ impl AppState {
 
     fn capture_backup(&self) -> anyhow::Result<Backup> {
         self.player.flush_listening_history();
-        let backup = Backup {
+        let backup = self.assemble_backup(
+            self.db.export_data_backup()?,
+            &self.radio.store()?.export_user_backup()?,
+        );
+        backup.validate()?;
+        Ok(backup)
+    }
+
+    fn assemble_backup(&self, database: DatabaseBackup, radio: &[u8]) -> Backup {
+        Backup {
             format: "lx-music-user-backup".into(),
             version: 1,
             created_ms: crate::core::models::now_ms(),
-            database: self.db.export_data_backup()?,
+            database,
             settings: self.settings_snapshot(),
-            radio: STANDARD.encode(self.radio.store()?.export_user_backup()?),
-        };
-        backup.validate()?;
-        Ok(backup)
+            radio: STANDARD.encode(radio),
+        }
     }
 
     pub fn export_backup(&self) -> anyhow::Result<PathBuf> {
@@ -572,13 +739,11 @@ impl AppState {
         let _operation = self.backup_lock.lock();
         let _lyrics = self.manual_lyric_lock.lock();
         backup.validate()?;
-        let previous = self.capture_backup()?;
         let before = self.backup_directory().join(format!(
             "before-restore-{}-{}.json",
-            previous.created_ms,
+            crate::core::models::now_ms(),
             uuid::Uuid::new_v4()
         ));
-        previous.write(&before)?;
         let radio = backup.radio_bytes()?;
         let mut settings = backup.settings.clone();
         settings.normalize();
@@ -596,20 +761,42 @@ impl AppState {
             operation: operation.clone(),
             before: before.file_name().unwrap().to_str().unwrap().to_owned(),
         };
-        storage::atomic_write(&journal_path, &serde_json::to_vec(&journal)?)?;
-        self.player.stop();
-        self.player.flush_listening_history();
+        let store = self.radio.store()?;
         self.radio.cancel_sync();
-        let result = self
-            .db
-            .restore_data_backup_marked(&backup.database, Some(&operation), || {
-                self.radio.store()?.restore_user_backup(&radio)?;
-                writer.save(&settings)?;
-                Ok(())
-            });
-        if let Err(error) = result {
-            let rollback_radio = self.radio.restore_user_backup(&previous.radio_bytes()?);
-            let rollback_settings = writer.save(&previous.settings);
+        self.player.restore_library(|| {
+            // Player has flushed history and session writes. Keep radio edits and
+            // SQLite writers out until the restore (or its rollback) is durable.
+            let mut user = store.lock_user_backup();
+            let previous_radio = user.export()?;
+            let mut previous_settings = None;
+            let mut external_started = false;
+            let result = self.db.restore_data_backup_marked(
+                &backup.database,
+                Some(&operation),
+                |database| {
+                    let previous = self.assemble_backup(database, &previous_radio);
+                    previous.write(&before)?;
+                    storage::atomic_write(&journal_path, &serde_json::to_vec(&journal)?)?;
+                    previous_settings = Some(previous.settings);
+                    Ok(())
+                },
+                || {
+                    external_started = true;
+                    user.restore(&radio)?;
+                    writer.save(&settings)?;
+                    Ok(())
+                },
+            );
+            let Err(error) = result else { return Ok(()) };
+            let Some(previous_settings) = previous_settings else {
+                return Err(error);
+            };
+            if !external_started {
+                remove_journal(&journal_path)?;
+                return Err(error);
+            }
+            let rollback_radio = user.restore(&previous_radio);
+            let rollback_settings = writer.save(&previous_settings);
             if rollback_radio.is_ok() && rollback_settings.is_ok() {
                 remove_journal(&journal_path)?;
             }
@@ -625,12 +812,14 @@ impl AppState {
                     .unwrap_or_else(|| "完成".into()),
                 before.display()
             );
-        }
+        })?;
         let cleanup = remove_journal(&journal_path);
         drop(writer);
+        *self.last_play_req.lock() = None;
         // The transaction already saved these settings. A second save would replace
         // the recovery copy with the newly restored configuration.
         self.install_settings(settings, serial);
+        self.db.bump();
         self.radio.notify_user_restored();
         cleanup.map_err(|error| {
             anyhow::anyhow!("数据已恢复，但清理恢复日志失败，请重启应用: {error}")

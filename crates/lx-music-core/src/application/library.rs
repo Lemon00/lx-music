@@ -21,6 +21,14 @@ impl LibraryService {
         self.db.add_musics(list, musics, to_top)
     }
 
+    pub(super) fn import_tracks(&self, list: &str, tracks: &mut [MusicInfo]) -> anyhow::Result<()> {
+        let to_top = self.settings.read().list_add_location == "top";
+        for (index, id) in self.db.add_musics_resolving_ids(list, tracks, to_top)? {
+            tracks[index].id = id;
+        }
+        Ok(())
+    }
+
     pub fn toggle_favorite(&self, music: &MusicInfo) -> anyhow::Result<bool> {
         let to_top = self.settings.read().list_add_location == "top";
         self.db.toggle_favorite(music, to_top)

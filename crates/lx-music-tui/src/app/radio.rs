@@ -21,6 +21,7 @@ pub struct RadioState {
     pub group_filter: String,
     pub online: bool,
     pub page: u32,
+    requested_page: u32,
     pub has_more: bool,
     pub total: usize,
     pub loading: bool,
@@ -45,6 +46,7 @@ impl Default for RadioState {
             group_filter: String::new(),
             online: false,
             page: 1,
+            requested_page: 1,
             has_more: false,
             total: 0,
             loading: false,
@@ -70,6 +72,10 @@ impl RadioState {
 
 impl App {
     pub fn refresh_radio(&mut self) {
+        self.load_radio_page(self.radio.page, false);
+    }
+
+    fn load_radio_page(&mut self, page: u32, paging: bool) {
         let gen = self
             .radio_gen
             .fetch_add(1, Ordering::Relaxed)
@@ -79,7 +85,13 @@ impl App {
         let query = self.radio.query.clone();
         let group_filter = self.radio.group_filter.clone();
         let preferred_group = self.radio.active_group();
-        let page = self.radio.page.max(1);
+        let page = page.max(1);
+        self.radio.requested_page = page;
+        if !paging {
+            self.radio.stations.clear();
+            self.radio.total = 0;
+            self.radio.has_more = false;
+        }
         self.radio.loading = true;
         self.radio.syncing = self.state.radio.sync_progress().active;
         self.radio.last_revision = self.state.radio.revision();
@@ -175,11 +187,21 @@ impl App {
         groups: Vec<RadioGroupSummary>,
         result: Result<RadioPage, String>,
     ) {
-        if gen != self.radio_gen.load(Ordering::Relaxed) {
+        if gen != self.radio_gen.load(Ordering::Relaxed)
+            || cat != self.radio.category()
+            || online != self.radio.online
+        {
             return;
         }
         self.radio.loading = false;
         self.radio.syncing = self.state.radio.sync_progress().active;
+        let page = match result {
+            Ok(page) => page,
+            Err(err) => {
+                self.show_toast(format!("加载电台失败: {err}"));
+                return;
+            }
+        };
         if cat == self.radio.category() && !online {
             self.radio.groups = groups;
             self.radio.group_idx = self
@@ -192,18 +214,17 @@ impl App {
                 self.radio.focus_right = true;
             }
         }
-        match result {
-            Ok(page) => {
-                self.radio.total = page.total;
-                self.radio.has_more = page.has_more;
-                self.radio.stations = page.stations;
-                self.radio.station_idx = self
-                    .radio
-                    .station_idx
-                    .min(self.radio.stations.len().saturating_sub(1));
-            }
-            Err(err) => self.show_toast(format!("加载电台失败: {err}")),
+        if self.radio.page != self.radio.requested_page {
+            self.radio.page = self.radio.requested_page;
+            self.radio.station_idx = 0;
         }
+        self.radio.total = page.total;
+        self.radio.has_more = page.has_more;
+        self.radio.stations = page.stations;
+        self.radio.station_idx = self
+            .radio
+            .station_idx
+            .min(self.radio.stations.len().saturating_sub(1));
     }
 
     pub fn handle_radio_key(&mut self, key: KeyEvent) {
@@ -255,14 +276,10 @@ impl App {
             KeyCode::Char(']') | KeyCode::PageDown
                 if !self.radio.loading && self.radio.has_more =>
             {
-                self.radio.page += 1;
-                self.radio.station_idx = 0;
-                self.refresh_radio();
+                self.load_radio_page(self.radio.page.saturating_add(1), true);
             }
             KeyCode::Char('[') | KeyCode::PageUp if !self.radio.loading && self.radio.page > 1 => {
-                self.radio.page -= 1;
-                self.radio.station_idx = 0;
-                self.refresh_radio();
+                self.load_radio_page(self.radio.page - 1, true);
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 if !has_rail || self.radio.focus_right {

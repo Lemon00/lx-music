@@ -70,6 +70,16 @@ fn settle() {
     main_loop.run();
 }
 
+fn wait_until(mut check: impl FnMut() -> bool, message: &str) {
+    for _ in 0..20 {
+        if check() {
+            return;
+        }
+        settle();
+    }
+    panic!("{message}");
+}
+
 fn press_on(window: &gtk::ApplicationWindow, target: &impl IsA<gtk::Widget>) {
     // Resizing can queue a compact-header allocation after the ordinary settle.
     // Only synthesize a click once the target actually occupies the hit location.
@@ -144,6 +154,9 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
     let entry = find_widget::<gtk::Entry>(&fixture.window, "lx-search-field").unwrap();
     let popover = find_widget::<gtk::Popover>(&entry, "lx-suggest-pop").unwrap();
     let text = entry.delegate().and_downcast::<gtk::Text>().unwrap();
+    // The OS may activate another window during this test. GTK still records
+    // which child owns focus, but has_focus() also requires an active toplevel.
+    let entry_owns_focus = || text.is_focus() && (!fixture.window.is_active() || text.has_focus());
     let keys = controllers::<gtk::EventControllerKey>(&entry)
         .into_iter()
         .next()
@@ -170,7 +183,7 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
     settle();
     assert!(popover.is_visible());
     assert!(
-        text.has_focus(),
+        entry_owns_focus(),
         "suggestions must not steal entry focus: active={}, root focus={:?}, text is_focus={}",
         fixture.window.is_active(),
         gtk::prelude::RootExt::focus(&fixture.window),
@@ -186,7 +199,7 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
     ));
     settle();
     assert!(!popover.is_visible());
-    assert!(text.has_focus());
+    assert!(entry_owns_focus());
 
     entry.set_text("");
     entry.set_text("晴");
@@ -220,7 +233,7 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
         !popover.is_visible(),
         "pending history must stop during preedit"
     );
-    assert!(text.has_focus());
+    assert!(entry_owns_focus());
     assert!(entry.text().is_empty());
     text.emit_by_name::<()>("preedit-changed", &[&""]);
     let im_context = controllers::<gtk::EventControllerKey>(&text)
@@ -231,7 +244,7 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
     settle();
     assert_eq!(entry.text(), "晴天");
     assert!(popover.is_visible());
-    assert!(text.has_focus());
+    assert!(entry_owns_focus());
 
     entry.set_text("晴");
     entry.emit_activate();
@@ -257,7 +270,7 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
     entry.set_text("天");
     settle();
     assert!(popover.is_visible());
-    assert!(text.has_focus());
+    assert!(entry_owns_focus());
     let suggestion = find_widget::<gtk::Button>(&popover, "lx-suggest-row").unwrap();
     assert!(suggestion.grab_focus());
     suggestion.emit_clicked();
@@ -266,7 +279,7 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
     assert_eq!(state.navigation.search_text.lock().as_str(), "晴天");
     assert_eq!(entry.text(), "晴天");
     assert!(!popover.is_visible());
-    if !text.has_focus() {
+    if !entry_owns_focus() {
         failures.push("activating a keyboard-focused suggestion must restore entry focus");
     }
 
@@ -275,6 +288,44 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
     assert_detail_updates_after_lyric_edits(&fixture.window, &state);
     assert_player_modes(&fixture.window, &state);
     assert_command_palette_lifecycle(&fixture.window, &state);
+    assert_download_progress(&fixture.window, &state);
+}
+
+fn assert_download_progress(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
+    use lx_music_gtk::core::models::{DownloadStatus, DownloadTask, MusicInfo, Quality};
+    let task = DownloadTask {
+        id: "test-progress".into(),
+        music: MusicInfo {
+            id: "song".into(),
+            name: "进度测试".into(),
+            ..Default::default()
+        },
+        status: DownloadStatus::Run,
+        status_text: "下载中".into(),
+        downloaded: 0,
+        total: 100,
+        quality: Quality::Wav,
+        save_path: "test.wav".into(),
+    };
+    state.db.save_download(&task).unwrap();
+    state.goto_page(Page::Download);
+    let bar = || find_widget::<gtk::ProgressBar>(window, "lx-download-progress");
+    wait_until(|| bar().is_some(), "download row didn't bind");
+    let original = bar().unwrap();
+    assert_eq!(original.fraction(), 0.0);
+    for bytes in [25, 50, 75] {
+        state
+            .db
+            .try_set_download_progress(&task.id, bytes, 100)
+            .unwrap();
+    }
+    wait_until(
+        || original.fraction() == 0.75,
+        "progress did not reach the bound row",
+    );
+    assert_eq!(bar().unwrap(), original);
+    state.db.remove_download(&task.id).unwrap();
+    wait_until(|| bar().is_none(), "removed download is still bound");
 }
 
 fn assert_song_columns(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
@@ -572,17 +623,16 @@ fn assert_player_modes(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
     settle();
 
     window.maximize();
-    settle();
-    assert!(window.is_maximized());
+    wait_until(|| window.is_maximized(), "window did not become maximized");
     mini.emit_clicked();
-    settle();
-    assert!(!window.is_maximized());
-    assert!(window.width() <= 640 && window.height() <= 220);
+    wait_until(
+        || !window.is_maximized() && window.width() <= 640 && window.height() <= 220,
+        "mini player did not leave maximized mode",
+    );
     mini.emit_clicked();
-    settle();
-    assert!(
-        window.is_maximized(),
-        "leaving mini must restore maximization"
+    wait_until(
+        || window.is_maximized(),
+        "leaving mini did not restore maximization",
     );
     window.unmaximize();
     settle();

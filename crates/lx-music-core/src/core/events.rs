@@ -56,10 +56,15 @@ impl<E: Clone> EventBus<E> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataEvent {
     LibraryChanged,
     DownloadsChanged,
+    DownloadProgress {
+        id: String,
+        downloaded: u64,
+        total: u64,
+    },
 }
 
 #[cfg(test)]

@@ -27,7 +27,7 @@ jobs:
       - name: Install desktop build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libasound2-dev libgtk-4-dev libxdo-dev xvfb
+          sudo apt-get install -y build-essential pkg-config libasound2-dev libgtk-4-dev libxdo-dev xvfb openbox
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Check workspace with Clippy
@@ -36,7 +36,15 @@ jobs:
         env:
           GSK_RENDERER: cairo
           GTK_MEDIA: none
-        run: xvfb-run -a cargo test --locked --workspace --all-targets
+          GTK_A11Y: none
+        run: |
+          xvfb-run -a bash -euc '
+            openbox --sm-disable &
+            openbox_pid=$!
+            trap "kill $openbox_pid 2>/dev/null || true" EXIT
+            sleep 1
+            cargo test --locked --workspace --all-targets
+          '
       - name: Test migration, JS bridge and packaging fixtures
         run: |
           python3 scripts/test-db-migration.py

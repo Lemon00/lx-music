@@ -1,8 +1,8 @@
 //! One resumable track, saved on commands. No timer, resident worker or queue history.
 use super::*;
+use crate::core::db::backup::PLAYBACK_SESSION_KEY as KEY;
 use serde::{Deserialize, Serialize};
 
-const KEY: &str = "playback_session_v1";
 const MAX_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -89,6 +89,39 @@ impl SessionWriter {
 }
 
 impl Player {
+    pub(crate) fn restore_library(
+        &self,
+        restore: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let _control = self.control.lock();
+        anyhow::ensure!(!self.closed.load(Ordering::Acquire), "播放器已关闭");
+        self.stop_locked();
+        self.history_writer.flush();
+        let _write = self.session_writer.write_lock.lock();
+        restore()?;
+        self.session_writer.pending.lock().value = None;
+        *self.current.lock() = None;
+        *self.queue.lock() = Arc::from([]);
+        *self.queue_index.lock() = 0;
+        *self.queue_list_id.lock() = LIST_DEFAULT.into();
+        self.later.lock().clear();
+        self.temporary.store(false, Ordering::Relaxed);
+        self.played.lock().clear();
+        self.meta_cache.lock().clear();
+        self.consecutive_errors.store(0, Ordering::Relaxed);
+        *self.active_radio.lock() = None;
+        *self.radio_context.lock() = Arc::from([]);
+        *self.radio_index.lock() = 0;
+        *self.radio_live_title.lock() = None;
+        *self.radio_routes.lock() = Default::default();
+        self.lyric_request.fetch_add(1, Ordering::Relaxed);
+        self.lyric_offset.store(0, Ordering::Relaxed);
+        self.store_lyric(LyricInfo::default());
+        self.emit_track_change();
+        self.emit(PlayerEvent::QueueChange);
+        Ok(())
+    }
+
     /// Caller holds `control`; snapshot and command ordering are consistent.
     pub(super) fn save_session_locked(&self) {
         if !self.settings.read().is_save_play_time {

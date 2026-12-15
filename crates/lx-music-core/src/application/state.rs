@@ -231,9 +231,9 @@ impl AppState {
             raw.len() <= crate::core::storage::MAX_JSON_BYTES,
             "歌单文件过大"
         );
-        let report = M3uExchangePlugin.import_playlist(&raw, src.parent())?;
+        let mut report = M3uExchangePlugin.import_playlist(&raw, src.parent())?;
         if !report.tracks.is_empty() {
-            self.library.add_many(list_id, &report.tracks)?;
+            self.library.import_tracks(list_id, &mut report.tracks)?;
         }
         Ok(report)
     }
@@ -622,6 +622,55 @@ mod tests {
             Player::with_resources(fixture.db(), settings.clone(), Arc::new(OfflineResources))
                 .unwrap();
         AppState::from_components(fixture.db(), settings, sources, player, file)
+    }
+
+    #[test]
+    fn m3u_reimport_uses_relinked_identity_until_content_changes() {
+        use crate::core::models::{LIST_DEFAULT, LIST_LOVE};
+        use crate::plugin::metadata::ManualLyricProvider;
+        let fixture = crate::test_support::TestDb::new();
+        let state = app(&fixture);
+        let moved = fixture.dir.join("moved");
+        std::fs::create_dir(&moved).unwrap();
+        let original = fixture.dir.join("song.wav");
+        let path = moved.join("song.wav");
+        let playlist = moved.join("list.m3u");
+        let mut audio = crate::test_support::wav();
+        std::fs::write(&original, &audio).unwrap();
+        std::fs::write(&playlist, "song.wav\n").unwrap();
+        let song = crate::player::import_local_file(&original).unwrap();
+        let id = song.id.clone();
+        state.db.toggle_favorite(&song, false).unwrap();
+        state.db.add_musics(LIST_DEFAULT, &[song], false).unwrap();
+        let lyric = fixture.dir.join("song.lrc");
+        std::fs::write(&lyric, "[00:01]original").unwrap();
+        state.bind_manual_lyric_file(&id, &lyric).unwrap();
+        std::fs::rename(&original, &path).unwrap();
+        let cancel = crate::application::relink::Cancellation::default();
+        let preview =
+            crate::application::relink::preview(&state.db, Some(&moved), &cancel).unwrap();
+        crate::application::relink::apply(
+            &state.db,
+            &[(preview.entries[0].clone(), path.clone())],
+            &cancel,
+        )
+        .unwrap();
+        let report = state.import_playlist_m3u(LIST_DEFAULT, &playlist).unwrap();
+        assert_eq!(report.tracks[0].id, id);
+        *audio.last_mut().unwrap() = 1;
+        std::fs::write(&path, audio).unwrap();
+        let report = state.import_playlist_m3u(LIST_DEFAULT, &playlist).unwrap();
+        let replacement = &report.tracks[0].id;
+        assert_ne!(replacement, &id);
+        assert!(ManualLyricProvider::load(&state.db, replacement)
+            .unwrap()
+            .is_none());
+        assert!(ManualLyricProvider::load(&state.db, &id).unwrap().is_some());
+        let songs = state.db.list_musics(LIST_DEFAULT).unwrap();
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].id, *replacement);
+        assert_eq!(state.db.list_musics(LIST_LOVE).unwrap()[0].id, id);
+        state.player.shutdown();
     }
 
     #[test]

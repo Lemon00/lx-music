@@ -1,5 +1,7 @@
 use crate::application::state::AppState;
-use crate::core::models::{DownloadTask, MusicInfo, Page};
+use crate::core::db::DownloadList;
+use crate::core::events::DataEvent;
+use crate::core::models::{DownloadStatus, DownloadTask, MusicInfo, Page};
 use crate::ui::bus::{self, UiWake};
 use crate::ui::*;
 use gtk::prelude::*;
@@ -10,6 +12,7 @@ use gtk::{
 use pango::EllipsizeMode;
 use parking_lot::Mutex as SyncMutex;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -83,7 +86,36 @@ pub(in crate::ui) fn build_download_page(state: &Arc<AppState>) -> GtkBox {
     table.set_vexpand(true);
     table.append(&download_table_head());
 
-    let list = GtkBox::new(Orientation::Vertical, 0);
+    let list = gtk::ListView::default();
+    list.add_css_class("lx-music-list");
+    let store = gio::ListStore::new::<gtk::StringObject>();
+    list.set_model(Some(&gtk::NoSelection::new(Some(store.clone()))));
+    let factory = gtk::SignalListItemFactory::new();
+    let rows = Rc::new(RefCell::new(Vec::<DownloadTask>::new()));
+    let bound = Rc::new(RefCell::new(HashMap::new()));
+    let rows_bind = rows.clone();
+    let bound_bind = bound.clone();
+    let state_bind = state.clone();
+    factory.connect_bind(move |_, obj| {
+        let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
+        let rows = rows_bind.borrow();
+        let Some(task) = rows.get(item.position() as usize) else {
+            return;
+        };
+        let (row, progress, size) = download_row(&state_bind, task);
+        if task.status == DownloadStatus::Run {
+            bound_bind
+                .borrow_mut()
+                .insert(task.id.clone(), (progress.downgrade(), size.downgrade()));
+        }
+        item.set_child(Some(&row));
+    });
+    factory.connect_unbind(|_, obj| {
+        obj.downcast_ref::<gtk::ListItem>()
+            .unwrap()
+            .set_child(gtk::Widget::NONE);
+    });
+    list.set_factory(Some(&factory));
     list.set_hexpand(true);
     let scroll = ScrolledWindow::builder()
         .hexpand(true)
@@ -101,14 +133,40 @@ pub(in crate::ui) fn build_download_page(state: &Arc<AppState>) -> GtkBox {
     page.append(&table);
 
     let state_l = state.clone();
-    let list_c = list.clone();
+    let running_indices = RefCell::new(HashMap::<String, usize>::new());
+    let progress = Arc::new(SyncMutex::new(HashMap::new()));
     let count_c = count.clone();
     let last_downloads = Rc::new(RefCell::new((String::new(), 0u64)));
     let last_download_epoch = Cell::new(0);
     let last_downloads_c = last_downloads.clone();
     let dl_gen = Arc::new(AtomicU64::new(0));
-    let dl_pending: Arc<SyncMutex<Option<(u64, (String, u64, FetchResult<Vec<DownloadTask>>))>>> =
+    let subscription = Rc::new(RefCell::new(None));
+    let mapped = subscription.clone();
+    let incoming = progress.clone();
+    let db = state.db.clone();
+    page.connect_map(move |_| {
+        let incoming = incoming.clone();
+        *mapped.borrow_mut() = Some(db.subscribe(move |event| {
+            if let DataEvent::DownloadProgress {
+                id,
+                downloaded,
+                total,
+            } = event
+            {
+                incoming.lock().insert(id, (downloaded, total));
+                bus::emit(UiWake::DownloadProgress);
+            }
+        }));
+    });
+    let unmap_gen = dl_gen.clone();
+    page.connect_unmap(move |_| {
+        subscription.borrow_mut().take();
+        unmap_gen.fetch_add(1, Ordering::Relaxed);
+        *last_downloads.borrow_mut() = (String::new(), 0);
+    });
+    let dl_pending: Arc<SyncMutex<Option<(u64, (String, u64, FetchResult<DownloadList>))>>> =
         Arc::new(SyncMutex::new(None));
+    let loading = Cell::new(false);
     bind_page_refresh(&page, &[Page::Download], move || {
         if *state_l.navigation.page.lock() != Page::Download {
             return;
@@ -121,36 +179,42 @@ pub(in crate::ui) fn build_download_page(state: &Arc<AppState>) -> GtkBox {
         if let Some((tab, revision, tasks)) = take_if_current(&dl_pending, &dl_gen)
             .filter(|(tab, _, _)| *tab == *state_l.navigation.download_tab.lock())
         {
-            let tasks = match tasks {
+            loading.set(false);
+            let mut tasks = match tasks {
                 Ok(tasks) => tasks,
                 Err(error) => {
                     empty.show("下载列表读取失败", &format!("{error}；点击顶栏刷新重试"));
                     return;
                 }
             };
-            while let Some(c) = list_c.first_child() {
-                list_c.remove(&c);
-            }
-            let mut shown = 0usize;
-            for task in tasks {
-                let keep = match tab.as_str() {
-                    "run" => matches!(
-                        task.status,
-                        crate::core::models::DownloadStatus::Run
-                            | crate::core::models::DownloadStatus::Waiting
-                    ),
-                    "completed" => {
-                        matches!(task.status, crate::core::models::DownloadStatus::Completed)
-                    }
-                    _ => true,
-                };
-                if !keep {
-                    continue;
+            tasks.tasks.retain(|task| match tab.as_str() {
+                "run" => matches!(
+                    task.status,
+                    crate::core::models::DownloadStatus::Run
+                        | crate::core::models::DownloadStatus::Waiting
+                ),
+                "completed" => {
+                    matches!(task.status, crate::core::models::DownloadStatus::Completed)
                 }
-                shown += 1;
-                list_c.append(&download_row(&state_l, &task, shown));
-            }
-            count_c.set_text(&format!("共 {shown} 首"));
+                _ => true,
+            });
+            let shown = tasks.tasks.len();
+            bound.borrow_mut().clear();
+            *running_indices.borrow_mut() = tasks
+                .tasks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.status == DownloadStatus::Run)
+                .map(|(i, t)| (t.id.clone(), i))
+                .collect();
+            *rows.borrow_mut() = tasks.tasks;
+            reset_index_store(&store, shown as u32);
+            let skipped = if tasks.skipped == 0 {
+                String::new()
+            } else {
+                format!("，跳过 {} 条损坏记录", tasks.skipped)
+            };
+            count_c.set_text(&format!("共 {shown} 首{skipped}"));
             if shown == 0 {
                 empty.show(
                     match tab.as_str() {
@@ -168,8 +232,28 @@ pub(in crate::ui) fn build_download_page(state: &Arc<AppState>) -> GtkBox {
         let tab = state_l.navigation.download_tab.lock().clone();
         let revision = state_l.db.download_revision();
         if *last_downloads_c.borrow() == (tab.clone(), revision) {
+            // Keep deltas received during a query until its snapshot is installed.
+            if !loading.get() {
+                let updates = std::mem::take(&mut *progress.lock());
+                for (id, (downloaded, total)) in updates {
+                    let Some(&index) = running_indices.borrow().get(&id) else {
+                        continue;
+                    };
+                    let mut rows = rows.borrow_mut();
+                    let task = &mut rows[index];
+                    task.downloaded = downloaded;
+                    task.total = total;
+                    if let Some((bar, label)) = bound.borrow().get(&id) {
+                        if let (Some(bar), Some(label)) = (bar.upgrade(), label.upgrade()) {
+                            update_progress(task, &bar, &label);
+                        }
+                    }
+                }
+            }
             return;
         }
+        loading.set(true);
+        progress.lock().clear();
         *last_downloads_c.borrow_mut() = (tab.clone(), revision);
         let my_gen = dl_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let state_w = state_l.clone();
@@ -190,7 +274,7 @@ pub(in crate::ui) fn build_download_page(state: &Arc<AppState>) -> GtkBox {
                     revision,
                     state_w
                         .db
-                        .try_downloads()
+                        .download_list()
                         .map_err(|error| error.to_string()),
                 )
             },
@@ -232,11 +316,7 @@ pub(in crate::ui) fn downloaded_music(task: &DownloadTask) -> anyhow::Result<Mus
     Ok(music)
 }
 
-pub(in crate::ui) fn download_row(
-    state: &Arc<AppState>,
-    task: &DownloadTask,
-    _index: usize,
-) -> GtkBox {
+fn download_row(state: &Arc<AppState>, task: &DownloadTask) -> (GtkBox, ProgressBar, Label) {
     let row = GtkBox::new(Orientation::Horizontal, 0);
     row.add_css_class("lx-row");
     row.add_css_class("lx-download-row");
@@ -274,29 +354,12 @@ pub(in crate::ui) fn download_row(
     progress.add_css_class("lx-download-progress");
     progress.set_margin_end(16);
     let completed = matches!(task.status, crate::core::models::DownloadStatus::Completed);
-    let fraction = if completed {
-        1.0
-    } else if task.total > 0 {
-        (task.downloaded as f64 / task.total as f64).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    progress.set_fraction(fraction);
-    let size = Label::new(Some(&if task.total > 0 {
-        format!(
-            "{} / {} · {:.0}%",
-            format_bytes(task.downloaded),
-            format_bytes(task.total),
-            fraction * 100.0
-        )
-    } else {
-        format!("{} · 大小未知", format_bytes(task.downloaded))
-    }));
+    let size = Label::new(None);
+    update_progress(task, &progress, &size);
     size.add_css_class("lx-row-sub");
     size.set_xalign(0.0);
     size.set_max_width_chars(1);
     size.set_ellipsize(EllipsizeMode::End);
-    size.set_tooltip_text(Some(&size.text()));
     progress_box.append(&progress);
     progress_box.append(&size);
     row.append(&progress_box);
@@ -424,7 +487,30 @@ pub(in crate::ui) fn download_row(
     more.set_popover(Some(&pop));
     actions.append(&more);
     row.append(&actions);
-    row
+    (row, progress, size)
+}
+
+fn update_progress(task: &DownloadTask, progress: &ProgressBar, size: &Label) {
+    let fraction = if task.status == DownloadStatus::Completed {
+        1.0
+    } else if task.total > 0 {
+        (task.downloaded as f64 / task.total as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    progress.set_fraction(fraction);
+    let text = if task.total > 0 {
+        format!(
+            "{} / {} · {:.0}%",
+            format_bytes(task.downloaded),
+            format_bytes(task.total),
+            fraction * 100.0
+        )
+    } else {
+        format!("{} · 大小未知", format_bytes(task.downloaded))
+    };
+    size.set_text(&text);
+    size.set_tooltip_text(Some(&text));
 }
 
 /// Human readable byte size ("8.4 MB").

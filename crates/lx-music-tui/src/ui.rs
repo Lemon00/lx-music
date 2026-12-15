@@ -1,9 +1,7 @@
 use crate::app::{App, InputMode, Popup, Tab, SEARCH_SOURCES};
 use crate::widgets::{self, LyricEffectsWidget, SpectrumWidget, VinylWidget};
 use lx_music_core::{
-    core::models::{
-        format_interval, DownloadStatus, LyricLine, MusicInfo, OnlineSongList, LIST_LOVE,
-    },
+    core::models::{format_interval, DownloadStatus, LyricLine, MusicInfo, OnlineSongList},
     radio::models::RadioCategory,
     source::lyric::{current_line, line_word_progress, parse_lrc},
 };
@@ -768,15 +766,23 @@ fn draw_leaderboard<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
 
 fn draw_songlists<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     if let Some(active) = &app.active_songlist {
-        let title = if app.songlist_loading {
+        let status = if app.songlist_loading {
             format!(
-                "{} {} (Esc/Backspace 返回)",
+                "{} 正在加载第 {} 页",
                 widgets::spinner_frame(app.tick),
-                active.name
+                app.songlist_requested_page
             )
+        } else if app.songlist_has_more {
+            "还有下一页".into()
+        } else if app.songlist_detail_songs.is_empty() {
+            "暂无歌曲".into()
         } else {
-            format!("{} (Esc/Backspace 返回)", active.name)
+            "末页".into()
         };
+        let title = format!(
+            "第 {} 页 · {} · {} (Esc/Backspace 返回)",
+            app.songlist_page, status, active.name
+        );
         draw_song_table(
             frame,
             app,
@@ -849,6 +855,15 @@ fn draw_online_songlist_list<B: Backend>(
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+/// One header line; keep the selected row in view without formatting hidden items.
+fn table_window(len: usize, selected: usize, inner: Rect) -> std::ops::Range<usize> {
+    let height = usize::from(inner.height.saturating_sub(1)).max(1);
+    let start = selected
+        .saturating_sub(height / 2)
+        .min(len.saturating_sub(height));
+    start..(start + height).min(len)
+}
+
 fn draw_downloads<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     let th = app.theme();
     let block = th.panel_block("下载管理 (p 暂停/继续/重试歌词 · x 移除)", true);
@@ -869,13 +884,15 @@ fn draw_downloads<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     let name_max = (inner_w * 32 / 100).max(10);
     let singer_max = (inner_w * 22 / 100).max(8);
 
-    let rows: Vec<Row> = app
-        .downloads
+    let window = table_window(app.downloads.len(), app.download_idx, block.inner(area));
+    let start = window.start;
+    let rows: Vec<Row> = app.downloads[window]
         .iter()
         .enumerate()
         .map(|(i, task)| {
+            let i = start + i;
             let pct = if task.total > 0 {
-                (task.downloaded * 100 / task.total).min(100)
+                (u128::from(task.downloaded) * 100 / u128::from(task.total)).min(100)
             } else if task.status == DownloadStatus::Completed {
                 100
             } else {
@@ -921,7 +938,7 @@ fn draw_downloads<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         .highlight_style(th.selected_row_style(true))
         .highlight_symbol("▸ ");
 
-    let mut state = TableState::default().with_selected(Some(app.download_idx));
+    let mut state = TableState::default().with_selected(Some(app.download_idx - start));
     frame.render_stateful_widget(table, area, &mut state);
 }
 
@@ -1424,12 +1441,18 @@ fn draw_song_table<B: Backend>(
     let album_max = (inner_w * 26 / 100).max(8);
 
     let playing_id = app.state.player.current().map(|m| m.id.clone());
-    let rows: Vec<Row> = songs
+    let window = table_window(songs.len(), selected, block.inner(area));
+    let start = window.start;
+    let visible = &songs[window];
+    let mut cache = app.favorite_cache.borrow_mut();
+    let favorites = cache.for_rows(&app.state.db, visible);
+    let rows: Vec<Row> = visible
         .iter()
         .enumerate()
         .map(|(i, m)| {
+            let i = start + i;
             let is_playing = playing_id.as_deref() == Some(m.id.as_str());
-            let fav = app.state.db.contains_music(LIST_LOVE, &m.id).ok();
+            let fav = favorites.map(|ids| ids.contains(&m.id));
             let row_bg = if i % 2 == 1 { th.row_alt } else { th.surface };
             let title_style = if is_playing {
                 Style::default()
@@ -1517,7 +1540,7 @@ fn draw_song_table<B: Backend>(
         .highlight_style(th.selected_row_style(focused))
         .highlight_symbol("▸ ");
 
-    let mut state = TableState::default().with_selected(Some(selected));
+    let mut state = TableState::default().with_selected(Some(selected - start));
     frame.render_stateful_widget(table, area, &mut state);
 }
 

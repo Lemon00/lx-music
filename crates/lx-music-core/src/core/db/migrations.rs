@@ -1,10 +1,54 @@
 use super::*;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_v2_databases_gain_queue_and_inspection_indexes_idempotently() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize(&conn).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        for _ in 0..2 {
+            migrate(&mut conn).unwrap();
+            let count: usize = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_download_status','idx_local_song_path')", [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 2);
+        }
+    }
+
+    #[test]
+    fn version_one_upgrade_indexes_local_paths_without_changing_existing_songs() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize(&conn).unwrap();
+        conn.execute_batch(
+            "DROP INDEX idx_local_path;
+             PRAGMA user_version = 1;
+             INSERT INTO my_list_music_info(id,list_id,name,singer,source,file_path)
+             VALUES ('old-id','list','song','','local','old.wav');
+             INSERT INTO my_list_music_info_order VALUES ('list','old-id',42);",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        let ord: i64 = conn
+            .query_row(
+                "SELECT o.ord FROM my_list_music_info m INDEXED BY idx_local_path
+                 JOIN my_list_music_info_order o ON o.list_id=m.list_id AND o.music_info_id=m.id
+                 WHERE m.source='local' AND m.file_path='old.wav' AND m.list_id='list'
+                   AND m.id='old-id' AND m.meta IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ord, 42);
+    }
 
     #[test]
     fn failed_upgrade_rolls_back_schema_version_and_legacy_rows_then_retries() {
@@ -88,6 +132,12 @@ pub(super) fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
         initialize(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
+    // Also install these optional indexes on existing v2 databases.
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_download_status ON download_list(status);
+        CREATE INDEX IF NOT EXISTS idx_local_song_path ON my_list_music_info(id, file_path)
+        WHERE source='local' AND file_path IS NOT NULL;",
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -189,6 +239,7 @@ fn initialize(conn: &Connection) -> anyhow::Result<()> {
     Db::migrate_music_order(conn)?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_music_list ON my_list_music_info(list_id);
+             CREATE INDEX IF NOT EXISTS idx_local_path ON my_list_music_info(file_path) WHERE source='local';
              CREATE INDEX IF NOT EXISTS idx_download_music ON download_list(music_id, status);
              CREATE INDEX IF NOT EXISTS idx_download_path ON download_list(save_path, status);",
     )?;
