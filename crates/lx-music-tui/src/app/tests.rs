@@ -19,6 +19,8 @@ fn saturated_pools_clear_frontend_loading_and_allow_retry() {
     worker_saturation::isolated(|| {
         with_app(|app, rx| {
             let saturated = worker_saturation::Saturation::new();
+            app.refresh_library();
+            assert!(!app.library_loading);
             app.refresh_playlist_songs();
             assert!(!app.playlist_loading);
             app.refresh_radio();
@@ -180,6 +182,7 @@ fn with_app(test: impl FnOnce(&mut App, &Receiver<AsyncMsg>)) {
     );
     let (tx, rx) = crossbeam_channel::unbounded();
     let mut app = App::new(state.clone(), tx, true);
+    finish_load(&mut app, &rx);
     app.playlist_idx = app
         .playlists
         .iter()
@@ -200,7 +203,7 @@ fn with_app(test: impl FnOnce(&mut App, &Receiver<AsyncMsg>)) {
 
 fn finish_load(app: &mut App, rx: &Receiver<AsyncMsg>) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while app.playlist_loading {
+    while app.playlist_loading || app.library_loading {
         let msg = rx
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap();
@@ -555,6 +558,45 @@ fn radio_paging_commits_only_on_success_and_category_switch_clears_stations() {
 }
 
 #[test]
+fn hidden_library_ignores_changes_and_old_results_then_reloads_requested_list() {
+    with_app(|app, rx| {
+        app.refresh_library();
+        let generation = app.library_generation;
+        assert!(app.library_loading);
+        app.on_async(AsyncMsg::LibraryChanged);
+        assert_eq!(app.library_generation, generation);
+        app.switch_tab(Tab::Search);
+        app.on_async(AsyncMsg::LibraryChanged);
+        assert!(!app.library_loading);
+        app.on_async(AsyncMsg::LibraryLoaded {
+            generation,
+            revision: app.state.db.revision(),
+            result: Ok(vec![]),
+        });
+        assert!(!app.playlists.is_empty());
+        *app.state.navigation.current_list_id.lock() = LIST_LOVE.to_owned();
+        app.on_tool_command_done(
+            app.tool_generation,
+            Ok(CommandOutcome::Navigate(Page::List)),
+        );
+        finish_load(app, rx);
+        assert_eq!(app.playlists[app.playlist_idx].0.id, LIST_LOVE);
+        assert_eq!(app.playlist_songs[0].id, "favorite");
+    });
+}
+
+#[test]
+fn only_visible_downloads_schedule_idle_peer_checks() {
+    with_app(|app, _| {
+        app.switch_tab(Tab::Downloads);
+        let now = Instant::now();
+        assert!(app.next_redraw(now, now).unwrap() <= Duration::from_secs(2));
+        app.switch_tab(Tab::Search);
+        assert_eq!(app.next_redraw(now, now), None);
+    });
+}
+
+#[test]
 fn download_progress_survives_inflight_reads_and_does_not_revive_paused_rows() {
     with_app(|app, rx| {
         let db = app.state.db.clone();
@@ -610,7 +652,10 @@ fn song_viewport_tracks_selection_and_invalidates_favorites_on_mutation() {
     with_app(|app, _| {
         let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
         app.playlist_song_idx = app.playlist_songs.len() - 1;
-        app.playlist_songs.last_mut().unwrap().name = "last-visible".into();
+        Arc::make_mut(&mut app.playlist_songs)
+            .last_mut()
+            .unwrap()
+            .name = "last-visible".into();
         let mut render = |app: &App| {
             terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
             terminal

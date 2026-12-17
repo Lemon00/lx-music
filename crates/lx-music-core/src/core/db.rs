@@ -36,14 +36,18 @@ struct DislikeRules {
 
 impl DislikeRules {
     fn matches(&self, music: &MusicInfo) -> bool {
+        self.matches_fields(&music.name, &music.singer, &music.album)
+    }
+
+    fn matches_fields(&self, name: &str, singer: &str, album: &str) -> bool {
         if self.normalized.is_empty() {
             return false;
         }
         let text = format!(
             "{}\n{}\n{}",
-            music.name.to_lowercase(),
-            music.singer.to_lowercase(),
-            music.album.to_lowercase()
+            name.to_lowercase(),
+            singer.to_lowercase(),
+            album.to_lowercase()
         );
         self.normalized.iter().any(|rule| text.contains(rule))
     }
@@ -60,6 +64,7 @@ pub struct Db {
     revision: AtomicU64,
     /// Download-queue mutations only — kept apart so a favorite cannot reload downloads.
     download_revision: AtomicU64,
+    external_version: AtomicU64,
     dislikes: Mutex<Option<Arc<DislikeRules>>>,
 }
 
@@ -81,6 +86,7 @@ impl Db {
         let reader = Connection::open(&path)?;
         reader.execute_batch(open_pragmas)?;
         migrations::migrate(&mut conn)?;
+        let external_version = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
         let db = Self {
             path: path.canonicalize()?,
             events: Default::default(),
@@ -88,6 +94,7 @@ impl Db {
             reader: Mutex::new(reader),
             revision: AtomicU64::new(1),
             download_revision: AtomicU64::new(1),
+            external_version: AtomicU64::new(external_version),
             dislikes: Mutex::new(None),
         };
         db.ensure_builtin_lists()?;
@@ -179,6 +186,19 @@ impl Db {
 
     pub fn download_revision(&self) -> u64 {
         self.download_revision.load(Ordering::Relaxed)
+    }
+
+    // Compare on the writer connection: our own commits (including progress
+    // updates) do not change its data_version. Never hold it while notifying.
+    pub fn poll_external_downloads(&self) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let version = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let changed = self.external_version.swap(version, Ordering::Relaxed) != version;
+        drop(conn);
+        if changed {
+            self.bump_download();
+        }
+        Ok(changed)
     }
 
     /// Library / playlist mutations that the visible page must reload.
@@ -318,6 +338,63 @@ impl Db {
         self.list_musics_full(list_id)
     }
 
+    // Select and hydrate in one read transaction: a concurrent playlist edit
+    // must not make a rowid refer to a different song between the two steps.
+    fn music_rows(conn: &Connection, ids: &[i64]) -> anyhow::Result<Vec<MusicInfo>> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, name, singer, album, source, interval, duration_ms, pic_url,
+                    file_path, song_id, qualitys, meta FROM my_list_music_info WHERE rowid=?1",
+        )?;
+        Ok(ids
+            .iter()
+            .map(|id| stmt.query_row([id], map_music))
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn search_local(
+        &self,
+        query: &str,
+        page: u32,
+    ) -> anyhow::Result<(Vec<MusicInfo>, u32)> {
+        let rules = self.dislike_rules()?;
+        let query = query.to_lowercase();
+        let offset = u64::from(page.saturating_sub(1)) * 30;
+        let mut seen = std::collections::HashSet::new();
+        let mut ids = Vec::with_capacity(30);
+        let mut total = 0u32;
+        let mut reader = self.reader.lock().unwrap();
+        let tx = reader.transaction()?;
+        let mut stmt = tx.prepare(
+            "SELECT m.rowid, m.id, m.name, m.singer, m.album
+             FROM my_list_music_info m LEFT JOIN my_list_music_info_order o
+               ON o.list_id=m.list_id AND o.music_info_id=m.id
+             WHERE m.list_id=?1 ORDER BY COALESCE(o.ord,0), m.name, m.id",
+        )?;
+        // SQLite lower() is ASCII-only. Keep Rust's Unicode matching and
+        // default-list precedence, including deduplication before dislikes.
+        for list in [LIST_DEFAULT, LIST_LOVE] {
+            let mut rows = stmt.query([list])?;
+            while let Some(row) = rows.next()? {
+                let name = row.get_ref(2)?.as_str()?;
+                let singer = row.get_ref(3)?.as_str()?;
+                let album = row.get_ref(4)?.as_str()?;
+                if ![name, singer, album]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&query))
+                    || !seen.insert(row.get::<_, String>(1)?)
+                    || rules.matches_fields(name, singer, album)
+                {
+                    continue;
+                }
+                if u64::from(total) >= offset && ids.len() < 30 {
+                    ids.push(row.get(0)?);
+                }
+                total += 1;
+            }
+        }
+        Ok((Self::music_rows(&tx, &ids)?, total))
+    }
+
     /// Literal substring search in one playlist. Query work is explicit; only one
     /// page of complete playback records leaves SQLite (including SDK metadata).
     pub fn search_list_musics(
@@ -327,27 +404,44 @@ impl Db {
         page: u32,
     ) -> anyhow::Result<crate::core::models::MusicPage> {
         anyhow::ensure!(query.chars().count() <= 256, "搜索关键词过长");
-        let conn = self.reader.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT m.id, m.name, m.singer, m.album, m.source, m.interval, m.duration_ms,
-                    m.pic_url, m.file_path, m.song_id, m.qualitys, m.meta
+        let query = query.trim().to_lowercase();
+        let mut reader = self.reader.lock().unwrap();
+        let tx = reader.transaction()?;
+        let mut stmt = tx.prepare(
+            "SELECT m.rowid, m.name, m.singer, m.album
              FROM my_list_music_info m
              LEFT JOIN my_list_music_info_order o
                ON o.list_id = m.list_id AND o.music_info_id = m.id
-             WHERE m.list_id = ?1 AND
-               (instr(lower(m.name), lower(?2)) > 0 OR
-                instr(lower(m.singer), lower(?2)) > 0 OR
-                instr(lower(m.album), lower(?2)) > 0)
+             WHERE m.list_id = ?1
              ORDER BY COALESCE(o.ord, 0), m.name, m.id
-             LIMIT 101 OFFSET ?3",
+             ",
         )?;
-        let rows = stmt.query_map(
-            params![list_id, query.trim(), i64::from(page.max(1) - 1) * 100],
-            map_music,
-        )?;
-        let mut songs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        let has_more = songs.len() > 100;
-        songs.truncate(100);
+        let mut rows = stmt.query([list_id])?;
+        let offset = u64::from(page.max(1) - 1) * 100;
+        let mut matched = 0u64;
+        let mut ids = Vec::with_capacity(101);
+        while let Some(row) = rows.next()? {
+            let matches = [
+                row.get_ref(1)?.as_str()?,
+                row.get_ref(2)?.as_str()?,
+                row.get_ref(3)?.as_str()?,
+            ]
+            .iter()
+            .any(|field| field.to_lowercase().contains(&query));
+            if !matches {
+                continue;
+            }
+            if matched >= offset {
+                ids.push(row.get(0)?);
+                if ids.len() == 101 {
+                    break;
+                }
+            }
+            matched += 1;
+        }
+        let has_more = ids.len() > 100;
+        ids.truncate(100);
+        let songs = Self::music_rows(&tx, &ids)?;
         Ok(crate::core::models::MusicPage { songs, has_more })
     }
 
@@ -442,6 +536,11 @@ impl Db {
         Self::write_musics(tx, list_id, musics, to_top, None)
     }
 
+    fn stored_duration(music: &MusicInfo) -> anyhow::Result<i64> {
+        i64::try_from(music.duration_ms)
+            .map_err(|_| anyhow::anyhow!("歌曲时长超出数据库范围: {}", music.id))
+    }
+
     fn write_musics(
         tx: &rusqlite::Transaction<'_>,
         list_id: &str,
@@ -484,8 +583,7 @@ impl Db {
                 None
             };
             let stored_id = resolved.as_deref().unwrap_or(&music.id);
-            let duration_ms = i64::try_from(music.duration_ms)
-                .map_err(|_| anyhow::anyhow!("歌曲时长超出数据库范围: {}", music.id))?;
+            let duration_ms = Self::stored_duration(music)?;
             let ord = first_ord
                 .checked_add(i64::try_from(i)?)
                 .ok_or_else(|| anyhow::anyhow!("歌单排序值超出范围"))?;
@@ -1297,6 +1395,11 @@ impl Db {
     /// One scheduler owns recovery and file writers for this database. Hold
     /// this lock until every owned transfer has finished, including on unwind.
     pub(crate) fn lock_download_worker(&self) -> anyhow::Result<std::fs::File> {
+        self.try_lock_download_worker()?
+            .ok_or_else(|| anyhow::anyhow!("已有下载调度器使用此数据库"))
+    }
+
+    pub(crate) fn try_lock_download_worker(&self) -> anyhow::Result<Option<std::fs::File>> {
         let mut lock_path = self.path.as_os_str().to_os_string();
         lock_path.push(".downloads.lock");
         let file = std::fs::OpenOptions::new()
@@ -1305,9 +1408,11 @@ impl Db {
             .create(true)
             .truncate(false)
             .open(PathBuf::from(lock_path))?;
-        file.try_lock()
-            .map_err(|error| anyhow::anyhow!("已有下载调度器使用此数据库: {error}"))?;
-        Ok(file)
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
     }
 
     /// Caller must own the download-worker lock before recovering abandoned jobs.
@@ -1555,6 +1660,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_search_deduplicates_filters_and_decodes_only_the_page() {
+        let fixture = crate::test_support::TestDb::new();
+        let db = fixture.db();
+        let songs: Vec<_> = (0..102)
+            .map(|i| MusicInfo {
+                id: format!("id-{i}"),
+                name: format!("Été {i}"),
+                meta: Some(serde_json::json!({"i":i})),
+                ..Default::default()
+            })
+            .collect();
+        db.add_musics(LIST_DEFAULT, &songs, false).unwrap();
+        db.add_musics(
+            LIST_LOVE,
+            &[
+                songs[0].clone(),
+                MusicInfo {
+                    id: "favorite".into(),
+                    singer: "ÉTÉ".into(),
+                    ..Default::default()
+                },
+            ],
+            false,
+        )
+        .unwrap();
+        db.try_add_dislike("Été 0").unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE my_list_music_info SET meta='broken' WHERE id='id-101'",
+                [],
+            )
+            .unwrap();
+        let (first, total) = db.search_local("été", 1).unwrap();
+        assert_eq!((first.len(), total), (30, 102));
+        assert_eq!(first[0].meta, Some(serde_json::json!({"i":1})));
+        assert!(db.search_local("été", 4).is_err());
+        assert!(db.search_local("été", u32::MAX).unwrap().0.is_empty());
+        assert!(db.search_list_musics(LIST_DEFAULT, "", 1).unwrap().has_more);
+        assert!(db.search_list_musics(LIST_DEFAULT, "", 2).is_err());
+    }
+
+    #[test]
     fn strict_queries_distinguish_missing_busy_corrupt_and_sql_failure() {
         let fixture = crate::test_support::TestDb::new();
         let db = fixture.db();
@@ -1672,6 +1821,17 @@ mod tests {
             false,
         )
         .unwrap();
+        db.add_musics(
+            LIST_DEFAULT,
+            &[MusicInfo {
+                id: "unicode-case".into(),
+                name: "Été Noir".into(),
+                singer: "Björk".into(),
+                ..Default::default()
+            }],
+            false,
+        )
+        .unwrap();
         let page1 = db.search_list_musics(LIST_DEFAULT, "音乐 %_", 1).unwrap();
         let page2 = db.search_list_musics(LIST_DEFAULT, "音乐 %_", 2).unwrap();
         let page3 = db.search_list_musics(LIST_DEFAULT, "音乐 %_", 3).unwrap();
@@ -1698,6 +1858,22 @@ mod tests {
                 .songs
                 .len(),
             100
+        );
+        assert_eq!(
+            db.search_list_musics(LIST_DEFAULT, "été", 1)
+                .unwrap()
+                .songs
+                .iter()
+                .map(|song| song.id.as_str())
+                .collect::<Vec<_>>(),
+            ["unicode-case"]
+        );
+        assert_eq!(
+            db.search_list_musics(LIST_DEFAULT, "BJÖRK", 1)
+                .unwrap()
+                .songs[0]
+                .id,
+            "unicode-case"
         );
         assert!(db
             .search_list_musics(LIST_DEFAULT, &"x".repeat(257), 1)

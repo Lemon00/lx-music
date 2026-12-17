@@ -172,6 +172,7 @@ impl DatabaseBackup {
             );
             let mut songs = HashSet::new();
             for music in &list.list {
+                Db::stored_duration(music)?;
                 anyhow::ensure!(
                     !music.id.trim().is_empty() && songs.insert(&music.id),
                     "歌曲 ID 为空或重复"
@@ -219,6 +220,20 @@ impl DatabaseBackup {
 }
 
 impl Db {
+    // The restore operation ID and session live in the same SQLite database.
+    // Compare and publish in one statement, including for a late shutdown flush.
+    pub(crate) fn save_playback_session(
+        &self,
+        operation: Option<&str>,
+        raw: &str,
+    ) -> anyhow::Result<bool> {
+        Ok(self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO kv(k,v) SELECT ?1,?2
+             WHERE (SELECT v FROM kv WHERE k='restore_committed') IS ?3",
+            params![PLAYBACK_SESSION_KEY, raw, operation],
+        )? != 0)
+    }
+
     pub fn export_data_backup(&self) -> anyhow::Result<DatabaseBackup> {
         let mut conn = self.reader.lock().unwrap();
         let tx = conn.transaction()?;

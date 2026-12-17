@@ -328,12 +328,12 @@ fn lyric_json(player: &Player) -> String {
 }
 
 fn queue_json(player: &Player) -> String {
-    let queue = player.queue();
+    let queue = player.queue_snapshot();
     serde_json::json!({
         "ok": true,
         "listId": player.queue_list_id(),
-        "index": player.index(),
-        "list": queue.into_iter().map(|music| serde_json::json!({
+        "index": queue.index,
+        "list": queue.songs.iter().map(|music| serde_json::json!({
             "id": music.id,
             "name": music.name,
             "singer": music.singer,

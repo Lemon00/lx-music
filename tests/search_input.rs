@@ -309,6 +309,8 @@ fn assert_download_progress(window: &gtk::ApplicationWindow, state: &Arc<AppStat
     };
     state.db.save_download(&task).unwrap();
     state.goto_page(Page::Download);
+    let badge = find_widget::<gtk::Label>(window, "lx-nav-badge").unwrap();
+    wait_until(|| badge.text() == "1", "pending count did not update");
     let bar = || find_widget::<gtk::ProgressBar>(window, "lx-download-progress");
     wait_until(|| bar().is_some(), "download row didn't bind");
     let original = bar().unwrap();
@@ -324,8 +326,13 @@ fn assert_download_progress(window: &gtk::ApplicationWindow, state: &Arc<AppStat
         "progress did not reach the bound row",
     );
     assert_eq!(bar().unwrap(), original);
-    state.db.remove_download(&task.id).unwrap();
-    wait_until(|| bar().is_none(), "removed download is still bound");
+    // An independent connection has no access to the window's event bus.
+    let other = Db::open(state.db.path().to_owned()).unwrap();
+    assert!(other.remove_download(&task.id).unwrap());
+    wait_until(
+        || bar().is_none() && badge.text() == "0",
+        "peer removal was not reflected in the row and badge",
+    );
 }
 
 fn assert_song_columns(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
@@ -625,9 +632,20 @@ fn assert_player_modes(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
     window.maximize();
     wait_until(|| window.is_maximized(), "window did not become maximized");
     mini.emit_clicked();
-    wait_until(
-        || !window.is_maximized() && window.width() <= 640 && window.height() <= 220,
-        "mini player did not leave maximized mode",
+    for _ in 0..20 {
+        if !window.is_maximized() && window.width() <= 640 && window.height() <= 220 {
+            break;
+        }
+        settle();
+    }
+    assert!(
+        !window.is_maximized() && window.width() <= 640 && window.height() <= 220,
+        "mini player did not leave maximized mode: maximized={}, fullscreen={}, size={}x{}, default={:?}",
+        window.is_maximized(),
+        window.is_fullscreen(),
+        window.width(),
+        window.height(),
+        window.default_size()
     );
     mini.emit_clicked();
     wait_until(

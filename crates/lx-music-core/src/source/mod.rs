@@ -221,31 +221,10 @@ impl SourceHub {
             return Ok((SearchResult { list, ..result }, pages));
         }
 
-        let q = keyword.to_lowercase();
-        let mut seen = std::collections::HashSet::new();
-        let local = self.db.filter_disliked(
-            self.db
-                .list_musics(crate::core::models::LIST_DEFAULT)?
-                .into_iter()
-                .chain(self.db.list_musics(crate::core::models::LIST_LOVE)?)
-                .filter(|m| {
-                    m.name.to_lowercase().contains(&q)
-                        || m.singer.to_lowercase().contains(&q)
-                        || m.album.to_lowercase().contains(&q)
-                })
-                .filter(|music| seen.insert(music.id.clone()))
-                .collect::<Vec<_>>(),
-        )?;
-        let total = local.len() as u32;
-        let page = page.max(1);
-        let offset = u64::from(page - 1) * 30;
+        let (list, total) = self.db.search_local(keyword, page)?;
         Ok((
             SearchResult {
-                list: local
-                    .into_iter()
-                    .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-                    .take(30)
-                    .collect(),
+                list,
                 total,
                 page,
                 limit: 30,

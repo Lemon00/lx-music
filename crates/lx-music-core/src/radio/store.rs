@@ -611,7 +611,17 @@ impl RadioStore {
         Ok(favorite)
     }
     pub fn record_recent(&self, station: &RadioStation) -> anyhow::Result<()> {
+        self.record_recent_if(station, || true).map(drop)
+    }
+    pub(crate) fn record_recent_if(
+        &self,
+        station: &RadioStation,
+        current: impl FnOnce() -> bool,
+    ) -> anyhow::Result<bool> {
         let mut state = self.state.lock();
+        if !current() {
+            return Ok(false);
+        }
         let mut user = state.user.clone();
         let time = user.tick();
         let plays = user
@@ -622,13 +632,19 @@ impl RadioStore {
             .saturating_add(1);
         user.recent.insert(station.uuid.clone(), (time, plays));
         snapshot_external(&state, &mut user, station)?;
-        self.save_user(&mut state, user)
+        self.save_user(&mut state, user)?;
+        Ok(true)
     }
     pub fn clear_recent(&self) -> anyhow::Result<()> {
+        self.clear_recent_with(|| {})
+    }
+    pub(crate) fn clear_recent_with(&self, committed: impl FnOnce()) -> anyhow::Result<()> {
         let mut state = self.state.lock();
         let mut user = state.user.clone();
         user.recent.clear();
-        self.save_user(&mut state, user)
+        self.save_user(&mut state, user)?;
+        committed();
+        Ok(())
     }
     pub fn favorites(&self, query: &str) -> anyhow::Result<Vec<RadioStation>> {
         self.user_items(RadioCategory::Favorites, query)

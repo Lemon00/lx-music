@@ -24,7 +24,8 @@ struct Pending {
 pub(super) struct SessionWriter {
     db: Arc<Db>,
     pending: Mutex<Pending>,
-    write_lock: Mutex<()>,
+    // None is the initial database, before its first successful restore.
+    write_lock: Mutex<anyhow::Result<Option<String>>>,
 }
 
 impl SessionWriter {
@@ -32,10 +33,11 @@ impl SessionWriter {
         self.save(None);
     }
     pub fn new(db: Arc<Db>) -> Arc<Self> {
+        let operation = db.read_kv("restore_committed");
         Arc::new(Self {
             db,
             pending: Mutex::new(Pending::default()),
-            write_lock: Mutex::new(()),
+            write_lock: Mutex::new(operation),
         })
     }
 
@@ -59,7 +61,7 @@ impl SessionWriter {
 
     /// Serializes async writes with the final synchronous shutdown flush.
     pub fn flush(&self) -> anyhow::Result<()> {
-        let _write = self.write_lock.lock();
+        let write = self.write_lock.lock();
         let mut error = None;
         loop {
             let value = {
@@ -75,7 +77,13 @@ impl SessionWriter {
             let result = (|| {
                 let raw = serde_json::to_string(&value)?;
                 anyhow::ensure!(raw.len() <= MAX_BYTES, "播放记录过大，无法保存");
-                self.db.try_set_kv(KEY, &raw)
+                let operation = write
+                    .as_ref()
+                    .map_err(|e| anyhow::anyhow!("读取恢复标记失败: {e}"))?;
+                // A stale instance must not clear or replace the new library's session.
+                self.db
+                    .save_playback_session(operation.as_deref(), &raw)
+                    .map(drop)
             })();
             if let Err(problem) = result {
                 error = Some(problem);
@@ -91,17 +99,19 @@ impl SessionWriter {
 impl Player {
     pub(crate) fn restore_library(
         &self,
+        operation: &str,
         restore: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let _control = self.control.lock();
         anyhow::ensure!(!self.closed.load(Ordering::Acquire), "播放器已关闭");
         self.stop_locked();
         self.history_writer.flush();
-        let _write = self.session_writer.write_lock.lock();
+        let mut write = self.session_writer.write_lock.lock();
         restore()?;
+        *write = Ok(Some(operation.to_owned()));
         self.session_writer.pending.lock().value = None;
         *self.current.lock() = None;
-        *self.queue.lock() = Arc::from([]);
+        *self.queue.lock() = Default::default();
         *self.queue_index.lock() = 0;
         *self.queue_list_id.lock() = LIST_DEFAULT.into();
         self.later.lock().clear();

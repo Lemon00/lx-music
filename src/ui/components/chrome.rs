@@ -380,11 +380,7 @@ pub(in crate::ui) fn build_sidebar(
             content.append(&label);
 
             if page == Page::Download {
-                let badge = Label::new(Some(
-                    &pending_download_count(state)
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|_| "?".into()),
-                ));
+                let badge = Label::new(Some("…"));
                 badge.add_css_class("lx-nav-badge");
                 badge.set_widget_name("nav-badge");
                 badge.set_halign(Align::End);

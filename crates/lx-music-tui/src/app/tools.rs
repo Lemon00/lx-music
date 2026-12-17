@@ -127,11 +127,8 @@ impl App {
                     _ => Tab::SongList,
                 });
                 if page == Page::List {
-                    let id = self.state.navigation.current_list_id.lock().clone();
-                    if let Some(index) = self.playlists.iter().position(|(list, _)| list.id == id) {
-                        self.playlist_idx = index;
-                        self.refresh_playlist_songs();
-                    }
+                    self.requested_list =
+                        Some(self.state.navigation.current_list_id.lock().clone());
                 }
             }
             Ok(CommandOutcome::Done(message)) => {

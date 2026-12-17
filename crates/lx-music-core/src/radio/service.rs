@@ -28,6 +28,7 @@ pub struct RadioService {
     sync_gen: AtomicU64,
     sync_cancel: Arc<AtomicBool>,
     revision: AtomicU64,
+    recent_epoch: AtomicU64,
 }
 
 impl RadioService {
@@ -41,6 +42,7 @@ impl RadioService {
             sync_gen: AtomicU64::new(0),
             sync_cancel: Arc::new(AtomicBool::new(false)),
             revision: AtomicU64::new(1),
+            recent_epoch: AtomicU64::new(0),
         }
     }
 
@@ -65,7 +67,11 @@ impl RadioService {
     }
 
     pub fn restore_user_backup(&self, bytes: &[u8]) -> anyhow::Result<()> {
-        self.store()?.restore_user_backup(bytes)?;
+        {
+            let mut user = self.store()?.lock_user_backup();
+            user.restore(bytes)?;
+            self.invalidate_pending_recent();
+        }
         self.emit_data_change(RadioEvent::FavoritesChanged);
         Ok(())
     }
@@ -205,16 +211,34 @@ impl RadioService {
         Ok(fav)
     }
 
-    pub fn record_recent(&self, station: &RadioStation) {
-        if let Ok(db) = self.store() {
-            if db.record_recent(station).is_ok() {
-                self.emit_data_change(RadioEvent::RecentChanged);
+    // Called while the user store is locked, before a restored library is published.
+    pub(crate) fn invalidate_pending_recent(&self) {
+        self.recent_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn recent_job(
+        self: &Arc<Self>,
+        station: RadioStation,
+    ) -> impl FnOnce() + Send + 'static {
+        let epoch = self.recent_epoch.load(Ordering::Acquire);
+        let radio = self.clone();
+        move || {
+            let result = radio.store().and_then(|store| {
+                store.record_recent_if(&station, || {
+                    radio.recent_epoch.load(Ordering::Acquire) == epoch
+                })
+            });
+            match result {
+                Ok(true) => radio.emit_data_change(RadioEvent::RecentChanged),
+                Ok(false) => (),
+                Err(error) => eprintln!("保存电台播放记录失败: {error}"),
             }
         }
     }
 
     pub fn clear_recent(&self) -> anyhow::Result<()> {
-        self.store()?.clear_recent()?;
+        self.store()?
+            .clear_recent_with(|| self.invalidate_pending_recent())?;
         self.emit_data_change(RadioEvent::RecentChanged);
         Ok(())
     }

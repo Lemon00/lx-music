@@ -15,10 +15,79 @@ pub struct QueueKey {
     pub index: usize,
 }
 
+/// Snapshots share the song payloads. Only edited queues need a permutation;
+/// a subsequent edit copies at most one usize per row held by a snapshot.
+#[derive(Clone, Debug, Default)]
+pub struct QueueSongs {
+    base: Arc<[MusicInfo]>,
+    order: Option<Arc<Vec<usize>>>,
+}
+
+impl From<Arc<[MusicInfo]>> for QueueSongs {
+    fn from(base: Arc<[MusicInfo]>) -> Self {
+        Self { base, order: None }
+    }
+}
+
+impl From<Vec<MusicInfo>> for QueueSongs {
+    fn from(songs: Vec<MusicInfo>) -> Self {
+        Self::from(Arc::<[MusicInfo]>::from(songs))
+    }
+}
+
+impl QueueSongs {
+    pub fn len(&self) -> usize {
+        self.order
+            .as_ref()
+            .map_or(self.base.len(), |order| order.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, index: usize) -> Option<&MusicInfo> {
+        match &self.order {
+            Some(order) => self.base.get(*order.get(index)?),
+            None => self.base.get(index),
+        }
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &MusicInfo> {
+        (0..self.len()).map(|i| &self[i])
+    }
+
+    pub fn to_vec(&self) -> Vec<MusicInfo> {
+        self.iter().cloned().collect()
+    }
+
+    pub(super) fn into_arc(self) -> Arc<[MusicInfo]> {
+        if self.order.is_none() {
+            self.base
+        } else {
+            self.to_vec().into()
+        }
+    }
+
+    fn edit_order(&mut self) -> &mut Vec<usize> {
+        Arc::make_mut(
+            self.order
+                .get_or_insert_with(|| Arc::new((0..self.base.len()).collect())),
+        )
+    }
+}
+
+impl std::ops::Index<usize> for QueueSongs {
+    type Output = MusicInfo;
+    fn index(&self, index: usize) -> &MusicInfo {
+        self.get(index).expect("queue index out of range")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct QueueSnapshot {
     pub revision: u64,
-    pub songs: Arc<[MusicInfo]>,
+    pub songs: QueueSongs,
     pub later: Vec<MusicInfo>,
     pub index: usize,
     pub temporary: bool,
@@ -117,7 +186,7 @@ impl Player {
             }
         };
         let _control = self.control.lock();
-        let mut songs = self.queue().to_vec();
+        let mut songs = self.queue.lock().to_vec();
         for song in &mut songs {
             update(song);
         }
@@ -136,7 +205,7 @@ impl Player {
         let _control = self.control.lock();
         QueueSnapshot {
             revision: self.queue_revision.load(Ordering::Relaxed),
-            songs: self.queue(),
+            songs: self.queue.lock().clone(),
             later: self.later_queue(),
             index: self.index(),
             temporary: self.temporary.load(Ordering::Relaxed),
@@ -160,6 +229,9 @@ impl Player {
     pub fn move_queue_item(&self, key: QueueKey, destination: usize) -> anyhow::Result<()> {
         let _control = self.control.lock();
         self.validate_queue_key(key)?;
+        if key.index == destination {
+            return Ok(());
+        }
         match key.section {
             QueueSection::Later => {
                 let mut queue = self.later.lock();
@@ -170,10 +242,9 @@ impl Player {
             QueueSection::Playlist => {
                 let mut queue = self.queue.lock();
                 anyhow::ensure!(destination < queue.len(), "目标位置超出队列");
-                let mut songs = queue.to_vec();
-                let song = songs.remove(key.index);
-                songs.insert(destination, song);
-                *queue = songs.into();
+                let order = queue.edit_order();
+                let slot = order.remove(key.index);
+                order.insert(destination, slot);
                 let mut current = self.queue_index.lock();
                 *current = moved_index(*current, key.index, destination);
                 for index in self.played.lock().iter_mut() {
@@ -220,9 +291,7 @@ impl Player {
                 // Keep the current anchor while it is sounding or while an
                 // inserted track is using it. Removing other rows never reloads audio.
                 anyhow::ensure!(key.index != current, "当前播放位置请在切歌后移除");
-                let mut songs = self.queue().to_vec();
-                songs.remove(key.index);
-                *self.queue.lock() = songs.into();
+                self.queue.lock().edit_order().remove(key.index);
                 if key.index < current {
                     *self.queue_index.lock() -= 1;
                 }
@@ -263,7 +332,7 @@ impl Player {
         let queue = {
             let _control = self.control.lock();
             let queue = match section {
-                QueueSection::Playlist => self.queue(),
+                QueueSection::Playlist => self.queue.lock().clone(),
                 QueueSection::Later => self.later_queue().into(),
             };
             anyhow::ensure!(queue.len() <= 10_000, "一次最多保存 10000 首");
@@ -293,6 +362,35 @@ fn moved_index(index: usize, from: usize, to: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn non_structural_events_keep_queue_keys_and_edits_share_payloads() {
+        let fixture = crate::test_support::TestDb::new();
+        let player = super::super::tests::player(&fixture);
+        let song = |id: &str| MusicInfo {
+            id: id.into(),
+            ..Default::default()
+        };
+        *player.current.lock() = Some(Arc::new(song("first")));
+        *player.queue.lock() = vec![song("first"), song("second"), song("third")].into();
+        let before = player.queue_snapshot();
+        let key = before.key(QueueSection::Playlist, 2);
+        player.apply_lyric_if_current("first", Default::default());
+        player.adjust_lyric_offset("first", Some(100)).unwrap();
+        player.set_mode(PlayMode::Random);
+        player.clear_later();
+        player.move_queue_item(key, 1).unwrap();
+        let moved = player.queue_snapshot();
+        assert!(std::ptr::eq(&before.songs[2], &moved.songs[1]));
+        assert!(player.remove_queue_item(key).is_err());
+        player
+            .remove_queue_item(moved.key(QueueSection::Playlist, 1))
+            .unwrap();
+        let after = player.queue_snapshot();
+        assert!(std::ptr::eq(&before.songs[1], &after.songs[1]));
+        assert_eq!(moved.songs[1].id, "third");
+        assert_eq!(player.queue()[1].id, "second");
+    }
+
     #[test]
     fn oversized_next_item_leaves_both_queues_unchanged() {
         let fixture = crate::test_support::TestDb::new();

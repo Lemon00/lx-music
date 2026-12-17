@@ -1218,7 +1218,12 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
                 // rebind visible lists so the active-row highlight follows.
                 crate::ui::bus::emit(crate::ui::bus::UiWake::Data);
             }
-            if matches!(ev, PlayerEvent::TrackChange(_) | PlayerEvent::QueueChange) {
+            if matches!(
+                ev,
+                PlayerEvent::TrackChange(_)
+                    | PlayerEvent::QueueChange
+                    | PlayerEvent::PlaybackStateChanged
+            ) {
                 crate::ui::components::queue_drawer::sync_if_open();
             }
             sync_progress_timer();

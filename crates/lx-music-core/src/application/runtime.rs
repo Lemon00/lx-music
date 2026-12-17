@@ -80,18 +80,12 @@ impl AppRuntime {
             {
                 let list = startup_list;
                 match state.db.list_musics(&list) {
-                    Ok(songs)
-                        if !songs.is_empty()
-                            && !cancelled.load(Ordering::Acquire)
-                            && state.player.current().is_none()
-                            && *state.navigation.current_list_id.lock() == list =>
-                    {
-                        // Hold navigation stable while the player atomically
-                        // rejects any intervening manual playback command.
-                        let current_list = state.navigation.current_list_id.lock();
-                        if *current_list == list && !cancelled.load(Ordering::Acquire) {
-                            state.player.play_startup_list(&list, songs.into());
-                        }
+                    Ok(songs) if !songs.is_empty() && !cancelled.load(Ordering::Acquire) => {
+                        // Restore also takes control before reading navigation.
+                        state.player.play_startup_list_if(&list, songs.into(), || {
+                            !cancelled.load(Ordering::Acquire)
+                                && *state.navigation.current_list_id.lock() == list
+                        });
                     }
                     Err(error) if !cancelled.load(Ordering::Acquire) => {
                         state.toast(format!("自动播放失败: {error}"))

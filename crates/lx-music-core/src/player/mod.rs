@@ -56,8 +56,10 @@ pub enum PlayerEvent {
     TrackEnded,
     LoadFailed,
     Volume(f32),
-    /// Queue / play-mode / index changed.
+    /// The order or identity of queue entries changed.
     QueueChange,
+    PlaybackStateChanged,
+    LyricChanged,
     /// Radio ICY StreamTitle updated.
     LiveMeta(String),
     /// Live stream buffering state changed.
@@ -102,7 +104,7 @@ pub struct Player {
     settings: Arc<RuntimeSettings>,
     resources: Arc<dyn MediaResources>,
     current: Mutex<Option<Arc<MusicInfo>>>,
-    queue: Mutex<Arc<[MusicInfo]>>,
+    queue: Mutex<queue::QueueSongs>,
     queue_index: Mutex<usize>,
     queue_revision: AtomicU64,
     queue_list_id: Mutex<String>,
@@ -255,7 +257,7 @@ impl Player {
             settings,
             resources,
             current: Mutex::new(None),
-            queue: Mutex::new(Arc::from([])),
+            queue: Mutex::default(),
             queue_index: Mutex::new(0),
             queue_revision: AtomicU64::new(1),
             queue_list_id: Mutex::new(LIST_DEFAULT.into()),
@@ -306,6 +308,23 @@ impl Player {
     }
 
     pub fn set_radio_hooks(
+        &self,
+        resolver: RadioStreamResolver,
+        on_played: Arc<dyn Fn(&RadioStation) + Send + Sync>,
+    ) {
+        self.set_radio_scheduler(
+            resolver,
+            Arc::new(move |station| {
+                let callback = on_played.clone();
+                let station = station.clone();
+                let _ = crate::core::worker::spawn_work(move || callback(&station));
+            }),
+        );
+    }
+
+    // Only the application scheduler may capture its epoch under control.
+    // Public callbacks always run on a worker and may reenter the player.
+    pub(crate) fn set_radio_scheduler(
         &self,
         resolver: RadioStreamResolver,
         on_played: Arc<dyn Fn(&RadioStation) + Send + Sync>,
@@ -456,7 +475,8 @@ impl Player {
     }
 
     pub fn queue(&self) -> Arc<[MusicInfo]> {
-        self.queue.lock().clone()
+        let songs = self.queue.lock().clone();
+        songs.into_arc()
     }
 
     pub fn queue_len(&self) -> usize {
@@ -489,7 +509,7 @@ impl Player {
 
     pub fn set_mode(&self, mode: PlayMode) {
         *self.mode.lock() = mode;
-        self.emit(PlayerEvent::QueueChange);
+        self.emit(PlayerEvent::PlaybackStateChanged);
     }
 
     pub fn cycle_mode(&self) -> PlayMode {
@@ -717,7 +737,7 @@ impl Player {
         self.db.set_lyric_offset(track_id, offset)?;
         self.lyric_offset.store(offset, Ordering::Relaxed);
         self.store_lyric(self.lyric());
-        self.emit(PlayerEvent::QueueChange);
+        self.emit(PlayerEvent::LyricChanged);
         Ok(offset)
     }
 
@@ -806,10 +826,16 @@ impl Player {
 
     /// Startup may begin playback only before any load/stop/pause command.
     /// Checking and installing the queue must hold the same command lock.
-    pub(crate) fn play_startup_list(
+    #[cfg(test)]
+    fn play_startup_list(self: &Arc<Self>, list_id: &str, musics: Arc<[MusicInfo]>) -> bool {
+        self.play_startup_list_if(list_id, musics, || true)
+    }
+
+    pub(crate) fn play_startup_list_if(
         self: &Arc<Self>,
         list_id: &str,
         musics: Arc<[MusicInfo]>,
+        still_selected: impl FnOnce() -> bool,
     ) -> bool {
         let _control = self.control.lock();
         if self.load_gen.load(Ordering::Relaxed) != 0
@@ -817,6 +843,7 @@ impl Player {
             || self.current.lock().is_some()
             || self.closed.load(Ordering::Acquire)
             || musics.is_empty()
+            || !still_selected()
         {
             return false;
         }
@@ -830,12 +857,10 @@ impl Player {
             return;
         }
         self.later.lock().clear();
-        for m in musics.iter() {
-            self.cache_meta(m);
-        }
-        let slim = self.stash_and_slim_arc(musics);
+        // The shared queue already retains SDK metadata for every entry.
+        self.cache_meta(&musics[index]);
         *self.queue_list_id.lock() = list_id.to_string();
-        *self.queue.lock() = slim;
+        *self.queue.lock() = musics.into();
         self.played.lock().clear();
         self.emit(PlayerEvent::QueueChange);
         self.play_index_locked(index);
@@ -855,10 +880,11 @@ impl Player {
         let slim = music.slim_for_queue();
         {
             let mut q = self.queue.lock();
-            if let Some(i) = q.iter().position(|m| m.id == slim.id) {
+            let position = q.iter().position(|m| m.id == slim.id);
+            if let Some(i) = position {
                 let mut next = q.to_vec();
                 next[i] = slim;
-                *q = Arc::from(next);
+                *q = next.into();
                 drop(q);
                 self.emit(PlayerEvent::QueueChange);
                 self.play_index_locked(i);
@@ -870,7 +896,7 @@ impl Player {
         next.extend(q.iter().cloned());
         next.push(slim);
         let i = next.len() - 1;
-        *q = Arc::from(next);
+        *q = next.into();
         drop(q);
         self.emit(PlayerEvent::QueueChange);
         self.play_index_locked(i);
@@ -898,7 +924,7 @@ impl Player {
             if index < q.len() {
                 let mut next = q.to_vec();
                 next[index] = slim;
-                *q = Arc::from(next);
+                *q = next.into();
             } else {
                 drop(q);
                 self.play_music_locked(music);
@@ -984,7 +1010,7 @@ impl Player {
                 played.drain(0..extra);
             }
         }
-        self.emit(PlayerEvent::QueueChange);
+        self.emit(PlayerEvent::PlaybackStateChanged);
         self.load_locked(music);
     }
 
@@ -1305,11 +1331,6 @@ impl Player {
             .update(timeout_minutes, true, Instant::now());
         self.send_audio(AudioCmd::ControlWake);
 
-        if let Some(cb) = self.on_radio_played.lock().clone() {
-            let station_rec = station.clone();
-            let _ = crate::core::worker::spawn_work(move || cb(&station_rec));
-        }
-
         let player = Arc::clone(self);
         if !crate::core::worker::spawn_urgent(move || {
             if player.load_gen.load(Ordering::Relaxed) != my_gen {
@@ -1474,6 +1495,13 @@ impl Player {
                         if playing { "直播中" } else { "已暂停" },
                         station.name
                     ));
+                    if playing {
+                        // The hook only schedules work, capturing the restore epoch
+                        // while this acknowledgement still owns player control.
+                        if let Some(cb) = player.on_radio_played.lock().clone() {
+                            cb(&station);
+                        }
+                    }
                     player.emit(if playing {
                         PlayerEvent::Play
                     } else {
@@ -1774,7 +1802,7 @@ impl Player {
             Err(error) => eprintln!("读取歌词微调失败: {error}"),
         }
         self.store_lyric(lyric);
-        self.emit(PlayerEvent::QueueChange);
+        self.emit(PlayerEvent::LyricChanged);
     }
 
     // Called with control held. Queue pressure is temporary: preserve the item
@@ -1821,7 +1849,6 @@ impl Player {
         self.diagnose_failure(&reason);
         self.set_status(format!("播放失败: {reason}"));
         self.emit(PlayerEvent::Stop);
-        self.emit(PlayerEvent::QueueChange);
         *self.load_error.lock() = Some((error_generation, reason));
         self.emit(PlayerEvent::LoadFailed);
         self.send_audio(AudioCmd::ControlWake);
@@ -2316,6 +2343,24 @@ mod tests {
         player.playing.store(true, Ordering::Relaxed);
         player.desired_playing.store(true, Ordering::Relaxed);
         player.load_gen.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    #[test]
+    fn startup_checks_navigation_under_control_and_respects_a_changed_list() {
+        crate::test_support::with_deadlock_timeout(|| {
+            let fixture = TestDb::new();
+            let player = player(&fixture);
+            let nav = Mutex::new("other");
+            let songs = Arc::from([MusicInfo {
+                id: "startup".into(),
+                ..Default::default()
+            }]);
+            assert!(!player.play_startup_list_if("startup", songs, || {
+                assert!(player.control.try_lock().is_none());
+                *nav.lock() == "startup"
+            }));
+            assert!(player.current().is_none());
+        });
     }
 
     #[test]

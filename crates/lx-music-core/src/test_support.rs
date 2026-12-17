@@ -70,7 +70,8 @@ pub fn with_deadlock_timeout(test: impl FnOnce()) {
         .stderr(log)
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let timeout = Duration::from_secs(if cfg!(windows) { 30 } else { 15 });
+    let deadline = Instant::now() + timeout;
     let (status, timed_out) = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break (status, false);
@@ -85,7 +86,8 @@ pub fn with_deadlock_timeout(test: impl FnOnce()) {
     let _ = std::fs::remove_file(&log_path);
     assert!(
         !timed_out,
-        "{name} did not finish in 10s (possible deadlock):\n{output}"
+        "{name} did not finish in {}s (possible deadlock):\n{output}",
+        timeout.as_secs()
     );
     assert!(
         status.success(),

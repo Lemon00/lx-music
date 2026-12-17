@@ -90,9 +90,11 @@ fn draw_tools<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     } else if let Some(view) = &app.queue_view {
         let rect = centered_rect(88, 85, area);
         frame.render_widget(Clear, rect);
-        let songs: &[_] = match view.section {
-            lx_music_core::player::queue::QueueSection::Later => &view.snapshot.later,
-            _ => &view.snapshot.songs,
+        let later = view.section == lx_music_core::player::queue::QueueSection::Later;
+        let len = if later {
+            view.snapshot.later.len()
+        } else {
+            view.snapshot.songs.len()
         };
         let title = if let Some(name) = &view.name {
             format!("保存为歌单: {name} · Enter 确认 · Esc 取消")
@@ -106,16 +108,26 @@ fn draw_tools<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
                 }
             )
         };
-        let items = songs
-            .iter()
-            .enumerate()
-            .map(|(i, song)| ListItem::new(format!("{}. {}", i + 1, song.display_title())))
+        let height = usize::from(rect.height.saturating_sub(2));
+        let start = view
+            .selected
+            .saturating_sub(height / 2)
+            .min(len.saturating_sub(height));
+        let items = (start..(start + height).min(len))
+            .map(|i| {
+                let song = if later {
+                    &view.snapshot.later[i]
+                } else {
+                    &view.snapshot.songs[i]
+                };
+                ListItem::new(format!("{}. {}", i + 1, song.display_title()))
+            })
             .collect::<Vec<_>>();
         let list = List::new(items)
             .block(th.modal_block(title))
             .highlight_style(th.selected_row_style(true))
             .highlight_symbol("▸ ");
-        let mut selected = ListState::default().with_selected(Some(view.selected));
+        let mut selected = ListState::default().with_selected(Some(view.selected - start));
         frame.render_stateful_widget(list, rect, &mut selected);
     }
 }

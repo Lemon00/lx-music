@@ -37,7 +37,17 @@ impl DownloadWorker {
         sources: Arc<SourceHub>,
         settings: Arc<RuntimeSettings>,
     ) -> anyhow::Result<Self> {
-        let lease = Arc::new(db.lock_download_worker()?);
+        let lease = db.lock_download_worker()?;
+        Self::spawn_with_lease(db, sources, settings, lease)
+    }
+
+    pub(crate) fn spawn_with_lease(
+        db: Arc<Db>,
+        sources: Arc<SourceHub>,
+        settings: Arc<RuntimeSettings>,
+        lease: fs::File,
+    ) -> anyhow::Result<Self> {
+        let lease = Arc::new(lease);
         db.try_recover_downloads()?;
         let stop = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));

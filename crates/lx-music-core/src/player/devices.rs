@@ -38,6 +38,7 @@ impl Player {
         self.reopen_output_locked();
     }
 
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub(super) fn default_output_changed(self: &Arc<Self>, generation: u64) {
         let _control = self.control.lock();
         if self.load_gen.load(Ordering::Relaxed) != generation

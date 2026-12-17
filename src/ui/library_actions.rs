@@ -115,7 +115,12 @@ pub(super) fn song_menu(
         let state = state.clone();
         let music = music.clone();
         action(&items, &pop, "下载歌曲", move |_| {
-            state.enqueue_download(music.clone())
+            let group = state.navigation.current_list_id.lock().clone();
+            let music = music.clone();
+            let worker = state.clone();
+            crate::ui::spawn_action(state.clone(), false, move || {
+                worker.enqueue_download_in_group(music, &group);
+            });
         });
     }
     for (label, next) in [("下一首播放", true), ("加入稍后播放", false)] {

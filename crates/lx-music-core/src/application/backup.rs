@@ -87,6 +87,127 @@ mod tests {
     use crate::core::models::LIST_DEFAULT;
 
     #[test]
+    fn startup_and_restore_serialize_before_reading_navigation() {
+        crate::test_support::with_deadlock_timeout(|| {
+            let fixture = crate::test_support::TestDb::new();
+            let state = super::super::tests::app(&fixture);
+            let backup = state.capture_backup().unwrap();
+            let list = state.navigation.current_list_id.lock().clone();
+            let (ready, started) = crossbeam_channel::bounded(0);
+            let (enter, restoring) = crossbeam_channel::bounded(0);
+            std::thread::scope(|scope| {
+                let nav = state.navigation.current_list_id.lock();
+                let startup = scope.spawn(|| {
+                    let songs = Arc::from([MusicInfo {
+                        id: "startup".into(),
+                        ..Default::default()
+                    }]);
+                    state.player.play_startup_list_if(&list, songs, || {
+                        ready.send(()).unwrap();
+                        *state.navigation.current_list_id.lock() == list
+                    })
+                });
+                started.recv().unwrap();
+                let restore = scope.spawn(|| {
+                    enter.send(()).unwrap();
+                    state.restore_backup(&backup).unwrap();
+                });
+                restoring.recv().unwrap();
+                drop(nav);
+                assert!(startup.join().unwrap());
+                restore.join().unwrap();
+            });
+            assert!(state.player.current().is_none());
+            assert_eq!(state.player.queue_len(), 0);
+            state.player.shutdown();
+        });
+    }
+
+    #[test]
+    fn restore_rejects_another_frontends_late_shutdown_but_accepts_new_playback() {
+        crate::test_support::with_deadlock_timeout(|| {
+            let fixture = crate::test_support::TestDb::new();
+            let owner = super::super::tests::app(&fixture);
+            owner.settings.update(|s| s.is_save_play_time = true);
+            owner.persist_now().unwrap();
+            let backup = owner.capture_backup().unwrap();
+            let other = super::super::tests::app_with_db(
+                &fixture,
+                Arc::new(Db::open(owner.db.path().to_owned()).unwrap()),
+            );
+            other.player.play_music(MusicInfo {
+                id: "old".into(),
+                ..Default::default()
+            });
+            assert!(other.player.current_id_eq("old"));
+            owner.restore_backup(&backup).unwrap();
+            other.player.shutdown();
+            assert!(owner
+                .db
+                .read_kv(crate::core::db::backup::PLAYBACK_SESSION_KEY)
+                .unwrap()
+                .is_none());
+            owner.player.play_music(MusicInfo {
+                id: "new".into(),
+                ..Default::default()
+            });
+            owner.player.shutdown();
+            let restarted = super::super::tests::app(&fixture);
+            assert!(restarted.player.restore_session(false).unwrap());
+            assert!(restarted.player.current_id_eq("new"));
+            restarted.player.shutdown();
+        });
+    }
+
+    #[test]
+    fn restore_and_clear_invalidate_delayed_radio_jobs() {
+        let fixture = crate::test_support::TestDb::new();
+        let state = super::super::tests::app(&fixture);
+        let backup = state.capture_backup().unwrap();
+        let station = crate::radio::models::RadioStation {
+            uuid: "external".into(),
+            name: "station".into(),
+            url: "https://example.invalid/live".into(),
+            ..Default::default()
+        };
+        let late = state.radio.recent_job(station.clone());
+        state.restore_backup(&backup).unwrap();
+        late();
+        let store = state.radio.store().unwrap();
+        assert!(store.recent("").unwrap().is_empty());
+        state.radio.recent_job(station.clone())();
+        assert_eq!(store.recent("").unwrap().len(), 1);
+        let late = state.radio.recent_job(station);
+        state.radio.clear_recent().unwrap();
+        late();
+        assert!(store.recent("").unwrap().is_empty());
+        state.player.shutdown();
+    }
+
+    #[test]
+    fn invalid_song_duration_fails_preview_before_stopping_or_snapshotting() {
+        let fixture = crate::test_support::TestDb::new();
+        let state = super::super::tests::app(&fixture);
+        let mut backup = state.capture_backup().unwrap();
+        backup.database.lists[0].list.push(MusicInfo {
+            id: "long".into(),
+            duration_ms: u64::MAX,
+            ..Default::default()
+        });
+        let path = fixture.dir.join("bad-duration.json");
+        std::fs::write(&path, serde_json::to_vec(&backup).unwrap()).unwrap();
+        assert!(Backup::read(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("时长"));
+        state.player.set_stop_after_current(true);
+        assert!(state.restore_backup(&backup).is_err());
+        assert!(state.player.stop_after_current());
+        assert!(!state.backup_directory().exists());
+        state.player.shutdown();
+    }
+
+    #[test]
     fn oversized_settings_are_rejected_before_preview_or_snapshot() {
         let fixture = crate::test_support::TestDb::new();
         let state = super::super::tests::app(&fixture);
@@ -763,7 +884,7 @@ impl AppState {
         };
         let store = self.radio.store()?;
         self.radio.cancel_sync();
-        self.player.restore_library(|| {
+        self.player.restore_library(&operation, || {
             // Player has flushed history and session writes. Keep radio edits and
             // SQLite writers out until the restore (or its rollback) is durable.
             let mut user = store.lock_user_backup();
@@ -787,7 +908,10 @@ impl AppState {
                     Ok(())
                 },
             );
-            let Err(error) = result else { return Ok(()) };
+            let Err(error) = result else {
+                self.radio.invalidate_pending_recent();
+                return Ok(());
+            };
             let Some(previous_settings) = previous_settings else {
                 return Err(error);
             };

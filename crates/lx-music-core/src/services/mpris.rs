@@ -151,6 +151,8 @@ async fn run(
                 | PlayerEvent::LoadFailed
                 | PlayerEvent::Volume(_)
                 | PlayerEvent::QueueChange
+                | PlayerEvent::PlaybackStateChanged
+                | PlayerEvent::LyricChanged
                 | PlayerEvent::LiveMeta(_)
                 | PlayerEvent::Buffering(_) => {}
             }

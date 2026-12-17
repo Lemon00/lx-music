@@ -144,7 +144,25 @@ pub(in crate::ui) fn build_download_page(state: &Arc<AppState>) -> GtkBox {
     let mapped = subscription.clone();
     let incoming = progress.clone();
     let db = state.db.clone();
+    let poll_timer = Rc::new(RefCell::new(None));
+    let mapped_timer = poll_timer.clone();
+    let weak = Arc::downgrade(state);
     page.connect_map(move |_| {
+        if let Some(state) = weak.upgrade() {
+            state.poll_visible_downloads();
+        }
+        let weak = weak.clone();
+        *mapped_timer.borrow_mut() = Some(glib::timeout_add_local(
+            std::time::Duration::from_secs(2),
+            move || {
+                if let Some(state) = weak.upgrade() {
+                    if *state.navigation.page.lock() == Page::Download {
+                        state.poll_visible_downloads();
+                    }
+                }
+                glib::ControlFlow::Continue
+            },
+        ));
         let incoming = incoming.clone();
         *mapped.borrow_mut() = Some(db.subscribe(move |event| {
             if let DataEvent::DownloadProgress {
@@ -160,6 +178,9 @@ pub(in crate::ui) fn build_download_page(state: &Arc<AppState>) -> GtkBox {
     });
     let unmap_gen = dl_gen.clone();
     page.connect_unmap(move |_| {
+        if let Some(timer) = poll_timer.borrow_mut().take() {
+            timer.remove();
+        }
         subscription.borrow_mut().take();
         unmap_gen.fetch_add(1, Ordering::Relaxed);
         *last_downloads.borrow_mut() = (String::new(), 0);
@@ -425,8 +446,13 @@ fn download_row(state: &Arc<AppState>, task: &DownloadTask) -> (GtkBox, Progress
             let id = task.id.clone();
             let pop_c = pop.downgrade();
             pause.connect_clicked(move |_| {
-                if let Err(error) = state_p.downloads.pause(&id) {
-                    state_p.toast(format!("暂停失败: {error}"));
+                let state = state_p.clone();
+                let id = id.clone();
+                if !spawn_action(state.clone(), false, move || {
+                    if let Err(error) = state.downloads.pause(&id) {
+                        state.toast(format!("暂停失败: {error}"));
+                    }
+                }) {
                     return;
                 }
                 if let Some(pop) = pop_c.upgrade() {
@@ -441,8 +467,13 @@ fn download_row(state: &Arc<AppState>, task: &DownloadTask) -> (GtkBox, Progress
             let id = task.id.clone();
             let pop_c = pop.downgrade();
             resume.connect_clicked(move |_| {
-                if let Err(error) = state_r.downloads.resume(&id) {
-                    state_r.toast(format!("继续失败: {error}"));
+                let state = state_r.clone();
+                let id = id.clone();
+                if !spawn_action(state.clone(), false, move || {
+                    if let Err(error) = state.downloads.resume(&id) {
+                        state.toast(format!("继续失败: {error}"));
+                    }
+                }) {
                     return;
                 }
                 if let Some(pop) = pop_c.upgrade() {
@@ -473,8 +504,13 @@ fn download_row(state: &Arc<AppState>, task: &DownloadTask) -> (GtkBox, Progress
         let id = task.id.clone();
         let pop_c = pop.downgrade();
         remove.connect_clicked(move |_| {
-            if let Err(error) = state_r.downloads.remove(&id) {
-                state_r.toast(format!("移除失败: {error}"));
+            let state = state_r.clone();
+            let id = id.clone();
+            if !spawn_action(state.clone(), false, move || {
+                if let Err(error) = state.downloads.remove(&id) {
+                    state.toast(format!("移除失败: {error}"));
+                }
+            }) {
                 return;
             }
             if let Some(pop) = pop_c.upgrade() {

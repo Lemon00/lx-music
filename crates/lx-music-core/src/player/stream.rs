@@ -85,6 +85,53 @@ fn failed_route_falls_back_and_announces_only_decoded_success() {
     });
 }
 
+#[cfg(test)]
+#[test]
+fn cancellation_during_failed_request_does_not_report_interruption() {
+    crate::test_support::with_deadlock_timeout(|| {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/cancel", server.server_addr());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let responder_stopped = stopped.clone();
+        let responder = std::thread::spawn(move || {
+            let request = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            responder_stopped.store(true, Ordering::Release);
+            request.respond(tiny_http::Response::empty(500)).unwrap();
+        });
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let collected = events.clone();
+        let callbacks = LiveCallbacks {
+            on_route: Arc::new(move |_, _, phase| collected.lock().push(phase.to_string())),
+            on_meta: Arc::new(|_| {}),
+            on_buffering: Arc::new(|_| {}),
+            on_fatal: Arc::new(|_| {}),
+        };
+        let (init_tx, _init_rx) = mpsc::channel();
+        run_live_pipeline(
+            vec![ResolvedStream {
+                url,
+                kind: StreamKind::Progressive,
+            }],
+            None,
+            1,
+            Arc::new(AtomicU64::new(1)),
+            stopped,
+            PcmRing::new(),
+            callbacks,
+            init_tx,
+        );
+        responder.join().unwrap();
+
+        let events = events.lock();
+        assert!(events.iter().any(|phase| phase == "连接中"));
+        assert!(!events.iter().any(|phase| phase == "连接中断"));
+    });
+}
+
 #[derive(Clone)]
 pub struct LiveCallbacks {
     pub on_route: Arc<dyn Fn(usize, usize, &str) + Send + Sync>,
@@ -504,17 +551,25 @@ fn run_live_pipeline(
                     cancelled.clone(),
                 ),
             };
-            (callbacks.on_route)(index, reconnects + 1, "连接中断");
+            // Requests and decoder setup can fail at the same time the user
+            // cancels. Cancellation wins: don't publish an error transition
+            // or schedule a retry for a route that is no longer active.
+            if cancelled() {
+                pcm.finish(None);
+                return;
+            }
             match result {
                 Ok(StreamExit::Cancelled) => {
                     pcm.finish(None);
                     return;
                 }
                 Ok(StreamExit::EndedAfterAudio) => {
+                    (callbacks.on_route)(index, reconnects + 1, "连接中断");
                     last_err = "电台流意外中断".into();
                     reconnects += 1;
                 }
                 Err(err) => {
+                    (callbacks.on_route)(index, reconnects + 1, "连接中断");
                     last_err = err;
                     if !produced.get() {
                         // Never produced audio on this candidate: fall back to next candidate immediately.

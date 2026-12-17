@@ -24,6 +24,7 @@ pub struct DownloadService {
     settings: Arc<RuntimeSettings>,
     worker: Mutex<Option<DownloadWorker>>,
     closed: AtomicBool,
+    delegated: AtomicBool,
     sidecar_retry: Mutex<()>,
 }
 impl DownloadService {
@@ -34,6 +35,7 @@ impl DownloadService {
             settings,
             worker: Mutex::new(None),
             closed: AtomicBool::new(false),
+            delegated: AtomicBool::new(false),
             sidecar_retry: Mutex::new(()),
         }
     }
@@ -97,7 +99,8 @@ impl DownloadService {
         if !self.db.enqueue_download(&task)? {
             return Ok(EnqueueResult::AlreadyQueued);
         }
-        self.start_if_needed()?;
+        self.start_if_needed()
+            .map_err(|e| anyhow::anyhow!("任务已入库，调度器启动失败: {e}"))?;
         Ok(EnqueueResult::Added)
     }
 
@@ -118,6 +121,7 @@ impl DownloadService {
             "任务不存在、不能继续或同一路径已有下载任务"
         );
         self.start_if_needed()
+            .map_err(|e| anyhow::anyhow!("任务已恢复等待，调度器启动失败: {e}"))
     }
     pub fn remove(&self, id: &str) -> anyhow::Result<()> {
         anyhow::ensure!(self.db.remove_download(id)?, "任务已不存在");
@@ -168,13 +172,29 @@ impl DownloadService {
             return Ok(());
         }
         if !self.db.has_pending_downloads()? {
+            self.delegated.store(false, Ordering::Release);
             return Ok(());
         }
-        *worker = Some(DownloadWorker::spawn(
+        let Some(lease) = self.db.try_lock_download_worker()? else {
+            // The peer scheduler polls this shared queue even without our event bus.
+            self.delegated.store(true, Ordering::Release);
+            return Ok(());
+        };
+        *worker = Some(DownloadWorker::spawn_with_lease(
             self.db.clone(),
             self.sources.clone(),
             self.settings.clone(),
+            lease,
         )?);
+        self.delegated.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) fn poll_peer(&self) -> anyhow::Result<()> {
+        self.db.poll_external_downloads()?;
+        if self.delegated.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire) {
+            self.start_if_needed()?;
+        }
         Ok(())
     }
     pub fn stop(&self) {

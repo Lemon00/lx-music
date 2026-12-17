@@ -229,6 +229,49 @@ fn try_build_tuned_output(
     })
 }
 
+#[cfg(not(target_os = "linux"))]
+fn poll_output_device_change(
+    device_check: &mut std::time::Instant,
+    output_name: &str,
+    player: &std::sync::Weak<Player>,
+    sink_generation: Option<u64>,
+) -> bool {
+    if device_check.elapsed() < Duration::from_secs(2) {
+        return false;
+    }
+    *device_check = std::time::Instant::now();
+    let disconnected =
+        Player::output_devices().is_ok_and(|names| !names.iter().any(|name| name == output_name));
+    if !disconnected {
+        if let (Some(p), Some(generation)) = (player.upgrade(), sink_generation) {
+            if p.output_config.lock().0.is_empty() {
+                if let Some(default) = rodio::cpal::default_host()
+                    .default_output_device()
+                    .and_then(|device| device.name().ok())
+                {
+                    if default != output_name {
+                        p.default_output_changed(generation);
+                    }
+                }
+            }
+        }
+    }
+    disconnected
+}
+
+#[cfg(target_os = "linux")]
+fn poll_output_device_change(
+    _device_check: &mut std::time::Instant,
+    _output_name: &str,
+    _player: &std::sync::Weak<Player>,
+    _sink_generation: Option<u64>,
+) -> bool {
+    // CPAL's ALSA backend probes every PCM device on enumerate() and hardcodes
+    // `"default"` for default_output_device(), which can report false disconnects
+    // while playback is active. Rely on the stream error callback on Linux.
+    false
+}
+
 pub(super) fn spawn_audio_thread(
     player: std::sync::Weak<Player>,
     fx: Arc<SharedFx>,
@@ -253,28 +296,16 @@ pub(super) fn spawn_audio_thread(
             let mut loaded_path: Option<String> = None;
             let mut sink_generation: Option<u64> = None;
             loop {
-                if sink.is_some() {
+                let sink_is_playing = sink.as_ref().is_some_and(|s| !s.is_paused());
+                if sink_is_playing {
                     let mut disconnected = failed.swap(false, Ordering::AcqRel);
-                    if device_check.elapsed() >= Duration::from_secs(2) {
-                        device_check = std::time::Instant::now();
-                        if let Ok(names) = Player::output_devices() {
-                            disconnected |= !names.contains(&output_name);
-                        }
-                        if !disconnected {
-                            if let (Some(p), Some(generation)) = (player.upgrade(), sink_generation)
-                            {
-                                if p.output_config.lock().0.is_empty() {
-                                    if let Some(default) = rodio::cpal::default_host()
-                                        .default_output_device()
-                                        .and_then(|device| device.name().ok())
-                                    {
-                                        if default != output_name {
-                                            p.default_output_changed(generation);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    if !disconnected {
+                        disconnected = poll_output_device_change(
+                            &mut device_check,
+                            &output_name,
+                            &player,
+                            sink_generation,
+                        );
                     }
                     if disconnected {
                         if let Some(old) = sink.take() {
@@ -318,7 +349,7 @@ pub(super) fn spawn_audio_thread(
                     sink.as_ref().is_some_and(|s| !s.is_paused()),
                     std::time::Instant::now(),
                 );
-                if sink.is_some() {
+                if sink_is_playing {
                     timeout = Some(
                         timeout
                             .unwrap_or(Duration::from_millis(250))
@@ -416,6 +447,7 @@ pub(super) fn spawn_audio_thread(
                                     Ok((opened, name)) => {
                                         output = Some(opened);
                                         output_name = name;
+                                        device_check = std::time::Instant::now();
                                     }
                                     Err(e) => {
                                         eprintln!("open audio output: {e}");
@@ -517,6 +549,7 @@ pub(super) fn spawn_audio_thread(
                                     Ok((opened, name)) => {
                                         output = Some(opened);
                                         output_name = name;
+                                        device_check = std::time::Instant::now();
                                     }
                                     Err(e) => {
                                         eprintln!("open audio output: {e}");

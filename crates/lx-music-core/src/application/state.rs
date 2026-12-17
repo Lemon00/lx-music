@@ -34,6 +34,7 @@ pub struct AppState {
     backup_lock: Mutex<()>,
     pub events: EventBus<AppEvent>,
     pub downloads: DownloadService,
+    polling_downloads: AtomicBool,
     pub library: LibraryService,
     pub radio: Arc<RadioService>,
     pub tool_jobs: Arc<super::commands::ToolJobs>,
@@ -108,9 +109,12 @@ impl AppState {
         {
             let radio_resolve = radio.clone();
             let radio_recent = radio.clone();
-            player.set_radio_hooks(
+            player.set_radio_scheduler(
                 Arc::new(move |station| radio_resolve.resolve_candidates(station)),
-                Arc::new(move |station| radio_recent.record_recent(station)),
+                Arc::new(move |station| {
+                    let _ =
+                        crate::core::worker::spawn_work(radio_recent.recent_job(station.clone()));
+                }),
             );
         }
         Arc::new_cyclic(|weak: &Weak<AppState>| {
@@ -124,6 +128,7 @@ impl AppState {
                 backup_lock: Mutex::new(()),
                 events: EventBus::default(),
                 navigation: NavigationState::new(&settings),
+                polling_downloads: AtomicBool::new(false),
                 downloads: DownloadService::new(
                     db.clone(),
                     sources.clone(),
@@ -529,11 +534,34 @@ impl AppState {
 
     pub fn enqueue_download(&self, music: MusicInfo) {
         let group = self.navigation.current_list_id.lock().clone();
-        match self.downloads.enqueue(music, &group) {
+        self.enqueue_download_in_group(music, &group);
+    }
+
+    pub fn enqueue_download_in_group(&self, music: MusicInfo, group: &str) {
+        match self.downloads.enqueue(music, group) {
             Ok(EnqueueResult::Added) => self.toast("已加入下载队列，后台开始拉取"),
             Ok(EnqueueResult::AlreadyQueued) => self.toast("已在下载队列中"),
             Ok(EnqueueResult::AlreadyExists) => self.toast("文件已存在，已跳过"),
             Err(error) => self.toast(format!("加入下载队列失败: {error}")),
+        }
+    }
+
+    /// Called only by visible download pages. Never queue a second probe behind
+    /// a slow database operation or keep an otherwise closed frontend alive.
+    pub fn poll_visible_downloads(&self) {
+        if self.polling_downloads.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = self.self_weak.clone();
+        if !crate::core::worker::spawn_work(move || {
+            if let Some(state) = weak.upgrade() {
+                if let Err(error) = state.downloads.poll_peer() {
+                    eprintln!("检查外部下载变化失败: {error}");
+                }
+                state.polling_downloads.store(false, Ordering::Release);
+            }
+        }) {
+            self.polling_downloads.store(false, Ordering::Release);
         }
     }
 
@@ -608,10 +636,14 @@ mod tests {
     }
 
     pub(super) fn app(fixture: &crate::test_support::TestDb) -> Arc<AppState> {
+        app_with_db(fixture, fixture.db())
+    }
+
+    pub(super) fn app_with_db(fixture: &crate::test_support::TestDb, db: Arc<Db>) -> Arc<AppState> {
         let file = SettingsFile::new(fixture.dir.join("settings.json"));
         let settings = Arc::new(RuntimeSettings::new(file.load().unwrap()));
         let sources = Arc::new(SourceHub::with_registry(
-            fixture.db(),
+            db.clone(),
             settings.clone(),
             crate::source::registry::UserApiRegistry::new(
                 fixture.dir.join("apis.json"),
@@ -619,9 +651,9 @@ mod tests {
             ),
         ));
         let player =
-            Player::with_resources(fixture.db(), settings.clone(), Arc::new(OfflineResources))
+            Player::with_resources(db.clone(), settings.clone(), Arc::new(OfflineResources))
                 .unwrap();
-        AppState::from_components(fixture.db(), settings, sources, player, file)
+        AppState::from_components(db, settings, sources, player, file)
     }
 
     #[test]
@@ -745,6 +777,112 @@ mod tests {
         }
         assert_eq!(state.sources.endpoint(), "http://localhost:8787/base");
         state.player.shutdown();
+    }
+
+    #[test]
+    fn shared_download_lease_delegates_and_external_writes_refresh_once() {
+        use crate::core::models::DownloadStatus;
+        let fixture = crate::test_support::TestDb::new();
+        let state = app(&fixture);
+        let other = Db::open(state.db.path().to_path_buf()).unwrap();
+        let _lease = other.lock_download_worker().unwrap();
+        state.db.poll_external_downloads().unwrap();
+        state.settings.update(|s| {
+            s.download_enable = true;
+            s.download_save_path = fixture.dir.to_string_lossy().into_owned();
+        });
+        let song = MusicInfo {
+            id: "job-song".into(),
+            name: "a".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            state.downloads.enqueue(song, "group").unwrap(),
+            EnqueueResult::Added
+        );
+        let mut task = other.download_list().unwrap().tasks.remove(0);
+        state.downloads.pause(&task.id).unwrap();
+        state.downloads.resume(&task.id).unwrap();
+        assert!(!state.db.poll_external_downloads().unwrap());
+        let revision = state.db.download_revision();
+        assert!(other.claim_download(&task.id).unwrap());
+        task.status = DownloadStatus::Completed;
+        other.finish_download(&task).unwrap();
+        assert!(state.db.poll_external_downloads().unwrap());
+        assert!(!state.db.poll_external_downloads().unwrap());
+        assert_eq!(state.db.download_revision(), revision + 1);
+        assert_eq!(
+            state.db.download_status(&task.id),
+            Some(DownloadStatus::Completed)
+        );
+        state.player.shutdown();
+    }
+
+    #[test]
+    #[ignore = "offline 10k/50k library benchmark; run explicitly with release-fast"]
+    fn library_queue_benchmark() {
+        use crate::core::models::LIST_DEFAULT;
+        use crate::player::queue::QueueSection;
+        use std::time::Instant;
+        for n in [10_000, 50_000] {
+            let fixture = crate::test_support::TestDb::new();
+            let state = app(&fixture);
+            let songs: Arc<[MusicInfo]> = (0..n)
+                .map(|i| MusicInfo {
+                    id: format!("s-{i}"),
+                    name: format!("song {i}"),
+                    meta: Some(serde_json::json!({"payload": "x".repeat(2048)})),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+                .into();
+            state.db.add_musics(LIST_DEFAULT, &songs, false).unwrap();
+            for page in 1..=3 {
+                let start = Instant::now();
+                let local = state.sources.search("song", "local", page).unwrap().0;
+                let elapsed = start.elapsed();
+                let start = Instant::now();
+                let list = state
+                    .db
+                    .search_list_musics(LIST_DEFAULT, "song", page)
+                    .unwrap();
+                eprintln!(
+                    "n={n} page={page} local={elapsed:?} list={:?}",
+                    start.elapsed()
+                );
+                assert_eq!(
+                    (local.total, local.list.len(), list.songs.len()),
+                    (n, 30, 100)
+                );
+                assert_eq!(local.list[0].id, format!("s-{}", (page - 1) * 30));
+                assert_eq!(list.songs[0].id, format!("s-{}", (page - 1) * 100));
+            }
+            state.settings.update(|s| s.auto_skip_on_error = false);
+            let start = Instant::now();
+            state.player.play_list(LIST_DEFAULT, songs.clone(), 0);
+            let play = start.elapsed();
+            state.player.stop();
+            let before = state.player.queue_snapshot();
+            let start = Instant::now();
+            state
+                .player
+                .move_queue_item(before.key(QueueSection::Playlist, 5), 4)
+                .unwrap();
+            let moved = start.elapsed();
+            let snapshot = state.player.queue_snapshot();
+            let start = Instant::now();
+            state
+                .player
+                .remove_queue_item(snapshot.key(QueueSection::Playlist, 4))
+                .unwrap();
+            eprintln!(
+                "n={n} play={play:?} move={moved:?} remove={:?}",
+                start.elapsed()
+            );
+            assert!(std::ptr::eq(&snapshot.songs[4], &songs[5]));
+            assert_eq!(state.player.queue_len(), songs.len() - 1);
+            state.player.shutdown();
+        }
     }
 
     #[test]

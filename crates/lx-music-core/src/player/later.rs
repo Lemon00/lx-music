@@ -38,13 +38,24 @@ impl Player {
 
     pub fn remove_later(&self, id: &str) {
         let _control = self.control.lock();
-        self.later.lock().retain(|music| music.id != id);
+        let mut later = self.later.lock();
+        let len = later.len();
+        later.retain(|music| music.id != id);
+        if later.len() == len {
+            return;
+        }
+        drop(later);
         self.emit(PlayerEvent::QueueChange);
     }
 
     pub fn clear_later(&self) {
         let _control = self.control.lock();
-        self.later.lock().clear();
+        let mut later = self.later.lock();
+        if later.is_empty() {
+            return;
+        }
+        later.clear();
+        drop(later);
         self.emit(PlayerEvent::QueueChange);
     }
 
@@ -55,7 +66,10 @@ impl Player {
                 return false;
             };
             match self.db.check_disliked(&music) {
-                Ok(true) => continue,
+                Ok(true) => {
+                    self.emit(PlayerEvent::QueueChange);
+                    continue;
+                }
                 Ok(false) => {}
                 Err(error) => {
                     self.later.lock().push_front(music);

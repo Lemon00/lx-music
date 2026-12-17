@@ -86,6 +86,12 @@ pub enum Popup {
 }
 
 pub enum AsyncMsg {
+    LibraryLoaded {
+        generation: u64,
+        revision: u64,
+        result: anyhow::Result<Vec<(Playlist, usize)>>,
+    },
+    HistoryCleared(anyhow::Result<()>),
     ToolsDone {
         generation: u64,
         result: anyhow::Result<ToolPage>,
@@ -210,7 +216,10 @@ pub struct App {
     // Tab 2: Playlists
     pub playlists: Vec<(Playlist, usize)>,
     pub playlist_idx: usize,
-    pub playlist_songs: Vec<MusicInfo>,
+    pub playlist_songs: Arc<[MusicInfo]>,
+    library_generation: u64,
+    library_loading: bool,
+    requested_list: Option<String>,
     pub playlist_song_idx: usize,
     pub playlist_focus_right: bool,
     pub playlist_query: String,
@@ -249,6 +258,7 @@ pub struct App {
     pub downloads: Vec<DownloadTask>,
     pub download_idx: usize,
     download_revision: u64,
+    next_download_poll: Instant,
     download_loading: bool,
     download_progress: Option<Subscription<DataEvent>>,
     download_running: std::collections::HashMap<String, usize>,
@@ -311,7 +321,10 @@ impl App {
             search_history_idx: 0,
             playlists: Vec::new(),
             playlist_idx: 0,
-            playlist_songs: Vec::new(),
+            playlist_songs: Arc::from([]),
+            library_generation: 0,
+            library_loading: false,
+            requested_list: None,
             playlist_song_idx: 0,
             playlist_focus_right: true,
             playlist_query: String::new(),
@@ -344,6 +357,7 @@ impl App {
             downloads: Vec::new(),
             download_idx: 0,
             download_revision: 0,
+            next_download_poll: Instant::now(),
             download_loading: false,
             download_progress: None,
             download_running: Default::default(),
@@ -354,11 +368,11 @@ impl App {
             radio_gen: Arc::new(AtomicU64::new(0)),
             lyric_fetched_for: None,
         };
-        app.refresh_library();
         app.refresh_history();
         app.refresh_user_apis();
         app.ensure_current_lyric_loaded();
         app.restore_startup_search();
+        app.refresh_library();
         app
     }
 
@@ -443,6 +457,11 @@ impl App {
     }
 
     pub fn on_tick(&mut self) {
+        if self.tab == Tab::Downloads && Instant::now() >= self.next_download_poll {
+            self.next_download_poll = Instant::now() + Duration::from_secs(2);
+            self.state.poll_visible_downloads();
+            self.refresh_downloads();
+        }
         self.tick = self.tick.wrapping_add(1);
         let playing = self.state.player.is_playing();
         if self.fx.fx_enabled {
@@ -485,7 +504,7 @@ impl App {
                 .chain(&self.spectrum_peaks)
                 .any(|v| *v > 0.0);
         let loading = self.state.player.is_loading()
-            || self.playlist_loading
+            || (self.tab == Tab::Playlists && (self.playlist_loading || self.library_loading))
             || (self.tab == Tab::Search && self.search_loading)
             || (self.tab == Tab::Leaderboard && self.board_loading)
             || (self.tab == Tab::SongList && self.songlist_loading)
@@ -505,6 +524,7 @@ impl App {
         frame
             .into_iter()
             .chain(toast)
+            .chain((self.tab == Tab::Downloads).then_some(self.next_download_poll))
             .min()
             .map(|at| at.saturating_duration_since(now))
     }
@@ -521,7 +541,10 @@ impl App {
     }
 
     pub fn on_player_event(&mut self, ev: PlayerEvent) {
-        if matches!(ev, PlayerEvent::QueueChange) {
+        if matches!(
+            ev,
+            PlayerEvent::QueueChange | PlayerEvent::PlaybackStateChanged
+        ) {
             if let Some(view) = self.queue_view.as_mut() {
                 view.snapshot = self.state.player.queue_snapshot();
                 let len = match view.section {
@@ -544,6 +567,33 @@ impl App {
 
     pub fn on_async(&mut self, msg: AsyncMsg) {
         match msg {
+            AsyncMsg::LibraryLoaded {
+                generation,
+                revision,
+                result,
+            } => {
+                if generation != self.library_generation || self.tab != Tab::Playlists {
+                    return;
+                }
+                self.library_loading = false;
+                if revision != self.state.db.revision() {
+                    self.refresh_library();
+                    return;
+                }
+                match result {
+                    Ok(lists) => self.install_library(lists),
+                    Err(error) => self.show_toast(format!("读取歌单列表失败: {error}")),
+                }
+            }
+            AsyncMsg::HistoryCleared(result) => match result {
+                Ok(()) => {
+                    self.search_history.clear();
+                    self.search_history_idx = 0;
+                    self.refresh_history();
+                    self.show_toast("已清空搜索历史");
+                }
+                Err(error) => self.show_toast(format!("清空失败: {error}")),
+            },
             AsyncMsg::ToolsDone { generation, result } => self.on_tools_done(generation, result),
             AsyncMsg::ToolCommandDone { generation, result } => {
                 self.on_tool_command_done(generation, result)
@@ -562,7 +612,7 @@ impl App {
                             self.refresh_playlist_songs();
                             return;
                         }
-                        self.playlist_songs = page.songs;
+                        self.playlist_songs = page.songs.into();
                         self.playlist_has_more = page.has_more;
                         self.playlist_song_idx = self
                             .playlist_song_idx
@@ -576,6 +626,7 @@ impl App {
                     return;
                 }
                 self.search_loading = false;
+                self.refresh_history();
                 match result {
                     Ok((list, total)) => {
                         self.search_results = list;
@@ -590,6 +641,7 @@ impl App {
                     return;
                 }
                 self.search_loading = false;
+                self.refresh_history();
                 match result {
                     Ok(lists) => {
                         self.search_total = lists.len() as u32;
@@ -770,20 +822,40 @@ impl App {
     }
 
     pub fn refresh_library(&mut self) {
-        if let Ok(lists) = self.state.db.lists_with_counts() {
-            // Preserve the selected list when a preceding list is removed.
-            let selected = self.playlists.get(self.playlist_idx).map(|(pl, _)| &pl.id);
-            if let Some(index) =
-                selected.and_then(|id| lists.iter().position(|(pl, _)| &pl.id == id))
-            {
-                self.playlist_idx = index;
-            }
-            self.playlists = lists;
-            if self.playlist_idx >= self.playlists.len() {
-                self.playlist_idx = self.playlists.len().saturating_sub(1);
-            }
-            self.refresh_playlist_songs();
+        if self.tab != Tab::Playlists || self.library_loading {
+            return;
         }
+        let db = self.state.db.clone();
+        let tx = self.async_tx.clone();
+        self.library_generation = self.library_generation.wrapping_add(1);
+        let generation = self.library_generation;
+        let revision = db.revision();
+        self.library_loading = worker::spawn_work(move || {
+            let _ = tx.send(AsyncMsg::LibraryLoaded {
+                generation,
+                revision,
+                result: db.lists_with_counts(),
+            });
+        });
+        if !self.library_loading {
+            self.show_toast("后台任务繁忙，请稍后重试");
+        }
+    }
+
+    fn install_library(&mut self, lists: Vec<(Playlist, usize)>) {
+        // Preserve the selected list when a preceding list is removed.
+        let requested = self.requested_list.take();
+        let selected = requested
+            .as_ref()
+            .or_else(|| self.playlists.get(self.playlist_idx).map(|(pl, _)| &pl.id));
+        if let Some(index) = selected.and_then(|id| lists.iter().position(|(pl, _)| &pl.id == id)) {
+            self.playlist_idx = index;
+        }
+        self.playlists = lists;
+        if self.playlist_idx >= self.playlists.len() {
+            self.playlist_idx = self.playlists.len().saturating_sub(1);
+        }
+        self.refresh_playlist_songs();
     }
 
     fn refresh_playlist_songs(&mut self) {
@@ -804,7 +876,7 @@ impl App {
         self.playlist_has_more = false;
         // Release the previous result and disable actions until the new view
         // arrives, so switching lists cannot act on songs from the old list.
-        self.playlist_songs = Vec::new();
+        self.playlist_songs = Arc::from([]);
         self.playlist_loading = list_id.is_some();
         let Some(list_id) = list_id else {
             return;
@@ -1062,6 +1134,13 @@ impl App {
     }
 
     fn switch_tab(&mut self, tab: Tab) {
+        if self.tab == Tab::Playlists && tab != self.tab {
+            self.library_generation = self.library_generation.wrapping_add(1);
+            self.library_loading = false;
+            self.requested_list = None;
+            self.playlist_gen.fetch_add(1, Ordering::Relaxed);
+            self.playlist_loading = false;
+        }
         if tab != Tab::Downloads {
             self.download_progress = None;
         }
@@ -1098,6 +1177,8 @@ impl App {
                     }
                 }));
                 // A second frontend has its own revision counter and event bus.
+                self.next_download_poll = Instant::now() + Duration::from_secs(2);
+                self.state.poll_visible_downloads();
                 self.download_revision = 0;
                 self.refresh_downloads();
             }
@@ -1310,12 +1391,13 @@ impl App {
                     return;
                 }
                 KeyCode::Char('c') => {
-                    if let Err(error) = self.state.db.clear_history() {
-                        self.show_toast(format!("清空失败: {error}"));
-                        return;
+                    let db = self.state.db.clone();
+                    let tx = self.async_tx.clone();
+                    if !worker::spawn_work(move || {
+                        let _ = tx.send(AsyncMsg::HistoryCleared(db.clear_history()));
+                    }) {
+                        self.show_toast("后台任务繁忙，请稍后重试");
                     }
-                    self.refresh_history();
-                    self.show_toast("已清空搜索历史");
                     return;
                 }
                 _ => {}
@@ -1442,7 +1524,7 @@ impl App {
                     if let Some((pl, _)) = self.playlists.get(self.playlist_idx) {
                         if !self.playlist_songs.is_empty() {
                             let list_id = pl.id.clone();
-                            let songs: Arc<[MusicInfo]> = self.playlist_songs.clone().into();
+                            let songs = self.playlist_songs.clone();
                             self.state
                                 .play_from_list(&list_id, songs, self.playlist_song_idx);
                         }
@@ -1698,43 +1780,32 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') if len > 0 => {
                 self.download_idx = (self.download_idx + len - 1) % len;
             }
-            KeyCode::Char('p') => {
+            KeyCode::Char('p' | 'x') | KeyCode::Delete => {
                 if let Some(task) = self.downloads.get(self.download_idx) {
-                    let res = match task.status {
-                        DownloadStatus::Pause | DownloadStatus::Error => {
-                            self.state.downloads.resume(&task.id)
-                        }
-                        DownloadStatus::Waiting | DownloadStatus::Run => {
-                            self.state.downloads.pause(&task.id)
-                        }
-                        DownloadStatus::Completed => {
-                            let state = self.state.clone();
-                            let id = task.id.clone();
-                            if !lx_music_core::core::worker::spawn_work(move || {
-                                match state.downloads.retry_sidecars(&id) {
-                                    Ok(()) => state.toast("歌词已保存"),
-                                    Err(error) => state.toast(format!("歌词重试失败: {error}")),
-                                }
-                            }) {
-                                self.show_toast("后台任务繁忙，请重试");
+                    let state = self.state.clone();
+                    let id = task.id.clone();
+                    let status = task.status;
+                    let remove = key.code != KeyCode::Char('p');
+                    if !worker::spawn_work(move || {
+                        let result = match status {
+                            _ if remove => state.downloads.remove(&id).map(|_| "已移除下载任务"),
+                            DownloadStatus::Pause | DownloadStatus::Error => {
+                                state.downloads.resume(&id).map(|_| "已恢复下载")
                             }
-                            return;
+                            DownloadStatus::Waiting | DownloadStatus::Run => {
+                                state.downloads.pause(&id).map(|_| "已暂停下载")
+                            }
+                            DownloadStatus::Completed => {
+                                state.downloads.retry_sidecars(&id).map(|_| "歌词已保存")
+                            }
+                        };
+                        match result {
+                            Ok(msg) => state.toast(msg),
+                            Err(error) => state.toast(format!("操作失败: {error}")),
                         }
-                    };
-                    if let Err(e) = res {
-                        self.show_toast(format!("操作失败: {e}"));
+                    }) {
+                        self.show_toast("后台任务繁忙，请重试");
                     }
-                    self.refresh_downloads();
-                }
-            }
-            KeyCode::Char('x') | KeyCode::Delete => {
-                if let Some(task) = self.downloads.get(self.download_idx) {
-                    if let Err(error) = self.state.downloads.remove(&task.id) {
-                        self.show_toast(format!("移除失败: {error}"));
-                        return;
-                    }
-                    self.refresh_downloads();
-                    self.show_toast("已移除下载任务");
                 }
             }
             _ => {}
@@ -1897,17 +1968,10 @@ impl App {
     }
 
     fn enqueue_download(&mut self, song: MusicInfo, group: &str) {
-        match self.state.downloads.enqueue(song, group) {
-            Ok(res) => {
-                use lx_music_core::application::downloads::EnqueueResult;
-                let msg = match res {
-                    EnqueueResult::Added => "已加入下载队列",
-                    EnqueueResult::AlreadyQueued => "已在下载队列中",
-                    EnqueueResult::AlreadyExists => "本地文件已存在",
-                };
-                self.show_toast(msg);
-            }
-            Err(e) => self.show_toast(format!("下载失败: {e}")),
+        let state = self.state.clone();
+        let group = group.to_owned();
+        if !worker::spawn_work(move || state.enqueue_download_in_group(song, &group)) {
+            self.show_toast("后台任务繁忙，请重试");
         }
     }
 
@@ -1926,19 +1990,15 @@ impl App {
         let source = SEARCH_SOURCES[self.search_source_idx];
         let is_songlist = self.search_is_songlist;
         self.search_loading = true;
-        if let Err(error) = self.state.db.save_search_history(&keyword) {
-            self.search_loading = false;
-            self.show_toast(format!("保存搜索历史失败: {error}"));
-            return;
-        }
-        self.refresh_history();
-
+        let db = self.state.db.clone();
         let sources = self.state.sources.clone();
         let tx = self.async_tx.clone();
         if !worker::spawn_work(move || {
             let source_id = source.map(|s| s.id()).unwrap_or("all");
             if is_songlist {
-                let res = sources.search_songlists(&keyword, source_id, page);
+                let res = db
+                    .save_search_history(&keyword)
+                    .and_then(|_| sources.search_songlists(&keyword, source_id, page));
                 let _ = tx.send(AsyncMsg::SearchSongListDone { gen, result: res });
             } else {
                 let res = sources

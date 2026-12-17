@@ -358,6 +358,32 @@ fn station(id: &str) -> RadioStation {
 }
 
 #[test]
+fn radio_recent_requires_a_successful_current_audio_ack() {
+    with_deadlock_timeout(|| {
+        let f = Fixture::new();
+        let (tx, rx) = mpsc::channel();
+        *f.player.on_radio_played.lock() = Some(Arc::new(move |station| {
+            tx.send(station.uuid.clone()).unwrap()
+        }));
+        f.start_radio().reply.send(Vec::new()).unwrap();
+        f.wait_workers();
+        assert!(rx.try_recv().is_err());
+        f.drain();
+        let pending = f.decode(f.start_radio());
+        f.player.stop();
+        let _ = pending.reply.send(Ok(()));
+        f.wait_workers();
+        assert!(rx.try_recv().is_err());
+        f.drain();
+        let pending = f.decode(f.start_radio());
+        assert!(rx.try_recv().is_err());
+        f.acknowledge(pending);
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), "one");
+        assert!(rx.try_recv().is_err());
+    });
+}
+
+#[test]
 fn radio_playing_toggle_disconnects_and_preserves_song_queue() {
     with_deadlock_timeout(|| {
         let f = Fixture::new();
@@ -366,7 +392,7 @@ fn radio_playing_toggle_disconnects_and_preserves_song_queue() {
             ..Default::default()
         }]
         .into();
-        *f.player.queue.lock() = songs.clone();
+        *f.player.queue.lock() = songs.clone().into();
         let generation = f.connect(f.start_radio());
         f.drain();
         f.player.toggle();

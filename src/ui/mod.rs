@@ -69,6 +69,8 @@ struct MainUi {
     window: ApplicationWindow,
     state: Arc<AppState>,
     nav_buttons: Rc<RefCell<Vec<(Page, Button)>>>,
+    badge_loading: Cell<bool>,
+    badge_revision: Cell<u64>,
     lightweight_btn: Button,
     toast: Label,
     /// Bumped per toast so an older hide timer cannot clear a newer message.
@@ -206,19 +208,49 @@ impl MainUi {
     }
 
     fn refresh_download_badge(&self) {
-        let count = match pending_download_count(&self.state) {
-            Ok(count) => count,
-            Err(error) => {
-                self.state.toast(format!("读取下载数量失败: {error}"));
-                return;
-            }
-        };
+        let revision = self.state.db.download_revision();
+        if self.badge_revision.get() == revision || self.badge_loading.replace(true) {
+            return;
+        }
+        let state = self.state.clone();
+        if !spawn_action(state.clone(), false, move || {
+            let result = pending_download_count(&state);
+            glib::idle_add_once(move || {
+                let Some(ui) = MAIN_UI.with(|slot| slot.borrow().clone()) else {
+                    return;
+                };
+                if !Arc::ptr_eq(&ui.state, &state) {
+                    return;
+                }
+                ui.badge_loading.set(false);
+                if revision != state.db.download_revision() {
+                    ui.refresh_download_badge();
+                    return;
+                }
+                match result {
+                    Ok(count) => {
+                        ui.badge_revision.set(revision);
+                        ui.set_download_badge(&count.to_string());
+                    }
+                    Err(error) => {
+                        ui.set_download_badge("?");
+                        state.toast(format!("读取下载数量失败: {error}"));
+                    }
+                }
+            });
+        }) {
+            self.badge_loading.set(false);
+            self.set_download_badge("?");
+        }
+    }
+
+    fn set_download_badge(&self, text: &str) {
         for (page, btn) in self.nav_buttons.borrow().iter() {
             if *page != Page::Download {
                 continue;
             }
             if let Some(badge) = named_widget::<Label>(btn, "nav-badge") {
-                badge.set_text(&count.to_string());
+                badge.set_text(text);
             }
         }
     }
@@ -550,6 +582,11 @@ fn resize_player_window(window: &ApplicationWindow, width: i32, height: i32) {
     } else {
         minimum_height
     });
+    if window.default_size() == (width, height)
+        && (window.width(), window.height()) != (width, height)
+    {
+        window.set_default_size(-1, -1);
+    }
     window.set_default_size(width, height);
     #[cfg(target_os = "windows")]
     {
@@ -680,6 +717,7 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
 
     {
         let mini_mode = Rc::new(std::cell::Cell::new(false));
+        let mini_gen = Rc::new(Cell::new(0u64));
         let saved_size = Rc::new(Cell::new((win_w, win_h, false, false)));
         let win_m = window.downgrade();
         let search_m = search_capsule.downgrade();
@@ -690,6 +728,8 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
             else {
                 return;
             };
+            let gen = mini_gen.get().wrapping_add(1);
+            mini_gen.set(gen);
             let next = !mini_mode.get();
             mini_mode.set(next);
             if next {
@@ -701,8 +741,12 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
                     (win_m.width(), win_m.height())
                 };
                 saved_size.set((w.max(820), h.max(540), maximized, fullscreen));
-                win_m.unfullscreen();
-                win_m.unmaximize();
+                if fullscreen {
+                    win_m.unfullscreen();
+                }
+                if maximized {
+                    win_m.unmaximize();
+                }
                 win_m.add_css_class("lx-mini");
                 search_m.set_visible(false);
                 body_m.set_visible(false);
@@ -711,7 +755,51 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
                 btn_m.add_css_class("active");
                 btn_m.set_label("展开");
                 btn_m.set_tooltip_text(Some("退出迷你播放器模式"));
-                resize_player_window(&win_m, 560, 0);
+                if maximized || fullscreen {
+                    let frames = Cell::new(0u8);
+                    let unmaximized_frames = Cell::new(0u8);
+                    let mini_gen_cb = mini_gen.clone();
+                    win_m.add_tick_callback(move |window, _| {
+                        if mini_gen_cb.get() != gen || !window.has_css_class("lx-mini") {
+                            return glib::ControlFlow::Break;
+                        }
+                        let count = frames.get();
+                        if window.is_maximized() || window.is_fullscreen() {
+                            if count == 10 {
+                                if window.is_fullscreen() {
+                                    window.unfullscreen();
+                                }
+                                if window.is_maximized() {
+                                    window.unmaximize();
+                                }
+                            }
+                            if count < 60 {
+                                frames.set(count + 1);
+                                return glib::ControlFlow::Continue;
+                            }
+                            resize_player_window(window, 560, 0);
+                            return glib::ControlFlow::Break;
+                        }
+                        let unmax = unmaximized_frames.get();
+                        if window.width() <= 640 && window.height() <= 220 {
+                            return glib::ControlFlow::Break;
+                        }
+                        if unmax == 0 || unmax % 5 == 0 {
+                            resize_player_window(window, 560, 0);
+                        }
+                        if count >= 60 {
+                            if unmax % 5 != 0 {
+                                resize_player_window(window, 560, 0);
+                            }
+                            return glib::ControlFlow::Break;
+                        }
+                        frames.set(count + 1);
+                        unmaximized_frames.set(unmax.saturating_add(1));
+                        glib::ControlFlow::Continue
+                    });
+                } else {
+                    resize_player_window(&win_m, 560, 0);
+                }
             } else {
                 let (w, h, maximized, fullscreen) = saved_size.get();
                 win_m.remove_css_class("lx-mini");
@@ -768,6 +856,8 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
 
     let lyric_win: Rc<RefCell<Option<Window>>> = Rc::new(RefCell::new(None));
     let ui = Rc::new(MainUi {
+        badge_loading: Cell::new(false),
+        badge_revision: Cell::new(0),
         _data_events: state.db.subscribe(|event| {
             bus::emit(match event {
                 crate::core::events::DataEvent::LibraryChanged => UiWake::Data,
@@ -801,6 +891,7 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
     });
     MAIN_UI.with(|slot| *slot.borrow_mut() = Some(ui.clone()));
     bus::set_handler(wake_handler);
+    ui.refresh_download_badge();
     ui.show_current_page();
 
     // Design review helper: prefill and run a search so the populated layout can
