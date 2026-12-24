@@ -84,7 +84,7 @@ mod tests {
             id: "original".into(),
             ..Default::default()
         };
-        db.create_playlist_snapshot("original", &[music.clone()])
+        db.create_playlist_snapshot("original", std::slice::from_ref(&music))
             .unwrap();
         db.set_lyric_offset(&music.id, 1200).unwrap();
         db.try_set_kv(

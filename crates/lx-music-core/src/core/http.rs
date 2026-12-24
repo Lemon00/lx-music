@@ -11,6 +11,8 @@ use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Release-derived user agent shared by all generic requests.
+pub const USER_AGENT: &str = concat!("lx-music-gtk/", env!("LX_MUSIC_VERSION"));
 
 /// A REST base is extended with /search, /lyric, etc. Query strings and
 /// fragments would swallow those suffixes instead of selecting an endpoint.
@@ -134,7 +136,7 @@ impl HttpClient {
     }
 
     pub fn client(&self) -> anyhow::Result<Client> {
-        self.client_with("lx-music-gtk/0.1", REQUEST_TIMEOUT)
+        self.client_with(USER_AGENT, REQUEST_TIMEOUT)
     }
 
     pub fn get(&self, url: &str) -> Result<Response, String> {
@@ -240,6 +242,43 @@ mod tests {
             s.proxy_enable = false;
             assert_eq!(proxy_fingerprint(&s).unwrap(), "");
         }
+    }
+
+    #[test]
+    fn blocking_timeout_bounds_each_read_not_the_whole_body() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            // Six bytes over ~700ms: far longer than the 250ms client timeout,
+            // but each individual read completes within it.
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            for _ in 0..6 {
+                stream.write_all(b"x").unwrap();
+                stream.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        });
+        let client = build_client("core-test", Duration::from_millis(250), "").unwrap();
+        let mut response = client.get(format!("http://{address}/")).send().unwrap();
+        let mut body = Vec::new();
+        response.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"xxxxxx");
+        server.join().unwrap();
     }
 
     #[test]

@@ -296,9 +296,7 @@ mod tests {
         let bad_file = fixture.dir.join("notes.txt");
         std::fs::write(&bad_file, b"not audio").unwrap();
 
-        let playlist = format!(
-            "\u{feff}#EXTM3U\n# comment\n#EXTINF:1,OK\nsub/ok.wav\nmissing.mp3\nnotes.txt\nhttps://example.com/stream.mp3\n"
-        );
+        let playlist = "\u{feff}#EXTM3U\n# comment\n#EXTINF:1,OK\nsub/ok.wav\nmissing.mp3\nnotes.txt\nhttps://example.com/stream.mp3\n".to_string();
         let plugin = M3uExchangePlugin;
         let report = plugin
             .import_playlist(&playlist, Some(&fixture.dir))

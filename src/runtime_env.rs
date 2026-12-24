@@ -27,19 +27,23 @@ pub fn prepare_runtime_env() {
         set_env_path("GSETTINGS_SCHEMA_DIR", &schema);
     }
 
-    let loaders = dir
-        .join("lib")
-        .join("gdk-pixbuf-2.0")
-        .join("2.10.0")
-        .join("loaders");
+    let pixbuf_dir = dir.join("lib").join("gdk-pixbuf-2.0").join("2.10.0");
+    let loaders = pixbuf_dir.join("loaders");
     if loaders.is_dir() {
         set_env_path("GDK_PIXBUF_MODULEDIR", &loaders);
     }
-    let cache = dir
-        .join("lib")
-        .join("gdk-pixbuf-2.0")
-        .join("2.10.0")
-        .join("loaders.cache");
+    // New packages put pixbufloader_svg.dll and loaders.cache in the exe root
+    // directory, where bare-filename cache entries resolve cleanly. Keep legacy
+    // loaders/ locations as fallbacks for older unpacked bundles.
+    let root_cache = dir.join("loaders.cache");
+    let legacy_cache = pixbuf_dir.join("loaders").join("loaders.cache");
+    let cache = if root_cache.is_file() {
+        root_cache
+    } else if legacy_cache.is_file() {
+        legacy_cache
+    } else {
+        pixbuf_dir.join("loaders.cache")
+    };
     if cache.is_file() {
         set_env_path("GDK_PIXBUF_MODULE_FILE", &cache);
     }

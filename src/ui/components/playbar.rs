@@ -82,7 +82,33 @@ pub(in crate::ui) fn fetch_cover_bytes(
     (bytes.len() as u64 <= MAX).then_some(bytes)
 }
 
+/// Fit `(width, height)` proportionally into a `max_px` square without upscaling
+/// images that are already smaller (CoverView center-crops at draw time).
+fn fit_cover_size(width: i32, height: i32, max_px: i32) -> (i32, i32) {
+    let max_px = max_px.max(1);
+    if width <= 0 || height <= 0 || (width <= max_px && height <= max_px) {
+        return (width.max(1), height.max(1));
+    }
+    if width >= height {
+        let scaled_h = ((i64::from(height) * i64::from(max_px)) / i64::from(width)).max(1) as i32;
+        (max_px, scaled_h.min(max_px))
+    } else {
+        let scaled_w = ((i64::from(width) * i64::from(max_px)) / i64::from(height)).max(1) as i32;
+        (scaled_w.min(max_px), max_px)
+    }
+}
+
 pub(in crate::ui) fn decode_cover_pixbuf(bytes: &[u8]) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+    decode_cover_pixbuf_for(bytes, 128)
+}
+
+/// Decode cover bytes capped to `max_px` on the longest side (aspect ratio kept).
+/// Never decode large covers into tiny thumbnails before drawing them on a big
+/// CoverView: a 96x96 thumbnail stretched onto a 260px cover looks blurry.
+pub(in crate::ui) fn decode_cover_pixbuf_for(
+    bytes: &[u8],
+    max_px: i32,
+) -> Option<gtk::gdk_pixbuf::Pixbuf> {
     let loader = gtk::gdk_pixbuf::PixbufLoader::new();
     let oversized = Rc::new(Cell::new(false));
     let invalid = oversized.clone();
@@ -91,7 +117,8 @@ pub(in crate::ui) fn decode_cover_pixbuf(bytes: &[u8]) -> Option<gtk::gdk_pixbuf
             invalid.set(true);
             loader.set_size(1, 1);
         } else {
-            loader.set_size(96, 96);
+            let (w, h) = fit_cover_size(width, height, max_px);
+            loader.set_size(w, h);
         }
     });
     loader.write(bytes).ok()?;
@@ -99,11 +126,20 @@ pub(in crate::ui) fn decode_cover_pixbuf(bytes: &[u8]) -> Option<gtk::gdk_pixbuf
     if oversized.get() {
         return None;
     }
-    let pixbuf = loader.pixbuf()?;
-    if pixbuf.width() > 128 || pixbuf.height() > 128 {
-        pixbuf.scale_simple(96, 96, gtk::gdk_pixbuf::InterpType::Bilinear)
-    } else {
-        Some(pixbuf)
+    loader.pixbuf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_cover_size;
+
+    #[test]
+    fn cover_fit_preserves_aspect_ratio_and_never_upscales() {
+        assert_eq!(fit_cover_size(1200, 1200, 560), (560, 560));
+        assert_eq!(fit_cover_size(1200, 600, 128), (128, 64));
+        assert_eq!(fit_cover_size(600, 1200, 128), (64, 128));
+        assert_eq!(fit_cover_size(300, 300, 560), (300, 300));
+        assert_eq!(fit_cover_size(0, 100, 128), (1, 100));
     }
 }
 
@@ -216,10 +252,12 @@ pub(in crate::ui) fn seed_of(text: &str) -> u32 {
         .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32))
 }
 
-pub(in crate::ui) fn cover_palette(
-    seed: u32,
-) -> ((f64, f64, f64), (f64, f64, f64), (f64, f64, f64)) {
-    const PALETTE: [((u32, u32, u32), (u32, u32, u32), (u32, u32, u32)); 6] = [
+type Rgb = (f64, f64, f64);
+type CoverPalette = (Rgb, Rgb, Rgb);
+type RgbU32 = (u32, u32, u32);
+
+pub(in crate::ui) fn cover_palette(seed: u32) -> CoverPalette {
+    const PALETTE: [(RgbU32, RgbU32, RgbU32); 6] = [
         ((0x9c, 0xcf, 0xcc), (0x65, 0xa9, 0xa5), (0x2f, 0x6d, 0x69)),
         ((0x68, 0xa2, 0xe0), (0x3e, 0x7c, 0xc4), (0x2a, 0x62, 0xa3)),
         ((0xe3, 0x98, 0x64), (0xc8, 0x74, 0x3e), (0xa8, 0x5c, 0x2c)),
@@ -974,7 +1012,7 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
                         let url = station.favicon.clone();
                         let http = state_tick.sources.http().clone();
                         let gen_w = cover_gen.clone();
-                        let _ = crate::core::worker::spawn_work(move || {
+                        if !crate::core::worker::spawn_work(move || {
                             let bytes = fetch_cover_bytes(&http, &url);
                             if gen_w.load(Ordering::Relaxed) != my_gen {
                                 return;
@@ -989,7 +1027,10 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
                                     }
                                 });
                             });
-                        });
+                        }) {
+                            // Pool busy: retry the cover on a later tick.
+                            *last_music_id.borrow_mut() = None;
+                        }
                     }
                 }
             } else if let Some(m) = snap.track.as_ref() {
@@ -1004,7 +1045,7 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
                     let state_w = state_tick.clone();
                     let music = (**m).clone();
                     let gen_w = cover_gen.clone();
-                    let _ = crate::core::worker::spawn_work(move || {
+                    if !crate::core::worker::spawn_work(move || {
                         let bytes = fetch_track_cover_bytes(&state_w, &music);
                         if gen_w.load(Ordering::Relaxed) != my_gen {
                             return;
@@ -1019,7 +1060,10 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
                                 }
                             });
                         });
-                    });
+                    }) {
+                        // Pool busy: retry the cover on a later tick.
+                        *last_music_id.borrow_mut() = None;
+                    }
                 }
             } else if last_music_id.borrow().is_some() {
                 cover_gen.fetch_add(1, Ordering::Relaxed);

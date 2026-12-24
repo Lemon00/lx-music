@@ -20,20 +20,20 @@ pub fn search(
     page: u32,
 ) -> Result<(SearchResult, u32)> {
     if source == "all" {
-        return search_all(&http, keyword, page);
+        return search_all(http, keyword, page);
     }
-    let result = search_one(&http, keyword, source, page.max(1))?;
+    let result = search_one(http, keyword, source, page.max(1))?;
     let pages = result.total.div_ceil(result.limit.max(1));
     Ok((result, pages))
 }
 
 fn search_one(http: &HttpClient, keyword: &str, source: &str, page: u32) -> Result<SearchResult> {
     match source {
-        "kw" => search_kw(&http, keyword, page),
-        "kg" => search_kg(&http, keyword, page),
-        "tx" => search_tx(&http, keyword, page),
-        "wy" => search_wy(&http, keyword, page),
-        "mg" => search_mg(&http, keyword, page),
+        "kw" => search_kw(http, keyword, page),
+        "kg" => search_kg(http, keyword, page),
+        "tx" => search_tx(http, keyword, page),
+        "wy" => search_wy(http, keyword, page),
+        "mg" => search_mg(http, keyword, page),
         _ => bail!("内置搜索暂不支持该平台"),
     }
 }
@@ -101,7 +101,6 @@ fn dedupe_music(list: Vec<MusicInfo>) -> Vec<MusicInfo> {
 }
 
 /// NetEase Cloud Music `weapi` form body (same scheme as desktop `musicSdk/wy/utils/crypto.js`).
-
 fn search_kw(http: &HttpClient, keyword: &str, page: u32) -> Result<SearchResult> {
     let page = page.max(1);
     let query = urlencoding::encode(keyword);
@@ -109,7 +108,7 @@ fn search_kw(http: &HttpClient, keyword: &str, page: u32) -> Result<SearchResult
         "http://search.kuwo.cn/r.s?client=kt&all={query}&pn={}&rn={LIMIT}&uid=794762570&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1&issubtitle=1",
         page - 1
     );
-    let value = http_get_json(&http, &url).context("酷我搜索失败")?;
+    let value = http_get_json(http, &url).context("酷我搜索失败")?;
     let total = value.get("TOTAL").and_then(value_u32).unwrap_or_default();
     let list = value
         .get("abslist")
@@ -125,7 +124,7 @@ fn search_kg(http: &HttpClient, keyword: &str, page: u32) -> Result<SearchResult
     let url = format!(
         "https://songsearch.kugou.com/song_search_v2?keyword={query}&page={page}&pagesize={LIMIT}&userid=0&clientver=&platform=WebFilter&filter=2&iscorrection=1&privilege_filter=0&area_code=1"
     );
-    let value = http_get_json(&http, &url).context("酷狗搜索失败")?;
+    let value = http_get_json(http, &url).context("酷狗搜索失败")?;
     if value.get("error_code").and_then(Value::as_i64) != Some(0) {
         bail!(
             "酷狗搜索失败: {}",
@@ -173,7 +172,7 @@ fn search_tx(http: &HttpClient, keyword: &str, page: u32) -> Result<SearchResult
     let url = format!(
         "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?aggr=1&cr=1&flag_qc=0&p={page}&n={LIMIT}&w={query}&format=json"
     );
-    let body = http_get_bytes_with_headers(&http, &url, TX_HEADERS)?;
+    let body = http_get_bytes_with_headers(http, &url, TX_HEADERS)?;
     let text = std::str::from_utf8(&body).context("QQ 搜索响应无效")?;
     let value: Value = serde_json::from_str(strip_jsonp(text)?).context("QQ 搜索 JSON 无效")?;
     if value.get("code").and_then(value_u32) != Some(0) {
@@ -202,7 +201,7 @@ fn search_wy(http: &HttpClient, keyword: &str, page: u32) -> Result<SearchResult
     let url = format!(
         "https://music.163.com/api/search/get/web?s={query}&type=1&offset={offset}&limit={LIMIT}"
     );
-    let value = http_get_json_with_headers(&http, &url, WY_HEADERS).context("网易搜索失败")?;
+    let value = http_get_json_with_headers(http, &url, WY_HEADERS).context("网易搜索失败")?;
     if value.get("code").and_then(value_u32) != Some(200) {
         bail!(
             "网易搜索失败: {}",
@@ -229,7 +228,7 @@ fn search_mg(http: &HttpClient, keyword: &str, page: u32) -> Result<SearchResult
     let page = page.max(1);
     let query = urlencoding::encode(keyword);
     let url = format!("http://app.c.nf.migu.cn/bmw/search/song/v1.0?pageNo={page}&text={query}");
-    let mut req = http_client(&http)?.get(&url).header("User-Agent", MG_UA);
+    let mut req = http_client(http)?.get(&url).header("User-Agent", MG_UA);
     for (key, value) in MG_HEADERS {
         req = req.header(*key, *value);
     }
@@ -301,7 +300,7 @@ pub fn find_music_cancellable(
         }
         let handles: Vec<_> = chunk
             .iter()
-            .map(|&src| {
+            .filter_map(|&src| {
                 let kw = keyword.clone();
                 let http = http.clone();
                 std::thread::Builder::new()
@@ -314,7 +313,6 @@ pub fn find_music_cancellable(
                     })
                     .ok()
             })
-            .flatten()
             .collect();
         for handle in handles {
             if let Ok(pair) = handle.join() {
@@ -337,7 +335,7 @@ pub fn find_music_cancellable(
                 (score > 0).then_some((score, m))
             })
             .collect();
-        best.sort_by(|a, b| b.0.cmp(&a.0));
+        best.sort_by_key(|item| std::cmp::Reverse(item.0));
         // One strong hit per source keeps the popover short.
         if let Some((_, m)) = best.into_iter().next() {
             ranked.push(m);
@@ -402,7 +400,7 @@ impl MatchTarget {
 
 fn sort_singers(singer: &str) -> String {
     let parts: Vec<_> = singer
-        .split(|c: char| matches!(c, '、' | '&' | ';' | '；' | '/' | ',' | '，' | '|'))
+        .split(['、', '&', ';', '；', '/', ',', '，', '|'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();

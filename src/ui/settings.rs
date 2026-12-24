@@ -819,7 +819,7 @@ fn fill_play(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) {
         // would contain FLAC data. Existing configs still resolve via FLAC.
         &[("128k", "128k"), ("320k", "320k"), ("flac", "FLAC")],
         |s| s.play_quality.as_str().to_string(),
-        |s, v| s.play_quality = Quality::from_str(&v),
+        |s, v| s.play_quality = Quality::parse_or_default(&v),
     );
     feature_button(
         &play,
@@ -1416,28 +1416,6 @@ fn read_backup(path: &std::path::Path) -> anyhow::Result<String> {
     Ok(String::from_utf8(bytes)?)
 }
 
-#[cfg(test)]
-mod audit_tests {
-    use super::read_backup;
-
-    #[test]
-    fn backup_read_rejects_missing_directory_non_utf8_and_oversize_files() {
-        let path = std::env::temp_dir().join(format!("lx-backup-{}", uuid::Uuid::new_v4()));
-        assert!(read_backup(&path).is_err());
-        assert!(read_backup(&std::env::temp_dir()).is_err());
-        std::fs::write(&path, [0xff]).unwrap();
-        assert!(read_backup(&path).is_err());
-        std::fs::write(&path, "{\"标题\":1}").unwrap();
-        assert_eq!(read_backup(&path).unwrap(), "{\"标题\":1}");
-        let file = std::fs::File::create(&path).unwrap();
-        file.set_len(crate::core::storage::MAX_JSON_BYTES as u64 + 1)
-            .unwrap();
-        drop(file);
-        assert!(read_backup(&path).is_err());
-        std::fs::remove_file(path).unwrap();
-    }
-}
-
 fn import_backup(
     state: &Arc<AppState>,
     name: &'static str,
@@ -1757,7 +1735,7 @@ fn setting_choice(
         bar.set_halign(Align::End);
         let buttons: Rc<RefCell<Vec<glib::WeakRef<Button>>>> = Rc::new(RefCell::new(Vec::new()));
         for (idx, (_, text)) in options.iter().enumerate() {
-            let btn = Button::with_label(*text);
+            let btn = Button::with_label(text);
             btn.set_has_frame(false);
             if idx == selected {
                 btn.add_css_class("active");
@@ -1888,4 +1866,26 @@ fn settings_text(
     });
     entry.add_controller(focus);
     row.controls.append(&entry);
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::read_backup;
+
+    #[test]
+    fn backup_read_rejects_missing_directory_non_utf8_and_oversize_files() {
+        let path = std::env::temp_dir().join(format!("lx-backup-{}", uuid::Uuid::new_v4()));
+        assert!(read_backup(&path).is_err());
+        assert!(read_backup(&std::env::temp_dir()).is_err());
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(read_backup(&path).is_err());
+        std::fs::write(&path, "{\"标题\":1}").unwrap();
+        assert_eq!(read_backup(&path).unwrap(), "{\"标题\":1}");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(crate::core::storage::MAX_JSON_BYTES as u64 + 1)
+            .unwrap();
+        drop(file);
+        assert!(read_backup(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
 }

@@ -64,10 +64,15 @@ reqwest = { version = "0.12", default-features = false }
 rodio = "0.20"
 
 [profile.release]
-lto = true
-codegen-units = 1
-opt-level = "s"
-strip = true
+# Thin LTO + moderate opt level avoid monolithic, aggressively tail-merged code
+# patterns that static heuristic scanners associate with packed binaries.
+lto = "thin"
+codegen-units = 16
+opt-level = 2
+# Strip DWARF debug info only: keeping the symbol table (.symtab) exposes real
+# crate/function names to antivirus ML heuristics and avoids the packed-binary
+# look of a fully symbol-less executable at negligible runtime cost.
+strip = "debuginfo"
 panic = "unwind"
 
 # Fast local binary: skip fat LTO. Use for daily runs.

@@ -29,7 +29,7 @@ pub struct HlsMediaPlaylist {
 
 pub fn collect_candidates(station: &RadioStation, client: &Client) -> Vec<ResolvedStream> {
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let mut out: Vec<ResolvedStream> = Vec::new();
     for raw in [&station.url_resolved, &station.url]
         .into_iter()
         .chain(station.alternate_urls.iter())
@@ -42,9 +42,8 @@ pub fn collect_candidates(station: &RadioStation, client: &Client) -> Vec<Resolv
         }
         let resolved = resolve_url_to_streams(raw, client, 0);
         for item in resolved {
-            if seen.insert(item.url.clone()) {
-                out.push(item);
-            } else if out.iter().all(|existing| existing.url != item.url) {
+            if seen.insert(item.url.clone()) || out.iter().all(|existing| existing.url != item.url)
+            {
                 out.push(item);
             }
             if out.len() >= MAX_CANDIDATES {

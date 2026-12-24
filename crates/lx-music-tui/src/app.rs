@@ -82,7 +82,10 @@ pub enum InputMode {
 pub enum Popup {
     None,
     Help,
-    AddToPlaylist { music: MusicInfo, selected: usize },
+    AddToPlaylist {
+        music: Box<MusicInfo>,
+        selected: usize,
+    },
 }
 
 pub enum AsyncMsg {
@@ -1268,12 +1271,11 @@ impl App {
             KeyCode::Backspace => {
                 self.input_buf.pop();
             }
-            KeyCode::Char(c) => {
-                if self.input_mode != InputMode::PlaylistSearch
-                    || self.input_buf.chars().count() < 256
-                {
-                    self.input_buf.push(c);
-                }
+            KeyCode::Char(c)
+                if (self.input_mode != InputMode::PlaylistSearch
+                    || self.input_buf.chars().count() < 256) =>
+            {
+                self.input_buf.push(c);
             }
             _ => {}
         }
@@ -1337,7 +1339,7 @@ impl App {
             }
             KeyCode::Char('a') => {
                 self.popup = Popup::AddToPlaylist {
-                    music: song,
+                    music: Box::new(song),
                     selected: 0,
                 };
                 true

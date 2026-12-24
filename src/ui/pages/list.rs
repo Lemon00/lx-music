@@ -262,22 +262,16 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
     let last_list_epoch = Cell::new(0);
     let click_generation = Arc::new(AtomicU64::new(0));
     let last_sidebar_lists = Rc::new(RefCell::new(Vec::<(Playlist, usize)>::new()));
+    type ListPending = (
+        FetchResult<Vec<(Playlist, usize)>>,
+        String,
+        FetchResult<crate::core::models::MusicPage>,
+        u64,
+        String,
+        u32,
+    );
     let list_gen = Arc::new(AtomicU64::new(0));
-    let list_pending: Arc<
-        SyncMutex<
-            Option<(
-                u64,
-                (
-                    FetchResult<Vec<(Playlist, usize)>>,
-                    String,
-                    FetchResult<crate::core::models::MusicPage>,
-                    u64,
-                    String,
-                    u32,
-                ),
-            )>,
-        >,
-    > = Arc::new(SyncMutex::new(None));
+    let list_pending: crate::ui::FetchSlot<ListPending> = Arc::new(SyncMutex::new(None));
     let last_sidebar_lists_c = last_sidebar_lists.clone();
     bind_page_refresh(&page, &[Page::List], move || {
         if *state_l.navigation.page.lock() != Page::List {

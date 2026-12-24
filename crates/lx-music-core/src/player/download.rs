@@ -90,11 +90,29 @@ impl DownloadWorker {
                         for id in inflight.jobs.keys() {
                             db.pause_download_if_running(id, "已暂停（下载已停止）");
                         }
-                        // Keep ownership until every transfer has observed cancellation.
-                        // A replacement worker must not overlap the old file writers.
-                        for (_, (_, job)) in inflight.jobs.drain() {
-                            let _ = job.join();
+                        // Give transfers a short window to observe cancellation and
+                        // remove their partial files, but never keep the process alive
+                        // for a stalled socket. Unfinished jobs are detached: each one
+                        // keeps a lease clone, so a replacement worker still cannot
+                        // overlap their file writes.
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !inflight.jobs.is_empty() {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            match result_rx.recv_timeout(remaining) {
+                                Ok(finished) => {
+                                    if let Some((_, job)) = inflight.jobs.remove(&finished.task.id)
+                                    {
+                                        let _ = job.join();
+                                    }
+                                    pending.push(finished);
+                                }
+                                Err(_) => break,
+                            }
                         }
+                        inflight.jobs.clear();
                         while let Ok(finished) = result_rx.try_recv() {
                             pending.push(finished);
                         }

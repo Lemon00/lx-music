@@ -4,7 +4,7 @@ use crate::source::lyric::{adjusted_lines, current_line};
 use crate::ui::bus::{self, UiWake};
 use crate::ui::{components, seed_of};
 use crate::ui::{
-    decode_cover_pixbuf, fetch_track_cover_bytes, playback_tools, set_fav, toggle_favorite,
+    decode_cover_pixbuf_for, fetch_track_cover_bytes, playback_tools, set_fav, toggle_favorite,
     CoverView, UI_GENERATION,
 };
 use gtk::prelude::*;
@@ -23,7 +23,7 @@ static DETAIL_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static PLAY_DETAIL_SYNC: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
-    static DETAIL_COVER_APPLY: RefCell<Option<Rc<dyn Fn(u64, Option<Vec<u8>>)>>> =
+    static DETAIL_COVER_APPLY: RefCell<Option<crate::ui::CoverApplyHook>> =
         const { RefCell::new(None) };
 }
 
@@ -471,7 +471,11 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
                 if cover_gen_ui.load(Ordering::Relaxed) != gen {
                     return;
                 }
-                let pixbuf = bytes.as_deref().and_then(decode_cover_pixbuf);
+                // 260px logical cover -> up to ~520 physical px at 2x scale;
+                // keep enough source pixels so the cover is not stretched from 96x96.
+                let pixbuf = bytes
+                    .as_deref()
+                    .and_then(|b| decode_cover_pixbuf_for(b, 560));
                 *blurred_bg_c.borrow_mut() = pixbuf.as_ref().and_then(blur_cover_pixbuf);
                 ambient_bg_c.queue_draw();
                 cover_c.set_pixbuf(pixbuf);
@@ -658,7 +662,7 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
                 let state_w = state.clone();
                 let music_w = (*music).clone();
                 let gen_w = cover_gen.clone();
-                let _ = crate::core::worker::spawn_work(move || {
+                if !crate::core::worker::spawn_work(move || {
                     if DETAIL_GENERATION.load(Ordering::Relaxed) != detail_generation
                         || gen_w.load(Ordering::Relaxed) != my_gen
                     {
@@ -680,7 +684,10 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
                             }
                         });
                     });
-                });
+                }) {
+                    // Pool busy: retry the cover on a later tick.
+                    *last_track_id.borrow_mut() = None;
+                }
             }
             let revision = state.db.revision();
             let favorite_changed = last_favorite_revision.replace(Some(revision)) != Some(revision);

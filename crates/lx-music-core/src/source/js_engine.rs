@@ -521,12 +521,10 @@ fn run(
             }
         }
 
-        if pending.is_empty() {
-            if gc_due && last_active.elapsed() >= IDLE_GC_AFTER {
-                runtime.run_gc();
-                crate::core::mem::trim_rss_now();
-                gc_due = false;
-            }
+        if pending.is_empty() && gc_due && last_active.elapsed() >= IDLE_GC_AFTER {
+            runtime.run_gc();
+            crate::core::mem::trim_rss_now();
+            gc_due = false;
         }
         if runtime.is_job_pending() {
             thread::sleep(BUSY_TICK);

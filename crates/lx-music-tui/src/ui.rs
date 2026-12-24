@@ -272,9 +272,8 @@ fn draw_radio<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
             app.radio.page, app.radio.total
         )
     } else {
-        format!(
-            "网络电台 · c 切换分类 · o 在线搜 · / 搜索 · s 全量同步 · S 国内同步 · a 添加 · f 收藏"
-        )
+        "网络电台 · c 切换分类 · o 在线搜 · / 搜索 · s 全量同步 · S 国内同步 · a 添加 · f 收藏"
+            .to_string()
     };
     let bar_block = th.panel_block(title, app.input_mode == InputMode::RadioSearch);
     let inner = bar_block.inner(chunks[0]);
@@ -1206,7 +1205,7 @@ fn karaoke_lyric_line(
         "▶"
     } else if beat_flash > 0.5 {
         "★"
-    } else if (tick / 5) % 2 == 0 {
+    } else if (tick / 5).is_multiple_of(2) {
         "✦"
     } else {
         "✧"

@@ -101,7 +101,7 @@ impl Quality {
         }
     }
 
-    pub fn from_str(s: &str) -> Self {
+    pub fn parse_or_default(s: &str) -> Self {
         Self::try_from_str(s).unwrap_or(Self::Q128k)
     }
 
@@ -392,7 +392,7 @@ impl DownloadStatus {
         }
     }
 
-    pub fn from_str(raw: &str) -> Option<Self> {
+    pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "Waiting" => Some(Self::Waiting),
             "Run" => Some(Self::Run),

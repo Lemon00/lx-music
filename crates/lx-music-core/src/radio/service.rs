@@ -333,7 +333,7 @@ impl RadioService {
         match kind {
             SyncKind::Reclassify => {
                 let db = self.store()?;
-                return db.reclassify_all();
+                db.reclassify_all()
             }
             SyncKind::Domestic => {
                 let mut seen = HashSet::new();

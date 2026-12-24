@@ -62,6 +62,12 @@ impl Drop for PlaybarRuntime {
     }
 }
 
+pub(in crate::ui) type FetchSlot<T> = Arc<SyncMutex<Option<(u64, T)>>>;
+pub(in crate::ui) type CoverApplyHook = Rc<dyn Fn(u64, Option<Vec<u8>>)>;
+type PlaybarHook = Rc<dyn Fn(PlayerEvent)>;
+type ToggleSrcApply = Rc<dyn Fn(SourceCandidates)>;
+type PageRefreshHook = (glib::WeakRef<gtk::Widget>, &'static [Page], Rc<dyn Fn()>);
+
 struct MainUi {
     _data_events: crate::core::events::Subscription<crate::core::events::DataEvent>,
     _app_events: crate::core::events::Subscription<crate::application::state::AppEvent>,
@@ -78,7 +84,7 @@ struct MainUi {
     lyric: Rc<RefCell<Option<Window>>>,
     search_entry: Entry,
     search_refresh: RefCell<Option<Rc<dyn Fn()>>>,
-    page_refresh: RefCell<Vec<(glib::WeakRef<gtk::Widget>, &'static [Page], Rc<dyn Fn()>)>>,
+    page_refresh: RefCell<Vec<PageRefreshHook>>,
     page_last_used: RefCell<std::collections::HashMap<&'static str, std::time::Instant>>,
     evict_timer: RefCell<Option<glib::SourceId>>,
 }
@@ -93,11 +99,11 @@ struct SourceCandidates {
 thread_local! {
     pub(in crate::ui) static PLAYBAR_RUNTIME: RefCell<Option<PlaybarRuntime>> = const { RefCell::new(None) };
     static MAIN_UI: RefCell<Option<Rc<MainUi>>> = const { RefCell::new(None) };
-    pub(in crate::ui) static PLAYBAR_HOOK: RefCell<Option<Rc<dyn Fn(PlayerEvent)>>> = const { RefCell::new(None) };
+    pub(in crate::ui) static PLAYBAR_HOOK: RefCell<Option<PlaybarHook>> = const { RefCell::new(None) };
     pub(in crate::ui) static PLAYBAR_POLICY_HOOK: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
-    static TOGGLE_SRC_APPLY: RefCell<Option<Rc<dyn Fn(SourceCandidates)>>> =
+    static TOGGLE_SRC_APPLY: RefCell<Option<ToggleSrcApply>> =
         const { RefCell::new(None) };
-    pub(in crate::ui) static COVER_APPLY: RefCell<Option<Rc<dyn Fn(u64, Option<Vec<u8>>)>>> =
+    pub(in crate::ui) static COVER_APPLY: RefCell<Option<CoverApplyHook>> =
         const { RefCell::new(None) };
 }
 
@@ -784,11 +790,11 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
                         if window.width() <= 640 && window.height() <= 220 {
                             return glib::ControlFlow::Break;
                         }
-                        if unmax == 0 || unmax % 5 == 0 {
+                        if unmax == 0 || unmax.is_multiple_of(5) {
                             resize_player_window(window, 560, 0);
                         }
                         if count >= 60 {
-                            if unmax % 5 != 0 {
+                            if !unmax.is_multiple_of(5) {
                                 resize_player_window(window, 560, 0);
                             }
                             return glib::ControlFlow::Break;

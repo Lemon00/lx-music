@@ -169,9 +169,9 @@ pub(in crate::ui) fn build_board_page(state: &Arc<AppState>) -> GtkBox {
     let cached_boards: Rc<RefCell<Vec<Board>>> = Rc::new(RefCell::new(Vec::new()));
     let fetched_boards = Rc::new(RefCell::new(None::<(String, u64)>));
 
+    type BoardPending = ((String, u64), FetchResult<Vec<Board>>);
     let board_gen = Arc::new(AtomicU64::new(0));
-    let board_pending: Arc<SyncMutex<Option<(u64, ((String, u64), FetchResult<Vec<Board>>))>>> =
-        Arc::new(SyncMutex::new(None));
+    let board_pending: crate::ui::FetchSlot<BoardPending> = Arc::new(SyncMutex::new(None));
     let loading = Rc::new(std::cell::Cell::new(false));
     let state_b = state.clone();
     let fetch_boards: Rc<dyn Fn()> = Rc::new({
@@ -240,7 +240,7 @@ pub(in crate::ui) fn build_board_page(state: &Arc<AppState>) -> GtkBox {
     let cached_boards_fetch = cached_boards.clone();
     let cached_boards_songs = cached_boards.clone();
     let songs_gen = Arc::new(AtomicU64::new(0));
-    let songs_pending: Arc<SyncMutex<Option<(u64, (String, FetchResult<Vec<MusicInfo>>))>>> =
+    let songs_pending: crate::ui::FetchSlot<(String, FetchResult<Vec<MusicInfo>>)> =
         Arc::new(SyncMutex::new(None));
     let last_board: Rc<RefCell<Option<(String, String, u64)>>> = Rc::new(RefCell::new(None));
     let last_board_c = last_board.clone();

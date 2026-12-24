@@ -114,6 +114,72 @@ impl Drop for SyncService {
     }
 }
 
+pub fn pull_snapshot(
+    db: &Db,
+    http: &crate::core::http::HttpClient,
+    host: &str,
+) -> anyhow::Result<(usize, usize)> {
+    let url = snapshot_url(host)?;
+    // Shared client (connect + total timeout, proxy) and a bounded read so a
+    // broken peer cannot make the GTK thread hang or allocate unbounded memory.
+    use std::io::Read;
+    let mut body = Vec::new();
+    http.get(&url)
+        .map_err(anyhow::Error::msg)?
+        .error_for_status()?
+        .take(MAX_SNAPSHOT_BYTES + 1)
+        .read_to_end(&mut body)?;
+    if body.len() as u64 > MAX_SNAPSHOT_BYTES {
+        anyhow::bail!("同步响应过大");
+    }
+    let snapshot: Value = serde_json::from_slice(&body)?;
+    anyhow::ensure!(
+        snapshot.get("ok").and_then(Value::as_bool) == Some(true),
+        "同步服务器报告失败"
+    );
+    anyhow::ensure!(
+        snapshot.get("version").and_then(Value::as_u64) == Some(1),
+        "不支持的同步协议版本"
+    );
+    let lists = snapshot
+        .get("lists")
+        .ok_or_else(|| anyhow::anyhow!("同步响应缺少 lists"))?;
+    let dislikes = snapshot
+        .get("dislikes")
+        .ok_or_else(|| anyhow::anyhow!("同步响应缺少 dislikes"))?;
+    db.import_snapshot_json(
+        &serde_json::to_string(lists)?,
+        &serde_json::to_string(dislikes)?,
+    )
+}
+
+fn export_snapshot(db: &Db) -> anyhow::Result<String> {
+    db.export_sync_snapshot(MAX_SNAPSHOT_BYTES as usize)
+}
+
+const MAX_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024;
+
+fn snapshot_url(host: &str) -> anyhow::Result<String> {
+    let host = host.trim();
+    anyhow::ensure!(!host.is_empty(), "未配置同步服务器地址");
+    let base = if host.contains("://") {
+        host.to_owned()
+    } else {
+        format!("http://{host}")
+    };
+    let mut url = reqwest::Url::parse(&base)?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),
+        "同步地址必须为 HTTP(S) 地址"
+    );
+    anyhow::ensure!(
+        url.query().is_none() && url.fragment().is_none(),
+        "同步服务器地址不能包含查询或片段"
+    );
+    url.set_path(&format!("{}/sync/export", url.path().trim_end_matches('/')));
+    Ok(url.into())
+}
+
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
@@ -180,70 +246,4 @@ mod lifecycle_tests {
             .unwrap();
         assert!(export_snapshot(&fixture.db()).is_err());
     }
-}
-
-pub fn pull_snapshot(
-    db: &Db,
-    http: &crate::core::http::HttpClient,
-    host: &str,
-) -> anyhow::Result<(usize, usize)> {
-    let url = snapshot_url(host)?;
-    // Shared client (connect + total timeout, proxy) and a bounded read so a
-    // broken peer cannot make the GTK thread hang or allocate unbounded memory.
-    use std::io::Read;
-    let mut body = Vec::new();
-    http.get(&url)
-        .map_err(anyhow::Error::msg)?
-        .error_for_status()?
-        .take(MAX_SNAPSHOT_BYTES + 1)
-        .read_to_end(&mut body)?;
-    if body.len() as u64 > MAX_SNAPSHOT_BYTES {
-        anyhow::bail!("同步响应过大");
-    }
-    let snapshot: Value = serde_json::from_slice(&body)?;
-    anyhow::ensure!(
-        snapshot.get("ok").and_then(Value::as_bool) == Some(true),
-        "同步服务器报告失败"
-    );
-    anyhow::ensure!(
-        snapshot.get("version").and_then(Value::as_u64) == Some(1),
-        "不支持的同步协议版本"
-    );
-    let lists = snapshot
-        .get("lists")
-        .ok_or_else(|| anyhow::anyhow!("同步响应缺少 lists"))?;
-    let dislikes = snapshot
-        .get("dislikes")
-        .ok_or_else(|| anyhow::anyhow!("同步响应缺少 dislikes"))?;
-    db.import_snapshot_json(
-        &serde_json::to_string(lists)?,
-        &serde_json::to_string(dislikes)?,
-    )
-}
-
-fn export_snapshot(db: &Db) -> anyhow::Result<String> {
-    db.export_sync_snapshot(MAX_SNAPSHOT_BYTES as usize)
-}
-
-const MAX_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024;
-
-fn snapshot_url(host: &str) -> anyhow::Result<String> {
-    let host = host.trim();
-    anyhow::ensure!(!host.is_empty(), "未配置同步服务器地址");
-    let base = if host.contains("://") {
-        host.to_owned()
-    } else {
-        format!("http://{host}")
-    };
-    let mut url = reqwest::Url::parse(&base)?;
-    anyhow::ensure!(
-        matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),
-        "同步地址必须为 HTTP(S) 地址"
-    );
-    anyhow::ensure!(
-        url.query().is_none() && url.fragment().is_none(),
-        "同步服务器地址不能包含查询或片段"
-    );
-    url.set_path(&format!("{}/sync/export", url.path().trim_end_matches('/')));
-    Ok(url.into())
 }

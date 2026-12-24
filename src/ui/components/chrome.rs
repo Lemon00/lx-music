@@ -311,9 +311,10 @@ pub(in crate::ui) fn build_header(
     (handle, lightweight_btn, mini_btn)
 }
 
-pub(in crate::ui) fn build_sidebar(
-    state: &Arc<AppState>,
-) -> (GtkBox, Rc<RefCell<Vec<(Page, Button)>>>) {
+type SidebarNavButtons = Rc<RefCell<Vec<(Page, Button)>>>;
+type SidebarEntry = (Page, &'static str, &'static str);
+
+pub(in crate::ui) fn build_sidebar(state: &Arc<AppState>) -> (GtkBox, SidebarNavButtons) {
     let bar = GtkBox::new(Orientation::Vertical, 0);
     bar.add_css_class("lx-sidebar");
 
@@ -322,7 +323,7 @@ pub(in crate::ui) fn build_sidebar(
     nav.set_vexpand(true);
     let buttons = Rc::new(RefCell::new(Vec::new()));
 
-    let sections: [(&str, &[(Page, &str, &str)]); 3] = [
+    let sections: [(&str, &[SidebarEntry]); 3] = [
         (
             "发现",
             &[

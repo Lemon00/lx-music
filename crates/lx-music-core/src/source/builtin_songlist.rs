@@ -32,22 +32,22 @@ pub fn song_lists(
     page: u32,
 ) -> Result<Vec<OnlineSongList>> {
     match source {
-        Source::Kw => kw_song_lists(&http, sort, tag_id, page),
-        Source::Kg => kg_song_lists(&http, sort, tag_id, page),
-        Source::Tx => tx_song_lists(&http, sort, tag_id, page),
-        Source::Wy => wy_song_lists(&http, sort, tag_id, page),
-        Source::Mg => mg_song_lists(&http, sort, tag_id, page),
+        Source::Kw => kw_song_lists(http, sort, tag_id, page),
+        Source::Kg => kg_song_lists(http, sort, tag_id, page),
+        Source::Tx => tx_song_lists(http, sort, tag_id, page),
+        Source::Wy => wy_song_lists(http, sort, tag_id, page),
+        Source::Mg => mg_song_lists(http, sort, tag_id, page),
         _ => Ok(Vec::new()),
     }
 }
 
 pub fn song_list_tags(http: &HttpClient, source: Source) -> Result<SongListTags> {
     match source {
-        Source::Kw => kw_tags(&http),
-        Source::Kg => kg_tags(&http),
-        Source::Tx => tx_tags(&http),
-        Source::Wy => wy_tags(&http),
-        Source::Mg => mg_tags(&http),
+        Source::Kw => kw_tags(http),
+        Source::Kg => kg_tags(http),
+        Source::Tx => tx_tags(http),
+        Source::Wy => wy_tags(http),
+        Source::Mg => mg_tags(http),
         _ => Ok(SongListTags::default()),
     }
 }
@@ -55,11 +55,11 @@ pub fn song_list_tags(http: &HttpClient, source: Source) -> Result<SongListTags>
 pub fn song_list_detail(http: &HttpClient, list: &OnlineSongList, page: u32) -> Result<MusicPage> {
     anyhow::ensure!((1..=100_000).contains(&page), "歌单页码超出范围");
     match list.source {
-        Source::Kw => kw_song_list_detail(&http, list, page),
-        Source::Kg => kg_song_list_detail(&http, list, page),
-        Source::Tx => tx_song_list_detail(&http, list, page),
-        Source::Wy => wy_song_list_detail(&http, list, page),
-        Source::Mg => mg_song_list_detail(&http, list, page),
+        Source::Kw => kw_song_list_detail(http, list, page),
+        Source::Kg => kg_song_list_detail(http, list, page),
+        Source::Tx => tx_song_list_detail(http, list, page),
+        Source::Wy => wy_song_list_detail(http, list, page),
+        Source::Mg => mg_song_list_detail(http, list, page),
         _ => Ok(MusicPage::default()),
     }
 }
@@ -111,7 +111,7 @@ fn kw_song_lists(
             let url = format!(
                 "http://wapi.kuwo.cn/api/pc/classify/playlist/getTagPlayList?loginUid=0&loginSid=0&appUid=76039576&pn={page}&id={id}&rn={LIST_LIMIT}"
             );
-            let body = http_get_json(&http, &url)?;
+            let body = http_get_json(http, &url)?;
             if body.get("code").and_then(value_u32) != Some(200) {
                 bail!(
                     "酷我分类歌单失败: {}",
@@ -129,7 +129,7 @@ fn kw_song_lists(
         let url = format!(
             "http://mobileinterfaces.kuwo.cn/er.s?type=get_pc_qz_data&f=web&id={id}&prod=pc"
         );
-        let body = http_get_json(&http, &url)?;
+        let body = http_get_json(http, &url)?;
         let items = body
             .as_array()
             .cloned()
@@ -144,7 +144,7 @@ fn kw_song_lists(
     let url = format!(
         "http://wapi.kuwo.cn/api/pc/classify/playlist/getRcmPlayList?loginUid=0&loginSid=0&appUid=76039576&pn={page}&rn={LIST_LIMIT}&order={order}"
     );
-    let body = http_get_json(&http, &url)?;
+    let body = http_get_json(http, &url)?;
     if body.get("code").and_then(value_u32) != Some(200) {
         bail!(
             "酷我歌单列表失败: {}",
@@ -163,8 +163,8 @@ fn kw_song_lists(
 fn kw_tags(http: &HttpClient) -> Result<SongListTags> {
     let tags_url = "http://wapi.kuwo.cn/api/pc/classify/playlist/getTagList?cmd=rcm_keyword_playlist&user=0&prod=kwplayer_pc_9.0.5.0&vipver=9.0.5.0&source=kwplayer_pc_9.0.5.0&loginUid=0&loginSid=0&appUid=76039576";
     let hot_url = "http://wapi.kuwo.cn/api/pc/classify/playlist/getRcmTagList?loginUid=0&loginSid=0&appUid=76039576";
-    let tags_body = http_get_json(&http, tags_url)?;
-    let hot_body = http_get_json(&http, hot_url)?;
+    let tags_body = http_get_json(http, tags_url)?;
+    let hot_body = http_get_json(http, hot_url)?;
     let hot = hot_body
         .pointer("/data/0/data")
         .and_then(Value::as_array)
@@ -226,7 +226,7 @@ fn kw_song_list_detail(http: &HttpClient, list: &OnlineSongList, page: u32) -> R
         "http://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid={pid}&pn={}&rn=100&encode=utf8&keyset=pl2012&identity=kuwo&pcmp4=1&vipver=MUSIC_9.0.5.0_W1&newver=1",
         page - 1
     );
-    let body = http_get_json(&http, &url)?;
+    let body = http_get_json(http, &url)?;
     if body.get("result").and_then(Value::as_str) != Some("ok") {
         bail!(
             "酷我歌单详情失败: {}",
@@ -258,7 +258,7 @@ fn kg_song_lists(
     let url = format!(
         "http://mobilecdnbj.kugou.com/api/v3/tag/specialList?plat=0&page={page}&tagid={tag}&pagesize={LIST_LIMIT}&ugc=1&id=0&sort={sort_id}&version=9108"
     );
-    let body = http_get_json(&http, &url)?;
+    let body = http_get_json(http, &url)?;
     if body.get("errcode").and_then(Value::as_i64).unwrap_or(-1) != 0
         && body.get("status").and_then(Value::as_i64) != Some(1)
     {
@@ -282,7 +282,7 @@ fn kg_song_lists(
 
 fn kg_tags(http: &HttpClient) -> Result<SongListTags> {
     let url = "http://www2.kugou.kugou.com/yueku/v9/special/getSpecial?is_smarty=1&";
-    let body = http_get_json(&http, url)?;
+    let body = http_get_json(http, url)?;
     if body.get("status").and_then(Value::as_i64) != Some(1) {
         bail!("酷狗分类标签失败");
     }
@@ -305,7 +305,7 @@ fn kg_tags(http: &HttpClient) -> Result<SongListTags> {
         .and_then(Value::as_object)
         .map(|map| {
             map.iter()
-                .filter_map(|(name, group)| {
+                .map(|(name, group)| {
                     let tags = group
                         .pointer("/data")
                         .and_then(Value::as_array)
@@ -328,10 +328,10 @@ fn kg_tags(http: &HttpClient) -> Result<SongListTags> {
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default();
-                    Some(SongListTagGroup {
+                    SongListTagGroup {
                         name: name.clone(),
                         tags,
-                    })
+                    }
                 })
                 .collect()
         })
@@ -349,7 +349,7 @@ fn kg_song_list_detail(http: &HttpClient, list: &OnlineSongList, page: u32) -> R
     let url = format!(
         "http://mobilecdnbj.kugou.com/api/v3/special/song?version=9108&specialid={special_id}&page={page}&plat=2&pagesize=100&area_code=1&with_res_tag=0"
     );
-    let body = http_get_json(&http, &url)?;
+    let body = http_get_json(http, &url)?;
     if body.get("errcode").and_then(Value::as_i64).unwrap_or(-1) != 0
         && body.get("status").and_then(Value::as_i64) != Some(1)
     {
@@ -454,7 +454,7 @@ fn tx_song_lists(
                 "module": "playlist.PlayListCategoryServer"
             }
         });
-        let value = qq_musicu(&http, &body)?;
+        let value = qq_musicu(http, &body)?;
         let items = value
             .pointer("/playlist/data/content/v_item")
             .or_else(|| value.pointer("/playlist/data/v_item"))
@@ -497,7 +497,7 @@ fn tx_song_lists(
             }
         })
     };
-    let value = qq_musicu(&http, &body)?;
+    let value = qq_musicu(http, &body)?;
     if sort == "new" {
         if value.pointer("/playlist/code").and_then(value_u32) != Some(0) {
             bail!(
@@ -538,7 +538,7 @@ fn tx_tags(http: &HttpClient) -> Result<SongListTags> {
             "module": "playlist.PlaylistAllCategoriesServer"
         }
     });
-    let value = qq_musicu(&http, &body)?;
+    let value = qq_musicu(http, &body)?;
     let groups = value
         .pointer("/tags/data/v_group")
         .and_then(Value::as_array)
@@ -585,7 +585,7 @@ fn tx_song_list_detail(http: &HttpClient, list: &OnlineSongList, page: u32) -> R
     let url = format!(
         "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&disstid={disstid}&format=json&g_tk=5381&loginUin=0&hostUin=0&platform=yqq&needNewCode=0"
     );
-    let body = http_get_bytes_with_headers(&http, &url, TX_HEADERS)?;
+    let body = http_get_bytes_with_headers(http, &url, TX_HEADERS)?;
     let text = std::str::from_utf8(&body).context("QQ 歌单详情响应无效")?;
     let value: Value = serde_json::from_str(strip_jsonp(text)?).context("QQ 歌单详情 JSON 无效")?;
     Ok(music_page(
@@ -612,7 +612,7 @@ fn wy_song_lists(
     let offset = u64::from(page - 1) * u64::from(LIST_LIMIT);
     let cat = if tag_id.is_empty() { "全部" } else { tag_id };
     let value = wy_weapi_post(
-        &http,
+        http,
         "https://music.163.com/weapi/playlist/list",
         &json!({
             "cat": cat,
@@ -640,7 +640,7 @@ fn wy_song_lists(
 }
 
 fn wy_tags(http: &HttpClient) -> Result<SongListTags> {
-    match wy_tags_weapi(&http) {
+    match wy_tags_weapi(http) {
         Ok(tags) if !tags.groups.is_empty() || !tags.hot.is_empty() => Ok(tags),
         Ok(_) | Err(_) => Ok(wy_tags_fallback()),
     }
@@ -648,7 +648,7 @@ fn wy_tags(http: &HttpClient) -> Result<SongListTags> {
 
 fn wy_tags_weapi(http: &HttpClient) -> Result<SongListTags> {
     let catalogue = wy_weapi_post(
-        &http,
+        http,
         "https://music.163.com/weapi/playlist/catalogue",
         &json!({}),
     )
@@ -697,7 +697,7 @@ fn wy_tags_weapi(http: &HttpClient) -> Result<SongListTags> {
     groups.retain(|g| !g.tags.is_empty());
 
     let hot = wy_weapi_post(
-        &http,
+        http,
         "https://music.163.com/weapi/playlist/hottags",
         &json!({}),
     )
@@ -846,7 +846,7 @@ fn wy_song_list_detail(http: &HttpClient, list: &OnlineSongList, page: u32) -> R
     let offset = (page - 1) as u64 * limit as u64;
     let url = format!("https://music.163.com/api/v6/playlist/detail?id={id}");
     let value =
-        http_get_json_with_headers(&http, &url, WY_HEADERS).context("网易歌单详情请求失败")?;
+        http_get_json_with_headers(http, &url, WY_HEADERS).context("网易歌单详情请求失败")?;
     if value.get("code").and_then(value_u32) != Some(200) {
         bail!(
             "网易歌单详情失败: {}",
@@ -865,7 +865,6 @@ fn wy_song_list_detail(http: &HttpClient, list: &OnlineSongList, page: u32) -> R
                 .skip(usize::try_from(offset).unwrap_or(usize::MAX))
                 .take(limit)
                 .filter_map(|item| item.get("id").and_then(value_u64))
-                .map(u64::from)
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -877,7 +876,7 @@ fn wy_song_list_detail(http: &HttpClient, list: &OnlineSongList, page: u32) -> R
         .and_then(Value::as_array)
         .is_some_and(|items| items.len() as u64 > offset + limit as u64);
     Ok(MusicPage {
-        songs: wy_fetch_songs_by_ids(&http, &ids)?,
+        songs: wy_fetch_songs_by_ids(http, &ids)?,
         has_more,
     })
 }
@@ -902,7 +901,7 @@ fn mg_song_lists(
         let url = format!(
             "https://app.c.nf.migu.cn/pc/v1.0/template/musiclistplaza-listbytag/release?pageNumber={page}&templateVersion=2&tagId={resolved_tag}"
         );
-        let mut req = crate::source::platform_common::http_client(&http)?
+        let mut req = crate::source::platform_common::http_client(http)?
             .get(&url)
             .header("User-Agent", MG_UA);
         for (key, value) in MG_HEADERS {
@@ -914,7 +913,7 @@ fn mg_song_lists(
             let url = format!(
                 "http://app.c.nf.migu.cn/MIGUM3.0/v1.0/template/musiclistplaza-listbytag?templateVersion=1&tagId={resolved_tag}&pageNumber={page}"
             );
-            let mut req = crate::source::platform_common::http_client(&http)?
+            let mut req = crate::source::platform_common::http_client(http)?
                 .get(&url)
                 .header("User-Agent", MG_UA);
             for (key, value) in MG_HEADERS {
@@ -945,7 +944,7 @@ fn mg_song_lists(
     }
     let url =
         "https://app.c.nf.migu.cn/pc/bmw/playlist-square/recommend-playlist/v1.0?templateVersion=2";
-    let mut req = crate::source::platform_common::http_client(&http)?
+    let mut req = crate::source::platform_common::http_client(http)?
         .get(url)
         .header("User-Agent", MG_UA);
     for (key, value) in MG_HEADERS {
@@ -966,7 +965,7 @@ fn mg_song_lists(
 
 fn mg_tags(http: &HttpClient) -> Result<SongListTags> {
     let url = "https://app.c.nf.migu.cn/pc/v1.0/template/musiclistplaza-taglist/release";
-    let mut req = crate::source::platform_common::http_client(&http)?
+    let mut req = crate::source::platform_common::http_client(http)?
         .get(url)
         .header("User-Agent", MG_UA);
     for (key, value) in MG_HEADERS {
@@ -1038,7 +1037,7 @@ fn mg_song_list_detail(http: &HttpClient, list: &OnlineSongList, page: u32) -> R
     let url = format!(
         "https://app.c.nf.migu.cn/MIGUM3.0/resource/playlist/song/v2.0?pageNo={page}&pageSize=100&playlistId={playlist_id}"
     );
-    let mut req = crate::source::platform_common::http_client(&http)?
+    let mut req = crate::source::platform_common::http_client(http)?
         .get(&url)
         .header("User-Agent", MG_UA);
     for (key, value) in MG_HEADERS {
@@ -1179,11 +1178,11 @@ pub fn search(
     page: u32,
 ) -> Result<Vec<OnlineSongList>> {
     match Source::from_id(source) {
-        Source::Kw => search_kw(&http, keyword, page),
-        Source::Kg => search_kg(&http, keyword, page),
-        Source::Tx => search_tx(&http, keyword, page),
-        Source::Wy => search_wy(&http, keyword, page),
-        Source::Mg => search_mg(&http, keyword, page),
+        Source::Kw => search_kw(http, keyword, page),
+        Source::Kg => search_kg(http, keyword, page),
+        Source::Tx => search_tx(http, keyword, page),
+        Source::Wy => search_wy(http, keyword, page),
+        Source::Mg => search_mg(http, keyword, page),
         _ => Ok(Vec::new()),
     }
 }
@@ -1232,7 +1231,7 @@ fn search_kw(http: &HttpClient, keyword: &str, page: u32) -> Result<Vec<OnlineSo
         "http://search.kuwo.cn/r.s?all={query}&pn={}&rn={SEARCH_LIMIT}&rformat=json&encoding=utf8&ver=mbox&vipver=MUSIC_8.7.7.0_BCS37&plat=pc&devid=28156413&ft=playlist&pay=0&needliveshow=0",
         page - 1
     );
-    let body = http_get_bytes_with_headers(&http, &url, &[])?;
+    let body = http_get_bytes_with_headers(http, &url, &[])?;
     let value = parse_kw_loose_json(&body)?;
     Ok(value
         .get("abslist")
@@ -1252,7 +1251,7 @@ fn search_kg(http: &HttpClient, keyword: &str, page: u32) -> Result<Vec<OnlineSo
     let url = format!(
         "http://msearchretry.kugou.com/api/v3/search/special?keyword={query}&page={page}&pagesize={SEARCH_LIMIT}&showtype=10&filter=0&version=7910&sver=2"
     );
-    let body = http_get_json(&http, &url)?;
+    let body = http_get_json(http, &url)?;
     if body.get("errcode").and_then(Value::as_i64).unwrap_or(-1) != 0 {
         bail!(
             "酷狗歌单搜索失败: {}",
@@ -1275,7 +1274,7 @@ fn search_tx(http: &HttpClient, keyword: &str, page: u32) -> Result<Vec<OnlineSo
         "http://c.y.qq.com/soso/fcgi-bin/client_music_search_songlist?page_no={}&num_per_page={SEARCH_LIMIT}&format=json&query={query}&remoteplace=txt.yqq.playlist&inCharset=utf8&outCharset=utf-8",
         page - 1
     );
-    let body = http_get_bytes_with_headers(&http, &url, TX_HEADERS)?;
+    let body = http_get_bytes_with_headers(http, &url, TX_HEADERS)?;
     let text = std::str::from_utf8(&body).context("QQ 歌单搜索响应无效")?;
     let value: Value = serde_json::from_str(strip_jsonp(text)?).context("QQ 歌单搜索 JSON 无效")?;
     if value.get("code").and_then(value_u32) != Some(0) {
@@ -1301,7 +1300,7 @@ fn search_wy(http: &HttpClient, keyword: &str, page: u32) -> Result<Vec<OnlineSo
     let url = format!(
         "https://music.163.com/api/search/get/web?s={query}&type=1000&offset={offset}&limit={SEARCH_LIMIT}"
     );
-    let value = http_get_json_with_headers(&http, &url, WY_HEADERS)?;
+    let value = http_get_json_with_headers(http, &url, WY_HEADERS)?;
     if value.get("code").and_then(value_u32) != Some(200) {
         bail!(
             "网易歌单搜索失败: {}",
@@ -1329,7 +1328,7 @@ fn search_mg(http: &HttpClient, keyword: &str, page: u32) -> Result<Vec<OnlineSo
     let url = format!(
         "https://jadeite.migu.cn/music_search/v3/search/searchAll?isCorrect=1&isCopyright=1&searchSwitch=%7B%22song%22%3A0%2C%22album%22%3A0%2C%22singer%22%3A0%2C%22tagSong%22%3A0%2C%22mvSong%22%3A0%2C%22bestShow%22%3A0%2C%22songlist%22%3A1%2C%22lyricSong%22%3A0%7D&pageSize={SEARCH_LIMIT}&text={query}&pageNo={page}&sort=0&sid=USS"
     );
-    let mut req = crate::source::platform_common::http_client(&http)?
+    let mut req = crate::source::platform_common::http_client(http)?
         .get(&url)
         .header("User-Agent", MG_UA);
     for (key, value) in [

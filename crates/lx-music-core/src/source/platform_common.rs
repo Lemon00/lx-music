@@ -8,11 +8,11 @@ use std::io::Read;
 use std::time::Duration;
 const MAX_JSON_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) fn http_client(http: &HttpClient) -> Result<Client> {
-    client(&http)
+    client(http)
 }
 
 pub(crate) fn http_get_json(http: &HttpClient, url: &str) -> Result<Value> {
-    http_get_json_with_headers(&http, url, &[])
+    http_get_json_with_headers(http, url, &[])
 }
 
 pub(crate) fn http_get_json_with_headers(
@@ -20,7 +20,7 @@ pub(crate) fn http_get_json_with_headers(
     url: &str,
     extra_headers: &[(&str, &str)],
 ) -> Result<Value> {
-    let body = http_get_bytes_with_headers(&http, url, extra_headers)?;
+    let body = http_get_bytes_with_headers(http, url, extra_headers)?;
     serde_json::from_slice(&body).context("JSON 格式无效")
 }
 
@@ -29,7 +29,7 @@ pub(crate) fn http_get_bytes_with_headers(
     url: &str,
     extra_headers: &[(&str, &str)],
 ) -> Result<Vec<u8>> {
-    let mut req = client(&http)?.get(url);
+    let mut req = client(http)?.get(url);
     for (key, value) in extra_headers {
         req = req.header(*key, *value);
     }
@@ -58,7 +58,7 @@ pub(crate) fn http_post_json(
     payload: &Value,
     extra_headers: &[(&str, &str)],
 ) -> Result<Value> {
-    let mut req = client(&http)?.post(url).json(payload);
+    let mut req = client(http)?.post(url).json(payload);
     for (key, value) in extra_headers {
         req = req.header(*key, *value);
     }
@@ -87,7 +87,7 @@ pub(crate) fn http_post_form(
     form: &[(&str, &str)],
     extra_headers: &[(&str, &str)],
 ) -> Result<Value> {
-    let mut req = client(&http)?.post(url).form(form);
+    let mut req = client(http)?.post(url).form(form);
     for (key, value) in extra_headers {
         req = req.header(*key, *value);
     }
@@ -166,7 +166,7 @@ pub(crate) fn wy_weapi(payload: &Value) -> Result<(String, String)> {
 pub(crate) fn wy_weapi_post(http: &HttpClient, url: &str, payload: &Value) -> Result<Value> {
     let (params, enc_sec_key) = wy_weapi(payload)?;
     http_post_form(
-        &http,
+        http,
         url,
         &[
             ("params", params.as_str()),
@@ -625,7 +625,7 @@ pub(crate) fn wy_fetch_songs_by_ids(http: &HttpClient, ids: &[u64]) -> Result<Ve
         .collect::<Vec<_>>()
         .join(",");
     let url = format!("https://music.163.com/api/song/detail/?ids=[{idstr}]");
-    let value = http_get_json_with_headers(&http, &url, WY_HEADERS)?;
+    let value = http_get_json_with_headers(http, &url, WY_HEADERS)?;
     Ok(value
         .get("songs")
         .and_then(Value::as_array)
@@ -635,7 +635,7 @@ pub(crate) fn wy_fetch_songs_by_ids(http: &HttpClient, ids: &[u64]) -> Result<Ve
 
 pub(crate) fn qq_musicu(http: &HttpClient, payload: &Value) -> Result<Value> {
     http_post_json(
-        &http,
+        http,
         "https://u.y.qq.com/cgi-bin/musicu.fcg",
         payload,
         TX_HEADERS,
@@ -645,7 +645,7 @@ pub(crate) fn qq_musicu(http: &HttpClient, payload: &Value) -> Result<Value> {
 fn client(http: &HttpClient) -> Result<Client> {
     // Reuse the shared, proxy-aware client so built-in search / boards /
     // lyrics / covers honor the HTTP proxy setting and rebuild on change.
-    Ok(http.client_with(UA, Duration::from_secs(12))?)
+    http.client_with(UA, Duration::from_secs(12))
 }
 
 fn split_kg_filename(filename: &str) -> (String, String) {

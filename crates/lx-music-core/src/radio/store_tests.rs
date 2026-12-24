@@ -4,7 +4,9 @@ use super::*;
 fn user_backup_hydrates_catalog_references_and_survives_missing_catalog() {
     let (source, dir) = temp_db();
     let station = catalog_station("catalog-favorite", "Favorite");
-    source.replace_synced(&[station.clone()], 1).unwrap();
+    source
+        .replace_synced(std::slice::from_ref(&station), 1)
+        .unwrap();
     source.toggle_favorite(&station).unwrap();
     let bytes = source.export_user_backup().unwrap();
     let (target, target_dir) = temp_db();

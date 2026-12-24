@@ -81,6 +81,194 @@ pub(super) fn recover_pending_restore(db: &Db, file: &SettingsFile) -> anyhow::R
     remove_journal(&path)
 }
 
+impl Backup {
+    pub fn read(path: &Path) -> anyhow::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        anyhow::ensure!(file.metadata()?.len() <= MAX_BACKUP_BYTES, BACKUP_TOO_LARGE);
+        let mut reader = BufReader::new(file.take(MAX_BACKUP_BYTES + 1));
+        let backup: Self = serde_json::from_reader(&mut reader)?;
+        anyhow::ensure!(reader.get_ref().limit() > 0, BACKUP_TOO_LARGE);
+        backup.validate()?;
+        Ok(backup)
+    }
+
+    fn radio_bytes(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(STANDARD.decode(&self.radio)?)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.format == "lx-music-user-backup" && self.version == 1,
+            "不支持的备份格式或版本"
+        );
+        self.database.validate()?;
+        // Settings still have to fit their own file, including on journal recovery.
+        self.settings.export_json()?;
+        RadioStore::validate_user_backup(&self.radio_bytes()?)?;
+        Ok(())
+    }
+
+    pub fn summary(&self) -> anyhow::Result<String> {
+        let (favorites, custom, recent) = RadioStore::validate_user_backup(&self.radio_bytes()?)?;
+        Ok(format!("{} 个歌单 / {} 首条目 / {} 条播放记录 / {} 份手动歌词 / {} 项歌词偏移 / {} 条屏蔽规则；电台收藏 {}、自建 {}、最近 {}；含应用设置、智能歌单和线路偏好",
+            self.database.lists.len(), self.database.lists.iter().map(|l| l.list.len()).sum::<usize>(),
+            self.database.history.len(), self.database.lyrics_and_rules.keys().filter(|k| k.starts_with("manual_lyric:")).count(),
+            self.database.offsets.len(), self.database.dislikes.len(), favorites, custom, recent))
+    }
+
+    pub fn write(&self, path: &Path) -> anyhow::Result<()> {
+        self.validate()?;
+        storage::atomic_write_with(path, |file| {
+            let mut writer = BufWriter::new(BackupWriter {
+                file,
+                remaining: MAX_BACKUP_BYTES,
+            });
+            serde_json::to_writer(&mut writer, self)?;
+            writer.flush()?;
+            Ok(())
+        })
+    }
+}
+
+impl AppState {
+    pub fn backup_directory(&self) -> PathBuf {
+        self.db
+            .path()
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("backups")
+    }
+
+    fn capture_backup(&self) -> anyhow::Result<Backup> {
+        self.player.flush_listening_history();
+        let backup = self.assemble_backup(
+            self.db.export_data_backup()?,
+            &self.radio.store()?.export_user_backup()?,
+        );
+        backup.validate()?;
+        Ok(backup)
+    }
+
+    fn assemble_backup(&self, database: DatabaseBackup, radio: &[u8]) -> Backup {
+        Backup {
+            format: "lx-music-user-backup".into(),
+            version: 1,
+            created_ms: crate::core::models::now_ms(),
+            database,
+            settings: self.settings_snapshot(),
+            radio: STANDARD.encode(radio),
+        }
+    }
+
+    pub fn export_backup(&self) -> anyhow::Result<PathBuf> {
+        let _operation = self.backup_lock.lock();
+        let backup = self.capture_backup()?;
+        let path = self.backup_directory().join(format!(
+            "backup-{}-{}.json",
+            backup.created_ms,
+            uuid::Uuid::new_v4()
+        ));
+        backup.write(&path)?;
+        Ok(path)
+    }
+
+    /// Uses the already validated, immutable preview. Never rereads a changed file.
+    pub fn restore_backup(&self, backup: &Backup) -> anyhow::Result<PathBuf> {
+        let _operation = self.backup_lock.lock();
+        let _lyrics = self.manual_lyric_lock.lock();
+        backup.validate()?;
+        let before = self.backup_directory().join(format!(
+            "before-restore-{}-{}.json",
+            crate::core::models::now_ms(),
+            uuid::Uuid::new_v4()
+        ));
+        let radio = backup.radio_bytes()?;
+        let mut settings = backup.settings.clone();
+        settings.normalize();
+        // Serialize disk writes with the settings debounce worker. Do not apply
+        // runtime settings while SQLite's writer is held (player may read it).
+        let serial = self.persist_lock.lock();
+        let journal_path = journal_path(&self.db);
+        anyhow::ensure!(
+            !journal_path.try_exists()?,
+            "上次恢复尚未完成，请重启以修复后重试"
+        );
+        let mut writer = self.settings_file.begin_write()?;
+        let operation = uuid::Uuid::new_v4().to_string();
+        let journal = RestoreJournal {
+            operation: operation.clone(),
+            before: before.file_name().unwrap().to_str().unwrap().to_owned(),
+        };
+        let store = self.radio.store()?;
+        self.radio.cancel_sync();
+        self.player.restore_library(&operation, || {
+            // Player has flushed history and session writes. Keep radio edits and
+            // SQLite writers out until the restore (or its rollback) is durable.
+            let mut user = store.lock_user_backup();
+            let previous_radio = user.export()?;
+            let mut previous_settings = None;
+            let mut external_started = false;
+            let result = self.db.restore_data_backup_marked(
+                &backup.database,
+                Some(&operation),
+                |database| {
+                    let previous = self.assemble_backup(database, &previous_radio);
+                    previous.write(&before)?;
+                    storage::atomic_write(&journal_path, &serde_json::to_vec(&journal)?)?;
+                    previous_settings = Some(previous.settings);
+                    Ok(())
+                },
+                || {
+                    external_started = true;
+                    user.restore(&radio)?;
+                    writer.save(&settings)?;
+                    Ok(())
+                },
+            );
+            let Err(error) = result else {
+                self.radio.invalidate_pending_recent();
+                return Ok(());
+            };
+            let Some(previous_settings) = previous_settings else {
+                return Err(error);
+            };
+            if !external_started {
+                remove_journal(&journal_path)?;
+                return Err(error);
+            }
+            let rollback_radio = user.restore(&previous_radio);
+            let rollback_settings = writer.save(&previous_settings);
+            if rollback_radio.is_ok() && rollback_settings.is_ok() {
+                remove_journal(&journal_path)?;
+            }
+            anyhow::bail!(
+                "恢复失败: {error}；电台回滚: {}；设置回滚: {}；恢复前快照: {}",
+                rollback_radio
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "完成".into()),
+                rollback_settings
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "完成".into()),
+                before.display()
+            );
+        })?;
+        let cleanup = remove_journal(&journal_path);
+        drop(writer);
+        *self.last_play_req.lock() = None;
+        // The transaction already saved these settings. A second save would replace
+        // the recovery copy with the newly restored configuration.
+        self.install_settings(settings, serial);
+        self.db.bump();
+        self.radio.notify_user_restored();
+        cleanup.map_err(|error| {
+            anyhow::anyhow!("数据已恢复，但清理恢复日志失败，请重启应用: {error}")
+        })?;
+        Ok(before)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -761,193 +949,5 @@ mod tests {
             );
             state.player.shutdown();
         });
-    }
-}
-
-impl Backup {
-    pub fn read(path: &Path) -> anyhow::Result<Self> {
-        let file = std::fs::File::open(path)?;
-        anyhow::ensure!(file.metadata()?.len() <= MAX_BACKUP_BYTES, BACKUP_TOO_LARGE);
-        let mut reader = BufReader::new(file.take(MAX_BACKUP_BYTES + 1));
-        let backup: Self = serde_json::from_reader(&mut reader)?;
-        anyhow::ensure!(reader.get_ref().limit() > 0, BACKUP_TOO_LARGE);
-        backup.validate()?;
-        Ok(backup)
-    }
-
-    fn radio_bytes(&self) -> anyhow::Result<Vec<u8>> {
-        Ok(STANDARD.decode(&self.radio)?)
-    }
-
-    pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.format == "lx-music-user-backup" && self.version == 1,
-            "不支持的备份格式或版本"
-        );
-        self.database.validate()?;
-        // Settings still have to fit their own file, including on journal recovery.
-        self.settings.export_json()?;
-        RadioStore::validate_user_backup(&self.radio_bytes()?)?;
-        Ok(())
-    }
-
-    pub fn summary(&self) -> anyhow::Result<String> {
-        let (favorites, custom, recent) = RadioStore::validate_user_backup(&self.radio_bytes()?)?;
-        Ok(format!("{} 个歌单 / {} 首条目 / {} 条播放记录 / {} 份手动歌词 / {} 项歌词偏移 / {} 条屏蔽规则；电台收藏 {}、自建 {}、最近 {}；含应用设置、智能歌单和线路偏好",
-            self.database.lists.len(), self.database.lists.iter().map(|l| l.list.len()).sum::<usize>(),
-            self.database.history.len(), self.database.lyrics_and_rules.keys().filter(|k| k.starts_with("manual_lyric:")).count(),
-            self.database.offsets.len(), self.database.dislikes.len(), favorites, custom, recent))
-    }
-
-    pub fn write(&self, path: &Path) -> anyhow::Result<()> {
-        self.validate()?;
-        storage::atomic_write_with(path, |file| {
-            let mut writer = BufWriter::new(BackupWriter {
-                file,
-                remaining: MAX_BACKUP_BYTES,
-            });
-            serde_json::to_writer(&mut writer, self)?;
-            writer.flush()?;
-            Ok(())
-        })
-    }
-}
-
-impl AppState {
-    pub fn backup_directory(&self) -> PathBuf {
-        self.db
-            .path()
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("backups")
-    }
-
-    fn capture_backup(&self) -> anyhow::Result<Backup> {
-        self.player.flush_listening_history();
-        let backup = self.assemble_backup(
-            self.db.export_data_backup()?,
-            &self.radio.store()?.export_user_backup()?,
-        );
-        backup.validate()?;
-        Ok(backup)
-    }
-
-    fn assemble_backup(&self, database: DatabaseBackup, radio: &[u8]) -> Backup {
-        Backup {
-            format: "lx-music-user-backup".into(),
-            version: 1,
-            created_ms: crate::core::models::now_ms(),
-            database,
-            settings: self.settings_snapshot(),
-            radio: STANDARD.encode(radio),
-        }
-    }
-
-    pub fn export_backup(&self) -> anyhow::Result<PathBuf> {
-        let _operation = self.backup_lock.lock();
-        let backup = self.capture_backup()?;
-        let path = self.backup_directory().join(format!(
-            "backup-{}-{}.json",
-            backup.created_ms,
-            uuid::Uuid::new_v4()
-        ));
-        backup.write(&path)?;
-        Ok(path)
-    }
-
-    /// Uses the already validated, immutable preview. Never rereads a changed file.
-    pub fn restore_backup(&self, backup: &Backup) -> anyhow::Result<PathBuf> {
-        let _operation = self.backup_lock.lock();
-        let _lyrics = self.manual_lyric_lock.lock();
-        backup.validate()?;
-        let before = self.backup_directory().join(format!(
-            "before-restore-{}-{}.json",
-            crate::core::models::now_ms(),
-            uuid::Uuid::new_v4()
-        ));
-        let radio = backup.radio_bytes()?;
-        let mut settings = backup.settings.clone();
-        settings.normalize();
-        // Serialize disk writes with the settings debounce worker. Do not apply
-        // runtime settings while SQLite's writer is held (player may read it).
-        let serial = self.persist_lock.lock();
-        let journal_path = journal_path(&self.db);
-        anyhow::ensure!(
-            !journal_path.try_exists()?,
-            "上次恢复尚未完成，请重启以修复后重试"
-        );
-        let mut writer = self.settings_file.begin_write()?;
-        let operation = uuid::Uuid::new_v4().to_string();
-        let journal = RestoreJournal {
-            operation: operation.clone(),
-            before: before.file_name().unwrap().to_str().unwrap().to_owned(),
-        };
-        let store = self.radio.store()?;
-        self.radio.cancel_sync();
-        self.player.restore_library(&operation, || {
-            // Player has flushed history and session writes. Keep radio edits and
-            // SQLite writers out until the restore (or its rollback) is durable.
-            let mut user = store.lock_user_backup();
-            let previous_radio = user.export()?;
-            let mut previous_settings = None;
-            let mut external_started = false;
-            let result = self.db.restore_data_backup_marked(
-                &backup.database,
-                Some(&operation),
-                |database| {
-                    let previous = self.assemble_backup(database, &previous_radio);
-                    previous.write(&before)?;
-                    storage::atomic_write(&journal_path, &serde_json::to_vec(&journal)?)?;
-                    previous_settings = Some(previous.settings);
-                    Ok(())
-                },
-                || {
-                    external_started = true;
-                    user.restore(&radio)?;
-                    writer.save(&settings)?;
-                    Ok(())
-                },
-            );
-            let Err(error) = result else {
-                self.radio.invalidate_pending_recent();
-                return Ok(());
-            };
-            let Some(previous_settings) = previous_settings else {
-                return Err(error);
-            };
-            if !external_started {
-                remove_journal(&journal_path)?;
-                return Err(error);
-            }
-            let rollback_radio = user.restore(&previous_radio);
-            let rollback_settings = writer.save(&previous_settings);
-            if rollback_radio.is_ok() && rollback_settings.is_ok() {
-                remove_journal(&journal_path)?;
-            }
-            anyhow::bail!(
-                "恢复失败: {error}；电台回滚: {}；设置回滚: {}；恢复前快照: {}",
-                rollback_radio
-                    .err()
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "完成".into()),
-                rollback_settings
-                    .err()
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "完成".into()),
-                before.display()
-            );
-        })?;
-        let cleanup = remove_journal(&journal_path);
-        drop(writer);
-        *self.last_play_req.lock() = None;
-        // The transaction already saved these settings. A second save would replace
-        // the recovery copy with the newly restored configuration.
-        self.install_settings(settings, serial);
-        self.db.bump();
-        self.radio.notify_user_restored();
-        cleanup.map_err(|error| {
-            anyhow::anyhow!("数据已恢复，但清理恢复日志失败，请重启应用: {error}")
-        })?;
-        Ok(before)
     }
 }

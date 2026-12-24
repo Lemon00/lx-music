@@ -92,6 +92,7 @@ pub struct NowPlayingSnapshot {
 }
 
 pub type RadioStreamResolver = Arc<dyn Fn(&RadioStation) -> Vec<ResolvedStream> + Send + Sync>;
+pub type RadioPlayedCallback = Arc<dyn Fn(&RadioStation) + Send + Sync>;
 
 pub struct Player {
     output_config: Mutex<(String, diagnostics::ReplayGainMode)>,
@@ -164,7 +165,7 @@ pub struct Player {
     radio_index: Mutex<usize>,
     buffering: AtomicBool,
     radio_resolver: Mutex<Option<RadioStreamResolver>>,
-    on_radio_played: Mutex<Option<Arc<dyn Fn(&RadioStation) + Send + Sync>>>,
+    on_radio_played: Mutex<Option<RadioPlayedCallback>>,
 }
 
 /// How many consecutive load failures may auto-skip before we give up.
@@ -242,7 +243,8 @@ impl Player {
             settings.read().output_device.clone(),
             settings.read().replay_gain,
         );
-        let player = Arc::new(Self {
+
+        Arc::new(Self {
             output_config: Mutex::new(output_config),
             diagnostics: Mutex::new(VecDeque::new()),
             radio_routes: Mutex::new(diagnostics::RadioRoutes::default()),
@@ -303,15 +305,10 @@ impl Player {
             buffering: AtomicBool::new(false),
             radio_resolver: Mutex::new(None),
             on_radio_played: Mutex::new(None),
-        });
-        player
+        })
     }
 
-    pub fn set_radio_hooks(
-        &self,
-        resolver: RadioStreamResolver,
-        on_played: Arc<dyn Fn(&RadioStation) + Send + Sync>,
-    ) {
+    pub fn set_radio_hooks(&self, resolver: RadioStreamResolver, on_played: RadioPlayedCallback) {
         self.set_radio_scheduler(
             resolver,
             Arc::new(move |station| {
@@ -327,7 +324,7 @@ impl Player {
     pub(crate) fn set_radio_scheduler(
         &self,
         resolver: RadioStreamResolver,
-        on_played: Arc<dyn Fn(&RadioStation) + Send + Sync>,
+        on_played: RadioPlayedCallback,
     ) {
         *self.radio_resolver.lock() = Some(resolver);
         *self.on_radio_played.lock() = Some(on_played);
@@ -989,7 +986,7 @@ impl Player {
         let (index, music) = match selection {
             Ok(Some(selected)) => selected,
             Err(error) => {
-                self.set_status(&format!("读取播放列表失败: {error}"));
+                self.set_status(format!("读取播放列表失败: {error}"));
                 return;
             }
             Ok(None) => {
@@ -1604,7 +1601,7 @@ impl Player {
         let music = match self.enrich_meta(music) {
             Ok(music) => music,
             Err(error) => {
-                self.set_status(&format!("读取歌曲元数据失败: {error}"));
+                self.set_status(format!("读取歌曲元数据失败: {error}"));
                 return;
             }
         };

@@ -73,7 +73,7 @@ impl Player {
                 Ok(false) => {}
                 Err(error) => {
                     self.later.lock().push_front(music);
-                    self.set_status(&format!("读取不喜欢规则失败: {error}"));
+                    self.set_status(format!("读取不喜欢规则失败: {error}"));
                     return true;
                 }
             }

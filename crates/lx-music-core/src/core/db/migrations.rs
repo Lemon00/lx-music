@@ -2,125 +2,6 @@ use super::*;
 
 const SCHEMA_VERSION: i64 = 2;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn existing_v2_databases_gain_queue_and_inspection_indexes_idempotently() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        initialize(&conn).unwrap();
-        conn.pragma_update(None, "user_version", 2).unwrap();
-        for _ in 0..2 {
-            migrate(&mut conn).unwrap();
-            let count: usize = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_download_status','idx_local_song_path')", [], |row| row.get(0)).unwrap();
-            assert_eq!(count, 2);
-        }
-    }
-
-    #[test]
-    fn version_one_upgrade_indexes_local_paths_without_changing_existing_songs() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        initialize(&conn).unwrap();
-        conn.execute_batch(
-            "DROP INDEX idx_local_path;
-             PRAGMA user_version = 1;
-             INSERT INTO my_list_music_info(id,list_id,name,singer,source,file_path)
-             VALUES ('old-id','list','song','','local','old.wav');
-             INSERT INTO my_list_music_info_order VALUES ('list','old-id',42);",
-        )
-        .unwrap();
-
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                .unwrap(),
-            SCHEMA_VERSION
-        );
-        let ord: i64 = conn
-            .query_row(
-                "SELECT o.ord FROM my_list_music_info m INDEXED BY idx_local_path
-                 JOIN my_list_music_info_order o ON o.list_id=m.list_id AND o.music_info_id=m.id
-                 WHERE m.source='local' AND m.file_path='old.wav' AND m.list_id='list'
-                   AND m.id='old-id' AND m.meta IS NULL",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(ord, 42);
-    }
-
-    #[test]
-    fn failed_upgrade_rolls_back_schema_version_and_legacy_rows_then_retries() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE my_list_music_info_order(list_id TEXT, music_info_id TEXT, ord INTEGER);
-            INSERT INTO my_list_music_info_order VALUES('list','song',5),('list','song',9);
-            CREATE TRIGGER fail_upgrade BEFORE UPDATE ON my_list_music_info_order
-            BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;",
-        )
-        .unwrap();
-        assert!(migrate(&mut conn).is_err());
-        assert_eq!(
-            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM my_list_music_info_order", [], |r| r
-                .get::<_, i64>(
-                0
-            ))
-            .unwrap(),
-            2
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name='kv'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-        conn.execute_batch("DROP TRIGGER fail_upgrade").unwrap();
-        migrate(&mut conn).unwrap();
-        migrate(&mut conn).unwrap();
-        assert_eq!(
-            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                .unwrap(),
-            SCHEMA_VERSION
-        );
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM my_list_music_info_order", [], |r| r
-                .get::<_, i64>(
-                0
-            ))
-            .unwrap(),
-            1
-        );
-    }
-
-    #[test]
-    fn newer_schema_is_rejected_without_initializing_tables() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
-            .unwrap();
-        assert!(migrate(&mut conn).is_err());
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                .unwrap(),
-            SCHEMA_VERSION + 1
-        );
-    }
-}
-
 pub(super) fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -245,4 +126,123 @@ fn initialize(conn: &Connection) -> anyhow::Result<()> {
              CREATE INDEX IF NOT EXISTS idx_download_path ON download_list(save_path, status);",
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_v2_databases_gain_queue_and_inspection_indexes_idempotently() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize(&conn).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        for _ in 0..2 {
+            migrate(&mut conn).unwrap();
+            let count: usize = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_download_status','idx_local_song_path')", [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 2);
+        }
+    }
+
+    #[test]
+    fn version_one_upgrade_indexes_local_paths_without_changing_existing_songs() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize(&conn).unwrap();
+        conn.execute_batch(
+            "DROP INDEX idx_local_path;
+             PRAGMA user_version = 1;
+             INSERT INTO my_list_music_info(id,list_id,name,singer,source,file_path)
+             VALUES ('old-id','list','song','','local','old.wav');
+             INSERT INTO my_list_music_info_order VALUES ('list','old-id',42);",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        let ord: i64 = conn
+            .query_row(
+                "SELECT o.ord FROM my_list_music_info m INDEXED BY idx_local_path
+                 JOIN my_list_music_info_order o ON o.list_id=m.list_id AND o.music_info_id=m.id
+                 WHERE m.source='local' AND m.file_path='old.wav' AND m.list_id='list'
+                   AND m.id='old-id' AND m.meta IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ord, 42);
+    }
+
+    #[test]
+    fn failed_upgrade_rolls_back_schema_version_and_legacy_rows_then_retries() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE my_list_music_info_order(list_id TEXT, music_info_id TEXT, ord INTEGER);
+            INSERT INTO my_list_music_info_order VALUES('list','song',5),('list','song',9);
+            CREATE TRIGGER fail_upgrade BEFORE UPDATE ON my_list_music_info_order
+            BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;",
+        )
+        .unwrap();
+        assert!(migrate(&mut conn).is_err());
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM my_list_music_info_order", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='kv'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        conn.execute_batch("DROP TRIGGER fail_upgrade").unwrap();
+        migrate(&mut conn).unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM my_list_music_info_order", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn newer_schema_is_rejected_without_initializing_tables() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        assert!(migrate(&mut conn).is_err());
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION + 1
+        );
+    }
 }

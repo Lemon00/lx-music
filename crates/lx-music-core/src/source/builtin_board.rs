@@ -30,9 +30,11 @@ pub fn supports(source: Source) -> bool {
     )
 }
 
+type BoardCacheEntry = (Option<String>, Instant, Vec<Board>);
+
 #[derive(Default)]
 pub struct BoardCatalog {
-    cache: Mutex<HashMap<Source, (Option<String>, Instant, Vec<Board>)>>,
+    cache: Mutex<HashMap<Source, BoardCacheEntry>>,
 }
 
 impl BoardCatalog {
@@ -90,11 +92,11 @@ impl BoardCatalog {
 
 pub fn board_songs(http: &HttpClient, board: &Board, page: u32) -> Result<Vec<MusicInfo>> {
     match board.source {
-        Source::Kw => kw_board_songs(&http, &board_bangid(board), page),
-        Source::Kg => kg_board_songs(&http, &board_bangid(board), page),
-        Source::Tx => tx_board_songs(&http, &board_bangid(board), page),
-        Source::Wy => wy_board_songs(&http, &board_bangid(board), page),
-        Source::Mg => mg_board_songs(&http, &board_bangid(board), page),
+        Source::Kw => kw_board_songs(http, &board_bangid(board), page),
+        Source::Kg => kg_board_songs(http, &board_bangid(board), page),
+        Source::Tx => tx_board_songs(http, &board_bangid(board), page),
+        Source::Wy => wy_board_songs(http, &board_bangid(board), page),
+        Source::Mg => mg_board_songs(http, &board_bangid(board), page),
         _ => Ok(Vec::new()),
     }
 }
@@ -113,7 +115,7 @@ fn wy_board_songs_page(http: &HttpClient, playlist_id: &str, page: u32) -> Resul
     let limit = crate::core::mem::DETAIL_SONG_LIMIT;
     let offset = (page - 1) as u64 * limit as u64;
     let url = format!("https://music.163.com/api/v6/playlist/detail?id={playlist_id}");
-    let value = http_get_json_with_headers(&http, &url, WY_HEADERS)?;
+    let value = http_get_json_with_headers(http, &url, WY_HEADERS)?;
     let ids = value
         .pointer("/playlist/trackIds")
         .and_then(Value::as_array)
@@ -129,7 +131,7 @@ fn wy_board_songs_page(http: &HttpClient, playlist_id: &str, page: u32) -> Resul
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    wy_fetch_songs_by_ids(&http, &ids)
+    wy_fetch_songs_by_ids(http, &ids)
 }
 
 fn kw_board_songs(http: &HttpClient, bangid: &str, page: u32) -> Result<Vec<MusicInfo>> {
@@ -148,7 +150,7 @@ fn kw_board_songs(http: &HttpClient, bangid: &str, page: u32) -> Result<Vec<Musi
         "https://wbd.kuwo.cn/api/bd/bang/bang_info?{}",
         kw_wbd_build_param(&body)?
     );
-    let text = http_client(&http)?
+    let text = http_client(http)?
         .get(&url)
         .send()
         .context("酷我排行榜请求失败")?
@@ -175,7 +177,7 @@ fn kg_board_songs(http: &HttpClient, bangid: &str, page: u32) -> Result<Vec<Musi
     let url = format!(
         "http://mobilecdnbj.kugou.com/api/v3/rank/song?version=9108&ranktype=1&plat=0&pagesize={PAGE_LIMIT}&area_code=1&page={page}&rankid={bangid}&with_res_tag=0&show_portrait_mv=1"
     );
-    let value: Value = http_client(&http)?
+    let value: Value = http_client(http)?
         .get(&url)
         .header("User-Agent", UA)
         .send()
@@ -202,7 +204,7 @@ fn kg_board_songs(http: &HttpClient, bangid: &str, page: u32) -> Result<Vec<Musi
 
 fn tx_boards(http: &HttpClient) -> Result<Vec<Board>> {
     let url = "https://c.y.qq.com/v8/fcg-bin/fcg_myqq_toplist.fcg?g_tk=5381&uin=0&format=json&platform=h5&needNewCode=1";
-    let body = http_get_bytes_with_headers(&http, url, TX_HEADERS)?;
+    let body = http_get_bytes_with_headers(http, url, TX_HEADERS)?;
     let text = std::str::from_utf8(&body)?;
     let value = serde_json::from_str::<Value>(text)?;
     Ok(value
@@ -233,7 +235,7 @@ fn tx_board_songs(http: &HttpClient, topid: &str, _page: u32) -> Result<Vec<Musi
     let url = format!(
         "https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg?g_tk=5381&uin=0&format=json&platform=h5&needNewCode=1&tpl=3&page=detail&type=top&topid={topid}"
     );
-    let body = http_get_bytes_with_headers(&http, &url, TX_HEADERS).context("QQ 排行榜请求失败")?;
+    let body = http_get_bytes_with_headers(http, &url, TX_HEADERS).context("QQ 排行榜请求失败")?;
     let text = std::str::from_utf8(&body).context("QQ 排行榜响应无效")?;
     let value: Value = serde_json::from_str(text).context("QQ 排行榜 JSON 无效")?;
     Ok(value
@@ -251,7 +253,7 @@ fn tx_board_songs(http: &HttpClient, topid: &str, _page: u32) -> Result<Vec<Musi
 
 fn wy_boards(http: &HttpClient) -> Result<Vec<Board>> {
     let url = "https://music.163.com/api/toplist";
-    let value = http_get_json_with_headers(&http, url, WY_HEADERS)?;
+    let value = http_get_json_with_headers(http, url, WY_HEADERS)?;
     Ok(value
         .get("list")
         .and_then(Value::as_array)
@@ -273,12 +275,12 @@ fn wy_boards(http: &HttpClient) -> Result<Vec<Board>> {
 }
 
 fn wy_board_songs(http: &HttpClient, playlist_id: &str, page: u32) -> Result<Vec<MusicInfo>> {
-    wy_board_songs_page(&http, playlist_id, page).context("网易排行榜请求失败")
+    wy_board_songs_page(http, playlist_id, page).context("网易排行榜请求失败")
 }
 
 fn mg_boards(http: &HttpClient) -> Result<Vec<Board>> {
     let url = "https://app.c.nf.migu.cn/pc/bmw/rank/rank-index/v1.0";
-    let client = http_client(&http)?;
+    let client = http_client(http)?;
     let mut req = client.get(url).header("User-Agent", MG_UA);
     for (key, value) in MG_HEADERS {
         req = req.header(*key, *value);
@@ -294,25 +296,22 @@ fn mg_boards(http: &HttpClient) -> Result<Vec<Board>> {
 }
 
 fn collect_mg_boards(value: &Value, boards: &mut Vec<Board>) {
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                if let (Some(id), Some(name)) = (
-                    item.get("rankId").and_then(Value::as_str),
-                    item.get("rankName").and_then(Value::as_str),
-                ) {
-                    boards.push(Board {
-                        id: format!("mg__{id}"),
-                        name: name.to_string(),
-                        source: Source::Mg,
-                    });
-                }
-                if let Some(nested) = item.get("contents") {
-                    collect_mg_boards(nested, boards);
-                }
+    if let Value::Array(items) = value {
+        for item in items {
+            if let (Some(id), Some(name)) = (
+                item.get("rankId").and_then(Value::as_str),
+                item.get("rankName").and_then(Value::as_str),
+            ) {
+                boards.push(Board {
+                    id: format!("mg__{id}"),
+                    name: name.to_string(),
+                    source: Source::Mg,
+                });
+            }
+            if let Some(nested) = item.get("contents") {
+                collect_mg_boards(nested, boards);
             }
         }
-        _ => {}
     }
 }
 
@@ -320,7 +319,7 @@ fn mg_board_songs(http: &HttpClient, rank_id: &str, page: u32) -> Result<Vec<Mus
     let page = page.max(1);
     let url =
         format!("http://app.c.nf.migu.cn/bmw/rank/rank-info/v1.0?pageNo={page}&rankId={rank_id}");
-    let mut req = http_client(&http)?.get(&url).header("User-Agent", MG_UA);
+    let mut req = http_client(http)?.get(&url).header("User-Agent", MG_UA);
     for (key, value) in MG_HEADERS {
         req = req.header(*key, *value);
     }

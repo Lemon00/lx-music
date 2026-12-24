@@ -7,6 +7,8 @@ use crate::test_support::{with_deadlock_timeout, TestDb};
 use crossbeam_channel::Receiver;
 
 const WAIT: Duration = Duration::from_secs(3);
+type TrackLoadReply = StdSender<Result<(Option<Duration>, u64), String>>;
+type TrackLoad = (u64, u64, TrackLoadReply);
 
 #[test]
 fn delayed_external_play_preserves_audio_generation_and_yields_to_controls() {
@@ -289,7 +291,7 @@ impl Fixture {
         self.events.try_iter().for_each(drop);
     }
 
-    fn next_track_load(&self) -> (u64, u64, StdSender<Result<(Option<Duration>, u64), String>>) {
+    fn next_track_load(&self) -> TrackLoad {
         loop {
             match self
                 .commands

@@ -185,7 +185,7 @@ pub(in crate::ui) fn build_download_page(state: &Arc<AppState>) -> GtkBox {
         unmap_gen.fetch_add(1, Ordering::Relaxed);
         *last_downloads.borrow_mut() = (String::new(), 0);
     });
-    let dl_pending: Arc<SyncMutex<Option<(u64, (String, u64, FetchResult<DownloadList>))>>> =
+    let dl_pending: crate::ui::FetchSlot<(String, u64, FetchResult<DownloadList>)> =
         Arc::new(SyncMutex::new(None));
     let loading = Cell::new(false);
     bind_page_refresh(&page, &[Page::Download], move || {

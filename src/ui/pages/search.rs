@@ -342,6 +342,7 @@ pub(in crate::ui) enum SearchPayload {
 
 type SearchKey = (String, String, SearchType, u64, u32, u64);
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::ui) fn refresh_search_view(
     store: &gio::ListStore,
     songs: &Rc<RefCell<Arc<[MusicInfo]>>>,
@@ -389,7 +390,7 @@ pub(in crate::ui) fn refresh_search_view(
                         return;
                     }
                 };
-                rebuild_search_pager(pager, &state, 0, 1);
+                rebuild_search_pager(pager, state, 0, 1);
                 if results.visible_child_name().as_deref() != Some("songlists") {
                     results.set_visible_child_name("songlists");
                 }
@@ -417,14 +418,14 @@ pub(in crate::ui) fn refresh_search_view(
                 }
                 if list.is_empty() {
                     set_virtual_music_list(
-                        &state,
+                        state,
                         store,
                         songs,
                         list_id,
                         Arc::from([]),
                         LIST_DEFAULT,
                     );
-                    rebuild_search_pager(pager, &state, pages, page);
+                    rebuild_search_pager(pager, state, pages, page);
                     let tip = if let Some(err) = err {
                         format!("搜索失败（{source}）：{err}")
                     } else {
@@ -440,8 +441,8 @@ pub(in crate::ui) fn refresh_search_view(
                     } else {
                         status.set_text(&format!("找到 {} 首单曲", list.len()));
                     }
-                    set_virtual_music_list(&state, store, songs, list_id, next, LIST_DEFAULT);
-                    rebuild_search_pager(pager, &state, pages, page);
+                    set_virtual_music_list(state, store, songs, list_id, next, LIST_DEFAULT);
+                    rebuild_search_pager(pager, state, pages, page);
                 }
             }
         }
@@ -452,7 +453,7 @@ pub(in crate::ui) fn refresh_search_view(
         *last_key.borrow_mut() = None;
         let _ = gen.fetch_add(1, Ordering::Relaxed);
         let _ = pending.lock().take();
-        set_virtual_music_list(&state, store, songs, list_id, Arc::from([]), LIST_DEFAULT);
+        set_virtual_music_list(state, store, songs, list_id, Arc::from([]), LIST_DEFAULT);
         set_online_songlists(songlist_store, songlist_items, Arc::from([]));
         if results.visible_child_name().as_deref() != Some("music") {
             results.set_visible_child_name("music");
@@ -462,7 +463,7 @@ pub(in crate::ui) fn refresh_search_view(
             "发现下一首喜欢的音乐",
             "在顶栏输入歌名、歌手或专辑，按 Enter 开始搜索。",
         );
-        rebuild_search_pager(pager, &state, 0, 1);
+        rebuild_search_pager(pager, state, 0, 1);
         return;
     }
     if *last_key.borrow() == Some(key.clone()) {
@@ -471,7 +472,7 @@ pub(in crate::ui) fn refresh_search_view(
     *last_key.borrow_mut() = Some(key);
     let my_gen = gen.fetch_add(1, Ordering::Relaxed) + 1;
     // Drop previous hits immediately so a same-length new search cannot leave stale rows.
-    set_virtual_music_list(&state, store, songs, list_id, Arc::from([]), LIST_DEFAULT);
+    set_virtual_music_list(state, store, songs, list_id, Arc::from([]), LIST_DEFAULT);
     set_online_songlists(songlist_store, songlist_items, Arc::from([]));
     if search_type == SearchType::SongList {
         if results.visible_child_name().as_deref() != Some("songlists") {

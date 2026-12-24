@@ -78,6 +78,8 @@ Windows (needs MSYS2 UCRT64 + gtk4):
 pwsh ./scripts/build-windows.ps1
 ```
 
+Windows 包默认用 Rust 自带的 LLD 链接器（改善 PE 导入表结构、降低杀毒静态误报，并只打包严格的 PE 静态导入闭包 + SVG 图标 loader）；如需回退到 GNU ld.bfd 可加 `-NoLld`。
+
 Output: `dist/lx-music-windows-x64.zip` (`lx-music.exe` + GTK DLLs) and `dist/lx-music-tui-windows-x64.exe`.
 
 Linux:

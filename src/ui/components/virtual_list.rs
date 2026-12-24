@@ -12,28 +12,23 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// A reusable virtualized music list. Only rows near the viewport allocate GTK
-/// widgets; the backing `Arc` keeps one shared copy of the song metadata.
-pub(in crate::ui) fn virtual_music_view(
-    state: &Arc<AppState>,
-) -> (
+pub(in crate::ui) type VirtualMusicView = (
     ListView,
     gio::ListStore,
     Rc<RefCell<Arc<[MusicInfo]>>>,
     Rc<RefCell<String>>,
-) {
+);
+
+/// A reusable virtualized music list. Only rows near the viewport allocate GTK
+/// widgets; the backing `Arc` keeps one shared copy of the song metadata.
+pub(in crate::ui) fn virtual_music_view(state: &Arc<AppState>) -> VirtualMusicView {
     virtual_music_view_styled(state, RowStyle::WIDE)
 }
 
 pub(in crate::ui) fn virtual_music_view_styled(
     state: &Arc<AppState>,
     style: RowStyle,
-) -> (
-    ListView,
-    gio::ListStore,
-    Rc<RefCell<Arc<[MusicInfo]>>>,
-    Rc<RefCell<String>>,
-) {
+) -> VirtualMusicView {
     let view = ListView::default();
     view.add_css_class("lx-music-list");
     view.set_vexpand(true);

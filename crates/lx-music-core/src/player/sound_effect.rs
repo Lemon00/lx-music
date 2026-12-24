@@ -160,7 +160,7 @@ impl<S: Iterator<Item = f32>> Iterator for SpectrumSource<S> {
             let bin = (self.spec_n as usize) % 16;
             self.spec_acc[bin] = self.spec_acc[bin] * 0.92 + sample.abs() * 0.08;
             self.spec_n = self.spec_n.wrapping_add(1);
-            if self.spec_n % 512 == 0 {
+            if self.spec_n.is_multiple_of(512) {
                 let mut bars = [0.0f32; 16];
                 for (i, v) in self.spec_acc.iter().enumerate() {
                     bars[i] = (*v * 4.0).clamp(0.0, 1.0);

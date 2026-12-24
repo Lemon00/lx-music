@@ -6,13 +6,15 @@ use std::cell::{Cell, RefCell};
 mod imp {
     use super::*;
 
+    type ChangedHandler = Box<dyn Fn(bool)>;
+
     #[derive(Default)]
     pub struct AdaptiveShell {
         pub child: RefCell<Option<gtk::Widget>>,
         pub compact: Cell<Option<bool>>,
         pub breakpoint: Cell<i32>,
         pub minimum_width: Cell<Option<i32>>,
-        pub changed: RefCell<Option<Box<dyn Fn(bool)>>>,
+        pub changed: RefCell<Option<ChangedHandler>>,
     }
 
     #[glib::object_subclass]

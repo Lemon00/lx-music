@@ -16,9 +16,10 @@ enum QueueDrawerCmd {
     SyncIfOpen,
 }
 
+type QueueDrawerHook = Rc<dyn Fn(QueueDrawerCmd)>;
+
 thread_local! {
-    static QUEUE_DRAWER_HOOK: RefCell<Option<Rc<dyn Fn(QueueDrawerCmd)>>> =
-        const { RefCell::new(None) };
+    static QUEUE_DRAWER_HOOK: RefCell<Option<QueueDrawerHook>> = const { RefCell::new(None) };
 }
 
 pub(in crate::ui) fn toggle() {

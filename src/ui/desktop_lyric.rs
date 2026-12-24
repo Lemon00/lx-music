@@ -82,7 +82,7 @@ pub fn open(state: &Arc<AppState>) -> Window {
         let Some(device) = g.device() else {
             return;
         };
-        let _ = toplevel.begin_move(&device, 1, x, y, g.current_event_time());
+        toplevel.begin_move(&device, 1, x, y, g.current_event_time());
     });
     let win_end = win.downgrade();
     click.connect_released(move |_, _, _, _| {

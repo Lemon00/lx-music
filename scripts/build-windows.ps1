@@ -1,6 +1,7 @@
 ﻿#Requires -Version 7
 param(
     [switch]$SkipBuild,
+    [switch]$NoLld,
     [string]$OutDir = ""
 )
 
@@ -86,12 +87,11 @@ function Use-GnuEnv([string]$MsysRoot) {
         throw "pkg-config/pkgconf not found in $bin"
     }
 
-    $shimDir = Join-Path $Root "target\windows-pkg-config"
-    New-Item -ItemType Directory -Path $shimDir -Force | Out-Null
-    $shim = Join-Path $shimDir "pkg-config.exe"
-    Copy-Item -LiteralPath $pkgConfig -Destination $shim -Force
-
-    $env:Path = "$shimDir;$bin;$env:Path"
+    # Point PKG_CONFIG directly at the MSYS2 pkgconf/pkg-config binary in place
+    # rather than copying it into target/. No shim copy is needed: PKG_CONFIG pins
+    # the cargo pkg-config crate and prepending $bin covers by-name lookups.
+    $shim = $pkgConfig
+    $env:Path = "$bin;$env:Path"
     $env:PKG_CONFIG_PATH = Join-Path $prefix "lib\pkgconfig"
     $env:PKG_CONFIG_ALLOW_SYSTEM_CFLAGS = "1"
     $env:PKG_CONFIG = $shim
@@ -131,13 +131,51 @@ Write-Host "MSYS2 prefix: $prefix"
 if (-not $SkipBuild) {
     rustup target add x86_64-pc-windows-gnu | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "rustup failed with exit code $LASTEXITCODE" }
+
+    # Link with LLVM LLD instead of GNU ld.bfd via MSYS2 gcc (-fuse-ld=lld).
+    # LLD merges import descriptors into one per DLL (ld.bfd leaves duplicate
+    # kernel32.dll/ntdll.dll descriptors that look like rebuilt import tables),
+    # emits a Load Configuration Directory, and stamps linker 14.0 / subsystem
+    # 6.0 instead of XP-era subsystem 4.0/5.2 — all closer to normal Windows
+    # GUI executables in 360/QVM static heuristics.
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = Join-Path $prefix "bin\gcc.exe"
+    if (-not $NoLld) {
+        $sysroot = (& rustc --print sysroot).Trim()
+        # ld.lld.exe runs on the host and ships inside lib/rustlib/<host-triple>/bin/gcc-ld
+        # (CI uses an MSVC host toolchain cross-compiling to x86_64-pc-windows-gnu).
+        $hostTriple = (& rustc -vV | Select-String '^host:\s+(\S+)' | ForEach-Object { $_.Matches[0].Groups[1].Value }).Trim()
+        $candidates = @(
+            (Join-Path $sysroot "lib\rustlib\$hostTriple\bin\gcc-ld\ld.lld.exe"),
+            (Join-Path $sysroot "lib\rustlib\x86_64-pc-windows-gnu\bin\gcc-ld\ld.lld.exe")
+        )
+        $ldLld = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if (-not $ldLld) {
+            throw "rust-lld not found (tried: $($candidates -join ', ')); pass -NoLld to use GNU ld"
+        }
+        $gccLdSlash = ((Split-Path $ldLld -Parent) -replace '\\', '/') + '/'
+        $lldFlags = "-C link-arg=-fuse-ld=lld -C link-arg=-B$gccLdSlash"
+        # Scope to x86_64-pc-windows-gnu via target-specific flags so MSVC host
+        # build scripts / proc-macros never receive MinGW lld link args. (Only fall
+        # back to RUSTFLAGS if the caller already set RUSTFLAGS, which overrides
+        # Cargo target-specific rustflags by precedence.)
+        if ($env:RUSTFLAGS) {
+            $env:RUSTFLAGS = "$env:RUSTFLAGS $lldFlags"
+        } elseif ($env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS) {
+            $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "$env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS $lldFlags"
+        } else {
+            $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = $lldFlags
+        }
+        Write-Host "Using LLD linker: $ldLld (host=$hostTriple)"
+    }
+
     cargo build --release --locked --target x86_64-pc-windows-gnu --bin lx-music
     if ($LASTEXITCODE -ne 0) { throw "cargo build (desktop) failed with exit code $LASTEXITCODE" }
     cargo build --release --locked --target x86_64-pc-windows-gnu -p lx-music-tui
     if ($LASTEXITCODE -ne 0) { throw "cargo build (tui) failed with exit code $LASTEXITCODE" }
 }
 
-$built = Join-Path $Root "target\x86_64-pc-windows-gnu\release\$ExeName"
+$TargetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "target" }
+$built = Join-Path $TargetRoot "x86_64-pc-windows-gnu\release\$ExeName"
 if ($SkipBuild -and -not (Test-Path -LiteralPath $built)) {
     $fallback = Join-Path $Root "target\release\$ExeName"
     if (Test-Path -LiteralPath $fallback) { $built = $fallback }
@@ -159,52 +197,21 @@ if (-not (Test-Path -LiteralPath $binDir)) {
     throw "GTK bin dir not found: $binDir"
 }
 
-# Seed list: GTK stack + GStreamer (GTK4 Windows D3D12/media pulls these at runtime)
-# + recursive PE imports so transitive deps are packed.
-$dllPatterns = @(
-    "libgtk-4-*.dll", "gtk-4-*.dll",
-    "libgdk-4-*.dll", "gdk-4-*.dll",
-    "libgsk-4-*.dll", "gsk-4-*.dll",
-    "libglib-2.0-*.dll", "glib-2.0-*.dll",
-    "libgobject-2.0-*.dll", "gobject-2.0-*.dll",
-    "libgio-2.0-*.dll", "gio-2.0-*.dll",
-    "libgmodule-2.0-*.dll", "gmodule-2.0-*.dll",
-    "libgthread-2.0-*.dll", "gthread-2.0-*.dll",
-    "libgdk_pixbuf-2.0-*.dll", "gdk_pixbuf-2.0-*.dll",
-    "libcairo-*.dll", "cairo-*.dll",
-    "libpangocairo-1.0-*.dll", "pangocairo-1.0-*.dll",
-    "libpango-1.0-*.dll", "pango-1.0-*.dll",
-    "libpangoft2-1.0-*.dll", "pangoft2-1.0-*.dll",
-    "libpangowin32-1.0-*.dll", "pangowin32-1.0-*.dll",
-    "libharfbuzz-*.dll", "harfbuzz-*.dll",
-    "libgraphene-1.0-*.dll", "graphene-1.0-*.dll",
-    "libepoxy-0.dll", "epoxy-0.dll",
-    "libffi-*.dll", "ffi-*.dll",
-    "libintl-*.dll", "intl-*.dll",
-    "libpcre2-8-*.dll", "pcre2-8-*.dll",
-    "libiconv-*.dll", "iconv-*.dll",
-    "libpng16-*.dll", "libpng16-16.dll",
-    "zlib1.dll", "libz.dll",
-    "libpixman-1-*.dll", "pixman-1-*.dll",
-    "libfreetype-*.dll", "freetype-*.dll",
-    "libfontconfig-*.dll", "fontconfig-*.dll",
-    "libexpat-*.dll", "expat-*.dll",
-    "libfribidi-*.dll", "fribidi-*.dll",
-    "libtiff-*.dll", "tiff-*.dll",
-    "libjpeg-*.dll", "jpeg-*.dll",
-    "liblzo2-*.dll", "lzo2-*.dll",
-    "libbz2-*.dll", "bzip2.dll", "libbzip2-*.dll",
-    "libbrotlicommon*.dll", "brotlicommon*.dll",
-    "libbrotlidec*.dll", "brotlidec*.dll",
-    "libbrotlienc*.dll", "brotlienc*.dll",
-    "libstdc++-*.dll", "libgcc_s_seh-*.dll", "libwinpthread-*.dll",
-    "libvulkan-1.dll", "vulkan-1.dll",
-    "libxml2-*.dll", "liblcms2-*.dll", "librsvg-*.dll",
-    "libcroco-*.dll", "libdav1d-*.dll", "libwebp-*.dll", "libwebpmux-*.dll",
-    "libsharpyuv-*.dll", "libdeflate*.dll",
-    # GTK4 from MSYS2 is linked against GStreamer; omitting these makes the
-    # process fail at startup with STATUS_DLL_NOT_FOUND (0xC0000135).
-    "libgst*.dll", "libgstreamer-*.dll", "liborc-*.dll", "orc-*.dll"
+# Pack the transitive static PE import closure of lx-music.exe. Every DLL in
+# that closure is resolved by the Windows loader before main() runs, so all of
+# them must sit next to lx-music.exe (note: MSYS2's libgtk-4-1.dll statically
+# imports GStreamer, Vulkan and libepoxy even with GTK_MEDIA=none / cairo GSK;
+# those modules' plugins are never loaded because GTK_MEDIA=none and GDK_DISABLE
+# disable the GPU backends, and no GStreamer plugin directory is shipped).
+#
+# GDK Pixbuf on MSYS2 has PNG/JPEG/TIFF/BMP/GIF/ICO built into
+# libgdk_pixbuf-2.0-0.dll, so external PNG/JPEG loader DLLs are redundant.
+# SVG (Adwaita symbolic icons) is an external g_module plugin: MSYS2 names it
+# pixbufloader_svg.dll (older/other builds may use libpixbufloader-svg.dll).
+$pixbufLoaderDir = Join-Path $prefix "lib\gdk-pixbuf-2.0\2.10.0\loaders"
+$pixbufLoaderCandidates = @(
+    "pixbufloader_svg.dll",
+    "libpixbufloader-svg.dll"
 )
 
 function Get-PeDllImports([string]$PePath, [string]$Objdump) {
@@ -258,15 +265,38 @@ $copiedNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer
 $queue = [System.Collections.Generic.Queue[string]]::new()
 $objdump = Join-Path $binDir "objdump.exe"
 
-foreach ($pat in $dllPatterns) {
-    Get-ChildItem -LiteralPath $binDir -Filter $pat -File -ErrorAction SilentlyContinue | ForEach-Object {
-        Copy-DllIfPresent $_.Name $binDir $OutDir $copiedNames $queue
-    }
-}
-
-# Walk imports of the shipped exe + every seeded DLL.
+# Walk imports of the shipped exe first; every DLL it links is pulled in.
 $queue.Enqueue((Join-Path $OutDir $ExeName))
 Expand-PeDependencyQueue $queue $binDir $OutDir $copiedNames $objdump
+Write-Host "After exe imports: $($copiedNames.Count) runtime DLLs"
+
+# Copy only the SVG pixbuf loader (PNG/JPEG are built into libgdk_pixbuf-2.0-0.dll)
+# into the bundle root next to lx-music.exe and walk its PE imports (librsvg /
+# libxml2 also land in root). Keeping the single loader in root makes bare-name
+# resolution in loaders.cache unambiguous and avoids shipping a lib/ subtree.
+if (-not (Test-Path -LiteralPath $pixbufLoaderDir -PathType Container)) {
+    throw "gdk-pixbuf loaders directory not found: $pixbufLoaderDir"
+}
+$loaderSourceFiles = @()
+foreach ($name in $pixbufLoaderCandidates) {
+    $src = Join-Path $pixbufLoaderDir $name
+    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { continue }
+    if ($copiedNames.Add($name)) {
+        Copy-Item -LiteralPath $src -Destination (Join-Path $OutDir $name) -Force
+    }
+    $loaderSourceFiles += $src
+    $queue.Enqueue($src)
+}
+if ($loaderSourceFiles.Count -eq 0) {
+    $sample = Get-ChildItem -LiteralPath $pixbufLoaderDir -Filter "*.dll" -File -ErrorAction SilentlyContinue |
+        Select-Object -First 20 -ExpandProperty Name
+    throw @"
+Required SVG gdk-pixbuf loader missing under $pixbufLoaderDir (Adwaita icons need it).
+Available: $($sample -join ', ')
+"@
+}
+Expand-PeDependencyQueue $queue $binDir $OutDir $copiedNames $objdump
+Write-Host "Root runtime DLLs (incl. SVG loader): $($loaderSourceFiles.Count) loader(s), closure files=$($copiedNames.Count)"
 
 $requiredHints = @("libgtk-4", "gtk-4", "libglib-2.0", "glib-2.0")
 $hasGtk = $copiedNames | Where-Object { $_ -like "libgtk-4*.dll" -or $_ -like "gtk-4*.dll" }
@@ -284,95 +314,87 @@ Hints: $($requiredHints -join ', ')
 }
 Write-Host "Copied $($copiedNames.Count) runtime DLLs from $binDir"
 
-foreach ($rel in @("lib\gdk-pixbuf-2.0", "share\glib-2.0\schemas", "share\icons\Adwaita")) {
-    $src = Join-Path $prefix $rel
-    if (Test-Path -LiteralPath $src) {
-        $dest = Join-Path $OutDir $rel
-        New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force | Out-Null
-        Copy-Item -LiteralPath $src -Destination $dest -Recurse -Force
-    }
-}
-
-# Pixbuf loaders are loaded via g_module; walk their PE deps too.
-$loaderRoot = Join-Path $OutDir "lib\gdk-pixbuf-2.0"
-if (Test-Path -LiteralPath $loaderRoot) {
-    Get-ChildItem -LiteralPath $loaderRoot -Filter "*.dll" -File -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-        $queue.Enqueue($_.FullName)
-    }
-    Expand-PeDependencyQueue $queue $binDir $OutDir $copiedNames $objdump
-    Write-Host "After pixbuf loaders: $($copiedNames.Count) runtime DLLs"
-}
-
+# GSettings: GTK only reads gschemas.compiled at runtime; do not ship XML sources.
 $compile = Join-Path $prefix "bin\glib-compile-schemas.exe"
+$schemaSrc = Join-Path $prefix "share\glib-2.0\schemas"
 $schemaDir = Join-Path $OutDir "share\glib-2.0\schemas"
-if (-not (Test-Path -LiteralPath $compile -PathType Leaf) -or -not (Test-Path -LiteralPath $schemaDir -PathType Container)) {
+if (-not (Test-Path -LiteralPath $compile -PathType Leaf) -or -not (Test-Path -LiteralPath $schemaSrc -PathType Container)) {
     throw "GTK schema compiler or schema directory missing"
+}
+New-Item -ItemType Directory -Path $schemaDir -Force | Out-Null
+Get-ChildItem -LiteralPath $schemaSrc -Filter "*.xml" -File | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $schemaDir $_.Name) -Force
 }
 & $compile $schemaDir
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $schemaDir 'gschemas.compiled') -PathType Leaf)) {
     throw "glib-compile-schemas failed or produced no compiled schema"
 }
+Get-ChildItem -LiteralPath $schemaDir -Filter "*.xml" -File | ForEach-Object {
+    Remove-Item -LiteralPath $_.FullName -Force
+}
 
-$loaderDir = Join-Path $OutDir "lib\gdk-pixbuf-2.0\2.10.0\loaders"
-$cacheFile = Join-Path $OutDir "lib\gdk-pixbuf-2.0\2.10.0\loaders.cache"
-$queryLoaders = Join-Path $binDir "gdk-pixbuf-query-loaders.exe"
-if ((Test-Path -LiteralPath $queryLoaders) -and (Test-Path -LiteralPath $loaderDir)) {
-    $oldPath = $env:Path
-    $env:Path = "$OutDir;$binDir;$oldPath"
-    try {
-        $loaderDlls = Get-ChildItem -LiteralPath $loaderDir -Filter "*.dll" -File | ForEach-Object { $_.FullName }
-        if ($loaderDlls.Count -gt 0) {
-            $raw = & $queryLoaders @loaderDlls 2>$null
-            if ($LASTEXITCODE -ne 0 -or -not $raw) { throw "gdk-pixbuf-query-loaders failed" }
-            if ($LASTEXITCODE -eq 0 -and $raw) {
-                $rewritten = foreach ($line in $raw) {
-                    if ($line -match '^".+[\\/]loaders[\\/]([^"]+)"') {
-                        '"' + ($Matches[1]) + '"'
-                    } else {
-                        $line
-                    }
-                }
-                Set-Content -LiteralPath $cacheFile -Value $rewritten -Encoding utf8
-                Write-Host "Wrote gdk-pixbuf loaders.cache"
-            }
-        }
-    } finally {
-        $env:Path = $oldPath
+# Adwaita icons for GTK: skip the `cursors` subtree (X11 mouse cursors unused by
+# GTK4 on Windows, ~3.9 MB) and only copy icon theme directories/files.
+$adwaitaSrc = Join-Path $prefix "share\icons\Adwaita"
+$adwaitaDst = Join-Path $OutDir "share\icons\Adwaita"
+if (Test-Path -LiteralPath $adwaitaSrc -PathType Container) {
+    New-Item -ItemType Directory -Path $adwaitaDst -Force | Out-Null
+    Get-ChildItem -LiteralPath $adwaitaSrc -Force | Where-Object { $_.Name -ne 'cursors' } | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $adwaitaDst -Recurse -Force
     }
 }
 
+# loaders.cache sits in root alongside the SVG loader DLL and references it by
+# bare filename. GDK Pixbuf resolves bare module names into the bundle root,
+# and dependencies (librsvg/libxml2) are also in root, so this works portably
+# from any extraction path without embedding build-machine absolute paths.
+$cacheFile = Join-Path $OutDir "loaders.cache"
+$srcCache = Join-Path $pixbufLoaderDir "..\loaders.cache"
+$srcCache = (Resolve-Path -LiteralPath $srcCache).Path
+$srcBlocks = (Get-Content -LiteralPath $srcCache -Raw) -split '(\r?\n){2,}'
+$outLines = @(
+    '# GdkPixbuf Image Loader Modules file',
+    '# Generated by build-windows.ps1 (portable entries relative to this file)',
+    '#'
+)
+foreach ($block in $srcBlocks) {
+    $blockLines = @($block -split "`r?`n" | Where-Object { $_.Trim() -ne '' -and -not $_.Trim().StartsWith('#') })
+    if ($blockLines.Count -eq 0) { continue }
+    $firstLower = $blockLines[0].Trim().ToLowerInvariant()
+    $matchedLeaf = $null
+    foreach ($loaderSrc in $loaderSourceFiles) {
+        $leaf = Split-Path $loaderSrc -Leaf
+        if ($firstLower.EndsWith($leaf.ToLowerInvariant() + '"')) {
+            $matchedLeaf = $leaf
+            break
+        }
+    }
+    if (-not $matchedLeaf) { continue }
+    $outLines += ('"' + $matchedLeaf + '"')
+    if ($blockLines.Count -gt 1) {
+        $outLines += $blockLines[1..($blockLines.Count - 1)]
+    }
+    $outLines += ''
+}
+if ($outLines.Count -le 4) {
+    throw "SVG loader block not found in MSYS2 loaders.cache: $srcCache"
+}
+Set-Content -LiteralPath $cacheFile -Value $outLines -Encoding utf8
+Write-Host "Wrote portable loaders.cache in bundle root"
+
 New-Item -ItemType Directory -Path (Join-Path $OutDir "portable") -Force | Out-Null
 
-$iconsSrc = Join-Path $Root "resources\icons"
-$iconsDst = Join-Path $OutDir "share\icons"
-if (Test-Path -LiteralPath $iconsSrc) {
-    New-Item -ItemType Directory -Path $iconsDst -Force | Out-Null
-    Get-ChildItem -LiteralPath $iconsSrc -Force |
-        ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $iconsDst -Recurse -Force }
+# App icons are also embedded via icons.gresource (src/ui/icon.rs); place the
+# hicolor theme subtree at the proper location rather than dumping raw
+# icon.ico / icons.gresource files into share/icons root.
+$hicolorSrc = Join-Path $Root "resources\icons\hicolor"
+if (Test-Path -LiteralPath $hicolorSrc -PathType Container) {
+    Copy-Item -LiteralPath $hicolorSrc -Destination (Join-Path $OutDir "share\icons\hicolor") -Recurse -Force
 }
-@"
-GTK_EXE_PREFIX=.
-GSETTINGS_SCHEMA_DIR=share/glib-2.0/schemas
-GDK_PIXBUF_MODULEDIR=lib/gdk-pixbuf-2.0/2.10.0/loaders
-GSK_RENDERER=cairo
-GTK_MEDIA=none
-"@ | Set-Content -LiteralPath (Join-Path $OutDir "env.txt") -Encoding utf8
-
-@"
-@echo off
-setlocal
-cd /d "%~dp0"
-set GTK_EXE_PREFIX=%~dp0
-set GTK_DATA_PREFIX=%~dp0
-set GSETTINGS_SCHEMA_DIR=%~dp0share\glib-2.0\schemas
-set GDK_PIXBUF_MODULEDIR=%~dp0lib\gdk-pixbuf-2.0\2.10.0\loaders
-if exist "%~dp0lib\gdk-pixbuf-2.0\2.10.0\loaders.cache" set GDK_PIXBUF_MODULE_FILE=%~dp0lib\gdk-pixbuf-2.0\2.10.0\loaders.cache
-if not defined GSK_RENDERER set GSK_RENDERER=cairo
-if not defined GTK_MEDIA set GTK_MEDIA=none
-"%~dp0lx-music.exe" %*
-set "EC=%ERRORLEVEL%"
-endlocal & exit /b %EC%
-"@ | Set-Content -LiteralPath (Join-Path $OutDir "run.cmd") -Encoding ascii
+# Runtime environment (GTK prefixes, schema dir, pixbuf loaders, Cairo renderer)
+# is configured inside lx-music.exe by src/runtime_env.rs. Do not ship a
+# wrapper .cmd: a batch launcher next to an unsigned exe looks like a loader to
+# security software and is unnecessary.
 
 $zip = Join-Path $Root "dist\lx-music-windows-x64.zip"
 Assert-NoReparsePath $zip
@@ -404,7 +426,7 @@ try {
 }
 Write-Host "Windows package: $zip"
 Write-Host "Folder: $InstallDir"
-$tuiBuilt = Join-Path $Root "target\x86_64-pc-windows-gnu\release\lx-music-tui.exe"
+$tuiBuilt = Join-Path $TargetRoot "x86_64-pc-windows-gnu\release\lx-music-tui.exe"
 if (Test-Path -LiteralPath $tuiBuilt) {
     $tuiDist = Join-Path $Root "dist\lx-music-tui-windows-x64.exe"
     Assert-NoReparsePath $tuiDist

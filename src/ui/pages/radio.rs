@@ -18,13 +18,40 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 const PAGE_LIMIT: u32 = 50;
 const FAVICON_CACHE_CAP: usize = 200;
+const FAVICON_RETRY_AFTER: Duration = Duration::from_secs(60);
 
-fn favicon_pending() -> &'static SyncMutex<Vec<(String, Vec<u8>)>> {
-    static PENDING: OnceLock<SyncMutex<Vec<(String, Vec<u8>)>>> = OnceLock::new();
+type PendingFavicons = SyncMutex<Vec<(String, Vec<u8>)>>;
+type InflightFavicons = SyncMutex<HashSet<String>>;
+type FailedFavicons = SyncMutex<HashMap<String, Instant>>;
+
+fn favicon_pending() -> &'static PendingFavicons {
+    static PENDING: OnceLock<PendingFavicons> = OnceLock::new();
     PENDING.get_or_init(|| SyncMutex::new(Vec::new()))
+}
+
+fn favicon_inflight() -> &'static InflightFavicons {
+    static INFLIGHT: OnceLock<InflightFavicons> = OnceLock::new();
+    INFLIGHT.get_or_init(|| SyncMutex::new(HashSet::new()))
+}
+
+fn favicon_failed() -> &'static FailedFavicons {
+    static FAILED: OnceLock<FailedFavicons> = OnceLock::new();
+    FAILED.get_or_init(|| SyncMutex::new(HashMap::new()))
+}
+
+fn remember_favicon_failure(failed: &mut HashMap<String, Instant>, url: String) {
+    if failed.len() >= 256 {
+        failed.clear();
+    }
+    failed.insert(url, Instant::now());
+}
+
+fn mark_favicon_failed(url: String) {
+    remember_favicon_failure(&mut favicon_failed().lock(), url);
 }
 
 struct FaviconCache {
@@ -45,8 +72,8 @@ impl FaviconCache {
     }
 
     fn insert(&mut self, url: String, pb: gtk::gdk_pixbuf::Pixbuf) {
-        if self.map.contains_key(&url) {
-            self.map.insert(url, pb);
+        if let Some(slot) = self.map.get_mut(&url) {
+            *slot = pb;
             return;
         }
         while self.order.len() >= FAVICON_CACHE_CAP {
@@ -61,17 +88,17 @@ impl FaviconCache {
 
 thread_local! {
     static RADIO_FAVICON_CACHE: RefCell<FaviconCache> = RefCell::new(FaviconCache::new());
-    static RADIO_FAVICON_INFLIGHT: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 pub(in crate::ui) fn clear() {
     favicon_pending().lock().clear();
+    favicon_inflight().lock().clear();
+    favicon_failed().lock().clear();
     RADIO_FAVICON_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         cache.order.clear();
         cache.map.clear();
     });
-    RADIO_FAVICON_INFLIGHT.with(|inflight| inflight.borrow_mut().clear());
 }
 
 fn drain_pending_favicons() -> bool {
@@ -83,18 +110,20 @@ fn drain_pending_favicons() -> bool {
         std::mem::take(&mut *guard)
     };
     let mut updated = false;
-    RADIO_FAVICON_INFLIGHT.with(|inflight| {
-        let mut inflight = inflight.borrow_mut();
-        RADIO_FAVICON_CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            for (url, bytes) in pending {
-                inflight.remove(&url);
-                if let Some(pb) = decode_cover_pixbuf(&bytes) {
-                    cache.insert(url, pb);
-                    updated = true;
-                }
+    let mut inflight = favicon_inflight().lock();
+    let mut failed = favicon_failed().lock();
+    RADIO_FAVICON_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        for (url, bytes) in pending {
+            inflight.remove(&url);
+            if let Some(pb) = decode_cover_pixbuf(&bytes) {
+                failed.remove(&url);
+                cache.insert(url, pb);
+                updated = true;
+            } else {
+                remember_favicon_failure(&mut failed, url);
             }
-        });
+        }
     });
     updated
 }
@@ -1006,30 +1035,48 @@ fn bind_station_row(row: &GtkBox, state: &Arc<AppState>, station: &RadioStation)
         area.queue_draw();
 
         if !has_cached && !state.policy().lightweight && !fav_url.is_empty() {
-            let should_fetch = RADIO_FAVICON_INFLIGHT.with(|set| {
-                let mut set = set.borrow_mut();
-                if set.len() >= 64 {
-                    set.clear();
-                }
-                set.insert(fav_url.clone())
-            });
+            let recently_failed = favicon_failed()
+                .lock()
+                .get(&fav_url)
+                .is_some_and(|failed_at| failed_at.elapsed() < FAVICON_RETRY_AFTER);
+            let should_fetch = !recently_failed && {
+                let mut inflight = favicon_inflight().lock();
+                inflight.len() < 64 && inflight.insert(fav_url.clone())
+            };
             if should_fetch {
                 let http = state.sources.http().clone();
                 let ui_gen = UI_GENERATION.load(Ordering::Relaxed);
-                let _ = crate::core::worker::spawn_work(move || {
-                    let bytes = fetch_cover_bytes(&http, &fav_url);
+                let fav_worker = fav_url.clone();
+                let spawned = crate::core::worker::spawn_work(move || {
+                    let bytes = fetch_cover_bytes(&http, &fav_worker);
                     if UI_GENERATION.load(Ordering::Relaxed) != ui_gen {
+                        favicon_inflight().lock().remove(&fav_worker);
                         return;
                     }
-                    if let Some(bytes) = bytes {
+                    let Some(bytes) = bytes else {
+                        favicon_inflight().lock().remove(&fav_worker);
+                        mark_favicon_failed(fav_worker);
+                        return;
+                    };
+                    let pushed = {
                         let mut guard = favicon_pending().lock();
                         if guard.len() < 64 {
-                            guard.push((fav_url, bytes));
+                            guard.push((fav_worker.clone(), bytes));
+                            true
+                        } else {
+                            false
                         }
-                        drop(guard);
+                    };
+                    if pushed {
                         bus::emit(UiWake::Data);
+                    } else {
+                        favicon_inflight().lock().remove(&fav_worker);
                     }
                 });
+                if !spawned {
+                    favicon_inflight().lock().remove(&fav_url);
+                    mark_favicon_failed(fav_url);
+                }
             }
         }
     }

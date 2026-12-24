@@ -8,37 +8,6 @@ use std::time::Duration;
 
 const MAX_JSON_BYTES: u64 = 2 * 1024 * 1024;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cross_module_http_song_identity_matches_platform_and_separates_providers() {
-        let parse = |id: &str, source: &str, endpoint: &str| {
-            parse_music(
-                serde_json::json!({"id": id, "source": source, "name": "song"}),
-                endpoint,
-            )
-            .unwrap()
-        };
-        let kw = parse("42", "kw", "https://one.test");
-        let wy = parse("42", "wy", "https://one.test");
-        assert_eq!(kw.id, "kw_42");
-        assert_eq!(kw.song_id.as_deref(), Some("42"));
-        assert_ne!(kw.id, wy.id);
-        assert_eq!(kw.id, parse("kw_42", "kw", "https://two.test").id);
-        assert_ne!(
-            parse("42", "custom", "https://one.test").id,
-            parse("42", "custom", "https://two.test").id
-        );
-        assert!(parse_music(
-            serde_json::json!({"id": "42", "source": "typo"}),
-            "https://one.test"
-        )
-        .is_none());
-    }
-}
-
 /// Optional HTTP proxy for extended APIs (songlist search, lyric, pic).
 /// Discovery and playback no longer fall back here by default.
 pub struct CustomSource {
@@ -145,7 +114,7 @@ impl CustomSource {
     fn get_json(&self, url: &str) -> anyhow::Result<Value> {
         let client = self
             .http
-            .client_with("lx-music-gtk/0.1", Duration::from_secs(12))?;
+            .client_with(crate::core::http::USER_AGENT, Duration::from_secs(12))?;
         let resp = client
             .get(url)
             .send()
@@ -376,4 +345,35 @@ fn lookup<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
         cur = cur.get(part)?;
     }
     Some(cur)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_module_http_song_identity_matches_platform_and_separates_providers() {
+        let parse = |id: &str, source: &str, endpoint: &str| {
+            parse_music(
+                serde_json::json!({"id": id, "source": source, "name": "song"}),
+                endpoint,
+            )
+            .unwrap()
+        };
+        let kw = parse("42", "kw", "https://one.test");
+        let wy = parse("42", "wy", "https://one.test");
+        assert_eq!(kw.id, "kw_42");
+        assert_eq!(kw.song_id.as_deref(), Some("42"));
+        assert_ne!(kw.id, wy.id);
+        assert_eq!(kw.id, parse("kw_42", "kw", "https://two.test").id);
+        assert_ne!(
+            parse("42", "custom", "https://one.test").id,
+            parse("42", "custom", "https://two.test").id
+        );
+        assert!(parse_music(
+            serde_json::json!({"id": "42", "source": "typo"}),
+            "https://one.test"
+        )
+        .is_none());
+    }
 }

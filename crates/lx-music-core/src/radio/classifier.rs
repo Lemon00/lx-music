@@ -952,10 +952,10 @@ static INDEX: Lazy<ClassifierIndex> = Lazy::new(|| {
         province_map.insert(k, v);
     }
     let mut province_eng_keys: Vec<(&'static str, &'static str)> = PROVINCE_MAP.to_vec();
-    province_eng_keys.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    province_eng_keys.sort_by_key(|key| std::cmp::Reverse(key.0.len()));
 
     let mut city_keys: Vec<(&'static str, &'static str)> = CITY_TO_PROVINCE.to_vec();
-    city_keys.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
+    city_keys.sort_by_key(|key| std::cmp::Reverse(key.0.chars().count()));
 
     let mut exact_alias = HashMap::new();
     let mut contain_aliases = Vec::new();
@@ -971,7 +971,7 @@ static INDEX: Lazy<ClassifierIndex> = Lazy::new(|| {
             }
         }
     }
-    contain_aliases.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    contain_aliases.sort_by_key(|alias| std::cmp::Reverse(alias.0.len()));
 
     ClassifierIndex {
         province_map,

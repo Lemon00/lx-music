@@ -704,7 +704,7 @@ pub fn progress_line(
         spans.push(Span::styled("━", Style::default().fg(color)));
     }
     let knob = if playing {
-        if fx_enabled && (tick / 4) % 2 == 0 {
+        if fx_enabled && (tick / 4).is_multiple_of(2) {
             "◉"
         } else {
             "●"

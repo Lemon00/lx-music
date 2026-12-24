@@ -16,7 +16,7 @@ fn file_offset(raw: &str) -> i64 {
                 .parse::<i64>()
                 .ok()
         })
-        .last()
+        .next_back()
         .unwrap_or(0)
         .clamp(-600_000, 600_000)
 }

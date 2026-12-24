@@ -60,7 +60,7 @@ impl DownloadService {
             dir.push(sanitize_path_segment(group, "列表"));
         }
         let mut relative = std::path::PathBuf::new();
-        for segment in template.split(|c| c == '/' || c == '\\') {
+        for segment in template.split(['/', '\\']) {
             if !segment.trim().is_empty() {
                 relative.push(sanitize_path_segment(segment, "歌曲"));
             }
@@ -218,53 +218,6 @@ fn download_tag(music: &MusicInfo, quality: crate::core::models::Quality) -> Str
 fn skip_existing_download(path: &std::path::Path, skip: bool) -> anyhow::Result<bool> {
     Ok(crate::player::download::existing_download(path, skip)?.is_some())
 }
-
-#[cfg(test)]
-mod audit_tests {
-    use super::*;
-
-    #[test]
-    fn download_identity_includes_platform_and_quality() {
-        use crate::core::models::{Quality, Source};
-        let first = MusicInfo {
-            id: "same-id".into(),
-            source: Source::Kw,
-            ..Default::default()
-        };
-        let second = MusicInfo {
-            source: Source::Wy,
-            ..first.clone()
-        };
-        assert_ne!(
-            download_tag(&first, Quality::Q128k),
-            download_tag(&second, Quality::Q128k)
-        );
-        assert_ne!(
-            download_tag(&first, Quality::Q128k),
-            download_tag(&first, Quality::Flac)
-        );
-        assert_eq!(
-            download_tag(&first, Quality::Q128k),
-            download_tag(&first, Quality::Q128k)
-        );
-    }
-
-    #[test]
-    fn skip_existing_requires_a_nonempty_regular_file() {
-        let fixture = crate::test_support::TestDb::new();
-        let path = fixture.dir.join("download.mp3");
-        assert!(!skip_existing_download(&path, true).unwrap());
-        std::fs::write(&path, []).unwrap();
-        assert!(!skip_existing_download(&path, true).unwrap());
-        std::fs::write(&path, b"audio").unwrap();
-        assert!(!skip_existing_download(&path, true).unwrap());
-        std::fs::write(&path, crate::test_support::wav()).unwrap();
-        assert!(skip_existing_download(&path, true).unwrap());
-        assert!(!skip_existing_download(&path, false).unwrap());
-        assert!(skip_existing_download(&fixture.dir, true).is_err());
-        assert!(skip_existing_download(&fixture.dir, false).is_err());
-    }
-}
 impl Drop for DownloadService {
     fn drop(&mut self) {
         self.stop();
@@ -315,9 +268,7 @@ pub(super) fn sanitize_path_segment(raw: &str, fallback: &str) -> String {
             c => c,
         })
         .collect();
-    let trimmed = cleaned
-        .trim()
-        .trim_end_matches(|c: char| c == '.' || c == ' ');
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
     let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
     let mut segment = if trimmed.is_empty() || RESERVED.contains(&stem.as_str()) {
         fallback.to_string()
@@ -335,4 +286,51 @@ pub(super) fn sanitize_path_segment(raw: &str, fallback: &str) -> String {
     }
     // Truncation can expose a formerly internal trailing dot/space.
     segment.trim_end_matches(['.', ' ']).to_string()
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn download_identity_includes_platform_and_quality() {
+        use crate::core::models::{Quality, Source};
+        let first = MusicInfo {
+            id: "same-id".into(),
+            source: Source::Kw,
+            ..Default::default()
+        };
+        let second = MusicInfo {
+            source: Source::Wy,
+            ..first.clone()
+        };
+        assert_ne!(
+            download_tag(&first, Quality::Q128k),
+            download_tag(&second, Quality::Q128k)
+        );
+        assert_ne!(
+            download_tag(&first, Quality::Q128k),
+            download_tag(&first, Quality::Flac)
+        );
+        assert_eq!(
+            download_tag(&first, Quality::Q128k),
+            download_tag(&first, Quality::Q128k)
+        );
+    }
+
+    #[test]
+    fn skip_existing_requires_a_nonempty_regular_file() {
+        let fixture = crate::test_support::TestDb::new();
+        let path = fixture.dir.join("download.mp3");
+        assert!(!skip_existing_download(&path, true).unwrap());
+        std::fs::write(&path, []).unwrap();
+        assert!(!skip_existing_download(&path, true).unwrap());
+        std::fs::write(&path, b"audio").unwrap();
+        assert!(!skip_existing_download(&path, true).unwrap());
+        std::fs::write(&path, crate::test_support::wav()).unwrap();
+        assert!(skip_existing_download(&path, true).unwrap());
+        assert!(!skip_existing_download(&path, false).unwrap());
+        assert!(skip_existing_download(&fixture.dir, true).is_err());
+        assert!(skip_existing_download(&fixture.dir, false).is_err());
+    }
 }

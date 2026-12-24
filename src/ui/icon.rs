@@ -129,7 +129,7 @@ fn icon_search_paths() -> Vec<PathBuf> {
 pub fn tray_rgba(theme: &str) -> Result<(Vec<u8>, u32, u32), String> {
     let (mut rgba, w, h) = decode_png_rgba(ICON_32_PNG)?;
     if theme == "black" {
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             if px[3] == 0 {
                 continue;
             }

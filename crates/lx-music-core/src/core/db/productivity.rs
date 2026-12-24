@@ -312,7 +312,8 @@ mod tests {
         assert_eq!(first.songs.len(), 100);
         let last = first.songs.last().unwrap();
         assert_eq!(last.id, "id-099");
-        db.remove_musics(LIST_DEFAULT, &[last.id.clone()]).unwrap();
+        db.remove_musics(LIST_DEFAULT, std::slice::from_ref(&last.id))
+            .unwrap();
         let second = db
             .local_songs_after(Some((&last.id, last.file_path.as_deref().unwrap())))
             .unwrap();

@@ -23,7 +23,7 @@ pub enum ToolRequest {
     Palette(String),
     History(HistoryOrder, u32),
     Health,
-    Candidates(MusicInfo, u64),
+    Candidates(Box<MusicInfo>, u64),
     Files(Option<PathBuf>),
 }
 #[derive(Clone, Debug)]
@@ -126,7 +126,7 @@ pub fn query(
             if let Some((music, generation)) = state.player.current_request() {
                 commands.push((
                     "查找当前歌曲的换源候选",
-                    Command::View(ToolRequest::Candidates(music, generation)),
+                    Command::View(ToolRequest::Candidates(Box::new(music), generation)),
                 ));
             }
             let text = text.trim().to_lowercase();
@@ -243,7 +243,10 @@ pub fn query(
             if let Some((music, generation)) = state.player.current_request() {
                 page.rows.push(ToolRow {
                     label: "查找换源候选".into(),
-                    command: Some(Command::View(ToolRequest::Candidates(music, generation))),
+                    command: Some(Command::View(ToolRequest::Candidates(
+                        Box::new(music),
+                        generation,
+                    ))),
                 });
             }
         }

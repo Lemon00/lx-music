@@ -92,6 +92,39 @@ pub struct RuntimeSettings {
     value: RwLock<Settings>,
 }
 
+impl RuntimeSettings {
+    pub fn new(mut value: Settings) -> Self {
+        value.normalize();
+        Self {
+            value: RwLock::new(value),
+        }
+    }
+
+    pub fn read(&self) -> RwLockReadGuard<'_, Settings> {
+        self.value.read()
+    }
+
+    pub fn snapshot(&self) -> Settings {
+        self.read().clone()
+    }
+
+    pub(crate) fn update<R>(&self, change: impl FnOnce(&mut Settings) -> R) -> R {
+        let mut value = self.value.write();
+        // The worker pool can recover an unwinding edit. Publish only a fully
+        // completed, normalized draft so readers never see a partial edit.
+        let mut draft = value.clone();
+        let result = change(&mut draft);
+        draft.normalize();
+        *value = draft;
+        result
+    }
+
+    pub(crate) fn replace(&self, mut value: Settings) {
+        value.normalize();
+        *self.value.write() = value;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,38 +260,5 @@ mod tests {
         assert!(p_tray.lightweight);
         assert!(p_tray.desktop_lyric);
         assert_eq!(p_tray.idle_page_evict_secs, Some(30));
-    }
-}
-
-impl RuntimeSettings {
-    pub fn new(mut value: Settings) -> Self {
-        value.normalize();
-        Self {
-            value: RwLock::new(value),
-        }
-    }
-
-    pub fn read(&self) -> RwLockReadGuard<'_, Settings> {
-        self.value.read()
-    }
-
-    pub fn snapshot(&self) -> Settings {
-        self.read().clone()
-    }
-
-    pub(crate) fn update<R>(&self, change: impl FnOnce(&mut Settings) -> R) -> R {
-        let mut value = self.value.write();
-        // The worker pool can recover an unwinding edit. Publish only a fully
-        // completed, normalized draft so readers never see a partial edit.
-        let mut draft = value.clone();
-        let result = change(&mut draft);
-        draft.normalize();
-        *value = draft;
-        result
-    }
-
-    pub(crate) fn replace(&self, mut value: Settings) {
-        value.normalize();
-        *self.value.write() = value;
     }
 }

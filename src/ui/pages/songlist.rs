@@ -171,21 +171,15 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     let tag_chips_c = tag_chips.clone();
     let tag_popover_box_c = tag_popover_box.clone();
     let tag_popover_c = tag_popover.clone();
+    type GridPending = (
+        (String, String, String, u64),
+        Source,
+        FetchResult<Vec<OnlineSongList>>,
+    );
     let grid_gen = Arc::new(AtomicU64::new(0));
-    let grid_pending: Arc<
-        SyncMutex<
-            Option<(
-                u64,
-                (
-                    (String, String, String, u64),
-                    Source,
-                    FetchResult<Vec<OnlineSongList>>,
-                ),
-            )>,
-        >,
-    > = Arc::new(SyncMutex::new(None));
+    let grid_pending: crate::ui::FetchSlot<GridPending> = Arc::new(SyncMutex::new(None));
     let tags_gen = Arc::new(AtomicU64::new(0));
-    let tags_pending: Arc<SyncMutex<Option<(u64, (String, FetchResult<SongListTags>))>>> =
+    let tags_pending: crate::ui::FetchSlot<(String, FetchResult<SongListTags>)> =
         Arc::new(SyncMutex::new(None));
 
     let select_tag: Rc<dyn Fn(String)> = Rc::new({
@@ -196,7 +190,8 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
         }
     });
 
-    let rebuild_tag_ui: Rc<dyn Fn(&SongListTags, &str)> = Rc::new({
+    type RebuildTagUi = Rc<dyn Fn(&SongListTags, &str)>;
+    let rebuild_tag_ui: RebuildTagUi = Rc::new({
         let select_tag = select_tag.clone();
         let tag_chips = tag_chips_c.clone();
         let tag_popover_box = tag_popover_box_c.clone();
@@ -512,19 +507,16 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     let detail_store_back = detail_store.clone();
     let detail_songs_back = detail_songs.clone();
     let detail_list_id_back = detail_list_id.clone();
-    let last_detail: Rc<RefCell<Option<(Option<(Source, String)>, u64, u32)>>> =
-        Rc::new(RefCell::new(None));
+    type LastDetail = Rc<RefCell<Option<(Option<(Source, String)>, u64, u32)>>>;
+    let last_detail: LastDetail = Rc::new(RefCell::new(None));
     let last_detail_back = last_detail.clone();
     let detail_gen = Arc::new(AtomicU64::new(0));
     let detail_gen_back = detail_gen.clone();
-    let detail_pending: Arc<
-        SyncMutex<
-            Option<(
-                u64,
-                (String, String, FetchResult<crate::core::models::MusicPage>),
-            )>,
-        >,
-    > = Arc::new(SyncMutex::new(None));
+    let detail_pending: crate::ui::FetchSlot<(
+        String,
+        String,
+        FetchResult<crate::core::models::MusicPage>,
+    )> = Arc::new(SyncMutex::new(None));
     let detail_pending_back = detail_pending.clone();
 
     back.connect_clicked(move |_| {

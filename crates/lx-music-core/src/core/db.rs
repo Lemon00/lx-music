@@ -1206,8 +1206,7 @@ impl Db {
                 params![id],
                 |row| {
                     let status: String = row.get(0)?;
-                    DownloadStatus::from_str(&status)
-                        .ok_or_else(|| invalid_column(0, "未知下载状态"))
+                    DownloadStatus::parse(&status).ok_or_else(|| invalid_column(0, "未知下载状态"))
                 },
             )
             .optional()?)
@@ -1329,7 +1328,7 @@ impl Db {
         Ok(DownloadTask {
             id,
             music,
-            status: DownloadStatus::from_str(&status)
+            status: DownloadStatus::parse(&status)
                 .ok_or_else(|| invalid_column(1, "未知下载状态"))?,
             status_text: row.get(2)?,
             downloaded: row.get(3)?,
@@ -2446,15 +2445,15 @@ mod tests {
                 .map(|m| m.id)
                 .collect()
         };
-        assert_eq!(ids(&db), ["c", "a", "b"]);
+        assert_eq!(ids(db), ["c", "a", "b"]);
 
         assert!(db
             .move_music(LIST_DEFAULT, "c", MoveDirection::Down)
             .unwrap());
-        assert_eq!(ids(&db), ["a", "c", "b"]);
+        assert_eq!(ids(db), ["a", "c", "b"]);
 
         assert!(db.move_music(LIST_DEFAULT, "b", MoveDirection::Up).unwrap());
-        assert_eq!(ids(&db), ["a", "b", "c"]);
+        assert_eq!(ids(db), ["a", "b", "c"]);
 
         // Repeated move-to-top remains bounded (normalized 1..=N ordinals).
         for _ in 0..5 {
@@ -2463,6 +2462,6 @@ mod tests {
             db.move_music(LIST_DEFAULT, "a", MoveDirection::Top)
                 .unwrap();
         }
-        assert_eq!(ids(&db), ["a", "c", "b"]);
+        assert_eq!(ids(db), ["a", "c", "b"]);
     }
 }

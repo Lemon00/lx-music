@@ -10,11 +10,11 @@ use serde_json::Value;
 
 pub fn lyric(http: &HttpClient, music: &MusicInfo) -> Result<LyricInfo> {
     match music.source {
-        Source::Kw => lyric_kw(&http, music),
-        Source::Wy => lyric_wy(&http, music),
-        Source::Kg => lyric_kg(&http, music),
-        Source::Tx => lyric_tx(&http, music),
-        Source::Mg => lyric_mg(&http, music),
+        Source::Kw => lyric_kw(http, music),
+        Source::Wy => lyric_wy(http, music),
+        Source::Kg => lyric_kg(http, music),
+        Source::Tx => lyric_tx(http, music),
+        Source::Mg => lyric_mg(http, music),
         Source::Local | Source::Custom => bail!("内置歌词不支持该来源"),
     }
 }
@@ -36,7 +36,7 @@ fn song_id(music: &MusicInfo) -> Result<String> {
 fn lyric_kw(http: &HttpClient, music: &MusicInfo) -> Result<LyricInfo> {
     let id = song_id(music)?;
     let url = format!("http://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId={id}");
-    let json = http_get_json(&http, &url).context("酷我歌词请求失败")?;
+    let json = http_get_json(http, &url).context("酷我歌词请求失败")?;
     let list = json
         .pointer("/data/lrclist")
         .and_then(Value::as_array)
@@ -90,7 +90,7 @@ fn lyric_wy(http: &HttpClient, music: &MusicInfo) -> Result<LyricInfo> {
     let id = song_id(music)?;
     let url = format!("https://music.163.com/api/song/lyric?id={id}&lv=-1&kv=-1&tv=-1&rv=-1");
     let json = http_get_json_with_headers(
-        &http,
+        http,
         &url,
         &[("Referer", "https://music.163.com"), ("User-Agent", UA)],
     )
@@ -129,13 +129,7 @@ fn fix_wy_time(lrc: &str) -> String {
                 if let Some((tag, text)) = rest.split_once(']') {
                     let parts: Vec<_> = tag.split(':').collect();
                     if parts.len() == 3 {
-                        return format!(
-                            "[{}:{}{}]{}",
-                            parts[0],
-                            parts[1],
-                            format!(".{}", parts[2]),
-                            text
-                        );
+                        return format!("[{}:{}.{}]{}", parts[0], parts[1], parts[2], text);
                     }
                 }
             }
@@ -170,7 +164,7 @@ fn lyric_kg(http: &HttpClient, music: &MusicInfo) -> Result<LyricInfo> {
         time_ms
     );
     let json = http_get_json_with_headers(
-        &http,
+        http,
         &search_url,
         &[
             ("KG-RC", "1"),
@@ -198,7 +192,7 @@ fn lyric_kg(http: &HttpClient, music: &MusicInfo) -> Result<LyricInfo> {
         urlencoding::encode(access)
     );
     let body = http_get_json_with_headers(
-        &http,
+        http,
         &dl,
         &[
             ("KG-RC", "1"),
@@ -240,13 +234,13 @@ fn lyric_tx(http: &HttpClient, music: &MusicInfo) -> Result<LyricInfo> {
         urlencoding::encode(&mid)
     );
     let json = http_get_json_with_headers(
-        &http,
+        http,
         &url,
         &[("Referer", "https://y.qq.com"), ("User-Agent", UA)],
     )
     .or_else(|_| {
         // Some gateways still wrap JSONP.
-        let raw = http_get_text_referer(&http, &url, "https://y.qq.com")?;
+        let raw = http_get_text_referer(http, &url, "https://y.qq.com")?;
         parse_maybe_jsonp(&raw)
     })
     .context("QQ 歌词请求失败")?;
@@ -302,10 +296,7 @@ fn looks_like_lyric(s: &str) -> bool {
 fn looks_like_mojibake(s: &str) -> bool {
     // Typical GBK-read-as-UTF8 patterns: lots of U+FFFD or rare CJK punctuation clusters.
     let replacement = s.chars().filter(|&c| c == '\u{FFFD}').count();
-    if replacement >= 3 {
-        return true;
-    }
-    false
+    replacement >= 3
 }
 
 fn sanitize_lyric(s: &str) -> String {
@@ -331,7 +322,7 @@ fn lyric_mg(http: &HttpClient, music: &MusicInfo) -> Result<LyricInfo> {
     let Some(url) = lrc_url.filter(|u| !u.is_empty()) else {
         bail!("咪咕缺少 lrcUrl（需脚本或详情接口）");
     };
-    let text = http_get_text(&http, &url).context("咪咕歌词下载失败")?;
+    let text = http_get_text(http, &url).context("咪咕歌词下载失败")?;
     if text.trim().is_empty() {
         bail!("咪咕歌词为空");
     }
@@ -342,7 +333,7 @@ fn lyric_mg(http: &HttpClient, music: &MusicInfo) -> Result<LyricInfo> {
 }
 
 fn http_get_text(http: &HttpClient, url: &str) -> Result<String> {
-    let resp = http_client(&http)?
+    let resp = http_client(http)?
         .get(url)
         .header("User-Agent", UA)
         .header("Referer", "https://app.c.nf.migu.cn/")
@@ -351,11 +342,11 @@ fn http_get_text(http: &HttpClient, url: &str) -> Result<String> {
     if !resp.status().is_success() {
         bail!("HTTP {}", resp.status());
     }
-    Ok(resp.bounded_text()?)
+    resp.bounded_text()
 }
 
 fn http_get_text_referer(http: &HttpClient, url: &str, referer: &str) -> Result<String> {
-    let resp = http_client(&http)?
+    let resp = http_client(http)?
         .get(url)
         .header("User-Agent", UA)
         .header("Referer", referer)
@@ -364,7 +355,7 @@ fn http_get_text_referer(http: &HttpClient, url: &str, referer: &str) -> Result<
     if !resp.status().is_success() {
         bail!("HTTP {}", resp.status());
     }
-    Ok(resp.bounded_text()?)
+    resp.bounded_text()
 }
 
 fn parse_maybe_jsonp(raw: &str) -> Result<Value> {
@@ -408,20 +399,6 @@ fn parse_interval_ms(interval: &str) -> u64 {
     parsed.unwrap_or(0)
 }
 
-#[cfg(test)]
-mod duration_tests {
-    use super::parse_interval_ms;
-
-    #[test]
-    fn preserves_decimal_metadata_and_rejects_overflow() {
-        assert_eq!(parse_interval_ms("03:04.75"), 184_000);
-        assert_eq!(parse_interval_ms("184"), 184_000);
-        for invalid in ["NaN", "inf", "-1", "18446744073709551615", "1:2:3:4"] {
-            assert_eq!(parse_interval_ms(invalid), 0, "{invalid}");
-        }
-    }
-}
-
 /// Built-in cover URL when search did not embed one.
 pub fn pic_url(http: &HttpClient, music: &MusicInfo) -> Option<String> {
     if let Some(pic) = music.pic_url.as_deref().filter(|u| !u.is_empty()) {
@@ -433,7 +410,7 @@ pub fn pic_url(http: &HttpClient, music: &MusicInfo) -> Option<String> {
             let url = format!(
                 "http://artistpicserver.kuwo.cn/pic.web?corp=kuwo&type=rid_pic&pictype=500&size=500&rid={id}"
             );
-            let body = http_client(&http)
+            let body = http_client(http)
                 .ok()?
                 .get(&url)
                 .header("User-Agent", UA)
@@ -456,5 +433,19 @@ pub fn pic_url(http: &HttpClient, music: &MusicInfo) -> Option<String> {
             None
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod duration_tests {
+    use super::parse_interval_ms;
+
+    #[test]
+    fn preserves_decimal_metadata_and_rejects_overflow() {
+        assert_eq!(parse_interval_ms("03:04.75"), 184_000);
+        assert_eq!(parse_interval_ms("184"), 184_000);
+        for invalid in ["NaN", "inf", "-1", "18446744073709551615", "1:2:3:4"] {
+            assert_eq!(parse_interval_ms(invalid), 0, "{invalid}");
+        }
     }
 }

@@ -132,9 +132,11 @@ fn cancellation_during_failed_request_does_not_report_interruption() {
     });
 }
 
+pub type RouteCallback = Arc<dyn Fn(usize, usize, &str) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct LiveCallbacks {
-    pub on_route: Arc<dyn Fn(usize, usize, &str) + Send + Sync>,
+    pub on_route: RouteCallback,
     pub on_meta: Arc<dyn Fn(String) + Send + Sync>,
     pub on_buffering: Arc<dyn Fn(bool) + Send + Sync>,
     pub on_fatal: Arc<dyn Fn(String) + Send + Sync>,
@@ -486,6 +488,7 @@ fn build_stream_client(proxy: Option<&str>) -> Result<Client, String> {
         .map_err(|e| format!("构建流客户端失败: {e}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_live_pipeline(
     candidates: Vec<ResolvedStream>,
     proxy: Option<String>,
@@ -605,6 +608,7 @@ enum StreamExit {
     EndedAfterAudio,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_progressive(
     client: &Client,
     url: &str,
@@ -657,7 +661,7 @@ fn stream_progressive(
         .name("lx-live-dec".into())
         .stack_size(crate::core::mem::WORKER_STACK)
         .spawn(move || {
-            let res = decode_stream_loop(
+            decode_stream_loop(
                 ring_dec,
                 hint_ext,
                 pcm_dec,
@@ -665,7 +669,6 @@ fn stream_progressive(
                 dec_tx,
                 cancelled_dec,
             );
-            res
         })
         .map_err(|e| format!("无法启动解码线程: {e}"))?;
 
@@ -1051,7 +1054,7 @@ fn decode_stream_loop(
             Ok(p) => p,
             Err(SymphoniaError::IoError(err)) if err.kind() == io::ErrorKind::Interrupted => break,
             Err(SymphoniaError::ResetRequired) => {
-                let _ = decoder.reset();
+                decoder.reset();
                 continue;
             }
             Err(_) => break,
@@ -1407,7 +1410,7 @@ mod tests {
         let mut raw = Vec::new();
         raw.extend_from_slice(b"AUDIO1");
         let meta = b"StreamTitle='Live Jazz - Night';";
-        let blocks = (meta.len() + 15) / 16;
+        let blocks = meta.len().div_ceil(16);
         raw.push(blocks as u8);
         raw.extend_from_slice(meta);
         raw.resize(raw.len() + (blocks * 16 - meta.len()), 0);
@@ -1500,7 +1503,7 @@ mod tests {
             let _ = conn.read(&mut req_buf);
             let half = wav.len() / 2;
             let meta = b"StreamTitle='Test Radio';";
-            let blocks = (meta.len() + 15) / 16;
+            let blocks = meta.len().div_ceil(16);
             write!(
                 conn,
                 "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nicy-metaint: {half}\r\nConnection: close\r\n\r\n"

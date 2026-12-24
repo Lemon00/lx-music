@@ -27,7 +27,7 @@ impl TrayController {
     pub fn try_create(state: Arc<AppState>, window: ApplicationWindow) -> Option<Self> {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            return native::try_create(state, window);
+            native::try_create(state, window)
         }
         #[cfg(target_os = "linux")]
         {
@@ -66,8 +66,10 @@ mod native {
         Quit,
     }
 
+    type TrayHook = Rc<dyn Fn(TrayAction)>;
+
     thread_local! {
-        static TRAY_HOOK: RefCell<Option<Rc<dyn Fn(TrayAction)>>> = const { RefCell::new(None) };
+        static TRAY_HOOK: RefCell<Option<TrayHook>> = const { RefCell::new(None) };
     }
 
     impl Drop for super::TrayController {
