@@ -245,7 +245,7 @@ fn assert_radio_catalog_navigation(window: &gtk::ApplicationWindow, state: &Arc<
     }
     assert!(live.is_mapped());
     assert_eq!(live.text(), "直播 · 已停止");
-    assert!(!find_widget::<gtk::Scale>(window, "lx-dock-progress")
+    assert!(!find_widget::<gtk::DrawingArea>(window, "lx-dock-progress")
         .unwrap()
         .is_mapped());
     assert_eq!(

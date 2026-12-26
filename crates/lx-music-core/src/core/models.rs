@@ -1,12 +1,16 @@
 use serde::{Deserialize, Serialize};
 
 pub const LIST_DEFAULT: &str = "default";
+pub const LIST_LOCAL: &str = "local_music";
 pub const LIST_LOVE: &str = "love";
 pub const LIST_TEMP: &str = "temp";
 pub const LIST_DOWNLOAD: &str = "download";
 
 pub fn is_builtin_list(id: &str) -> bool {
-    matches!(id, LIST_DEFAULT | LIST_LOVE | LIST_TEMP | LIST_DOWNLOAD)
+    matches!(
+        id,
+        LIST_DEFAULT | LIST_LOCAL | LIST_LOVE | LIST_TEMP | LIST_DOWNLOAD
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -151,6 +155,13 @@ impl MusicInfo {
         hasher.update([0]);
         hasher.update(fingerprint.as_bytes());
         format!("local_{}", hex::encode(hasher.finalize()))
+    }
+
+    // Downloaded tracks may keep their online source for lyrics and artwork.
+    pub fn has_local_file_path(&self) -> bool {
+        self.file_path.as_deref().is_some_and(|path| {
+            !path.trim().is_empty() && !path.contains('\0') && !path.contains("://")
+        })
     }
 
     pub(crate) fn local_fingerprint(&self) -> Option<&str> {

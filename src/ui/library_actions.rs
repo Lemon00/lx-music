@@ -135,6 +135,7 @@ pub(super) fn song_menu(
     }
     for list in lists {
         if list_id.as_deref() == Some(&list.id)
+            || (list.id == crate::core::models::LIST_LOCAL && !music.has_local_file_path())
             || matches!(
                 list.id.as_str(),
                 crate::core::models::LIST_TEMP | crate::core::models::LIST_DOWNLOAD

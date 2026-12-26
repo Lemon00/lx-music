@@ -37,17 +37,26 @@ pub fn from_tag(tag: &Tag, mode: ReplayGainMode) -> f32 {
     multiplier.min(ceiling)
 }
 
-pub fn read(path: &std::path::Path, mode: ReplayGainMode) -> f32 {
-    if mode == ReplayGainMode::Off {
-        return 1.0;
-    }
-    let Ok(file) = lofty::read_from_path(path) else {
-        return 1.0;
+pub(super) fn read_playback_info(
+    path: &std::path::Path,
+    mode: ReplayGainMode,
+) -> (f32, Option<String>) {
+    let options = lofty::config::ParseOptions::new()
+        .read_tags(mode != ReplayGainMode::Off)
+        .read_cover_art(false);
+    let Some(file) = lofty::probe::Probe::open(path)
+        .ok()
+        .and_then(|probe| probe.guess_file_type().ok())
+        .and_then(|probe| probe.options(options).read().ok())
+    else {
+        return (1.0, None);
     };
-    file.primary_tag()
+    let gain = file
+        .primary_tag()
         .or_else(|| file.first_tag())
         .map(|tag| from_tag(tag, mode))
-        .unwrap_or(1.0)
+        .unwrap_or(1.0);
+    (gain, Some(super::local::quality_label(&file)))
 }
 
 #[cfg(test)]

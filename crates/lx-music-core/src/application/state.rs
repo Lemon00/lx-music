@@ -384,6 +384,26 @@ impl AppState {
         )
     }
 
+    /// Geometry changes should not reapply audio, theme, or download settings.
+    pub fn remember_window(&self, normal_size: Option<(i32, i32)>, maximized: bool) {
+        {
+            let s = self.settings.read();
+            if s.window_maximized == maximized
+                && normal_size.is_none_or(|size| size == (s.window_width, s.window_height))
+            {
+                return;
+            }
+        }
+        self.settings.update(|s| {
+            if let Some((width, height)) = normal_size {
+                s.window_width = width;
+                s.window_height = height;
+            }
+            s.window_maximized = maximized;
+        });
+        self.persist();
+    }
+
     pub fn persist(&self) {
         self.persist_dirty.store(true, Ordering::Release);
         if self
@@ -495,6 +515,35 @@ impl AppState {
         settings
     }
 
+    /// Use the target captured before scanning. LibraryChanged refreshes the
+    /// visible list without undoing navigation during a background import.
+    pub fn finish_local_import(&self, target: &str, tracks: &[MusicInfo], failed: usize) {
+        if tracks.is_empty() {
+            self.toast(format!("没有可导入的音频文件，跳过 {failed} 项"));
+            return;
+        }
+        if let Err(error) = self.library.add_many(target, tracks) {
+            self.toast(format!("导入失败: {error}"));
+            return;
+        }
+        let name = if crate::core::models::is_builtin_list(target) {
+            list_label(target).to_owned()
+        } else {
+            self.db
+                .lists()
+                .ok()
+                .and_then(|lists| lists.into_iter().find(|l| l.id == target))
+                .map(|list| list.name)
+                .unwrap_or_else(|| "目标歌单".into())
+        };
+        let skipped = if failed == 0 {
+            String::new()
+        } else {
+            format!("，跳过 {failed} 项")
+        };
+        self.toast(format!("已导入 {} 首到「{name}」{skipped}", tracks.len()));
+    }
+
     pub fn add_to_list(&self, list_id: &str, music: &MusicInfo) {
         match self.library.add(list_id, music) {
             Ok(()) => self.toast(format!("已添加到 {}", list_label(list_id))),
@@ -595,6 +644,7 @@ fn flush_if_dirty(
 pub fn list_label(id: &str) -> &'static str {
     match id {
         crate::core::models::LIST_DEFAULT => "试听与缓存",
+        crate::core::models::LIST_LOCAL => "本地歌曲",
         crate::core::models::LIST_LOVE => "我喜欢的音乐",
         crate::core::models::LIST_TEMP => "临时列表",
         crate::core::models::LIST_DOWNLOAD => "下载",
@@ -654,6 +704,38 @@ mod tests {
             Player::with_resources(db.clone(), settings.clone(), Arc::new(OfflineResources))
                 .unwrap();
         AppState::from_components(db, settings, sources, player, file)
+    }
+
+    #[test]
+    fn completed_import_keeps_the_current_page_and_playlist_selection() {
+        use crate::core::models::{LIST_LOCAL, LIST_LOVE};
+        let fixture = crate::test_support::TestDb::new();
+        let state = app(&fixture);
+        let path = fixture.dir.join("song.wav");
+        std::fs::write(&path, crate::test_support::wav()).unwrap();
+        let tracks = crate::player::import_local_dir(&fixture.dir);
+        *state.navigation.current_list_id.lock() = LIST_LOVE.into();
+        state.goto_page(Page::Search);
+        state.finish_local_import(LIST_LOCAL, &tracks, 1);
+        assert_eq!(*state.navigation.page.lock(), Page::Search);
+        assert_eq!(*state.navigation.current_list_id.lock(), LIST_LOVE);
+        assert_eq!(state.db.list_musics(LIST_LOCAL).unwrap().len(), 1);
+        assert!(state.db.list_musics(LIST_LOVE).unwrap().is_empty());
+        assert_eq!(*state.toast.lock(), "已导入 1 首到「本地歌曲」，跳过 1 项");
+    }
+
+    #[test]
+    fn normal_size_survives_maximize_and_settings_reload() {
+        let fixture = crate::test_support::TestDb::new();
+        let state = app(&fixture);
+        state.remember_window(Some((1180, 760)), false);
+        state.remember_window(None, true);
+        state.persist_now().unwrap();
+        let saved = SettingsFile::new(fixture.dir.join("settings.json"))
+            .load()
+            .unwrap();
+        assert_eq!((saved.window_width, saved.window_height), (1180, 760));
+        assert!(saved.window_maximized);
     }
 
     #[test]

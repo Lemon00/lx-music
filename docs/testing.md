@@ -6,7 +6,9 @@
 cargo test --locked -p lx-music-core -p lx-music-tui --all-targets
 ```
 
-`.github/workflows/tests.yml` 在 push 和 pull request 时分别执行 Windows GNU、Linux 测试。Linux 作业安装 GTK4/ALSA/libxdo 与 Xvfb，执行完整 workspace 测试、fmt、Clippy、迁移脚本、JS 桥接和打包夹具；Windows 作业执行 core/TUI。核心播放测试无需声卡、真实电台或 GTK 显示环境。GTK 集成测试需要显示环境，CI 无显示时会失败，不应视为已覆盖。
+[`tests` 工作流](../.github/workflows/tests.yml) 只响应 `pull_request` 和手动运行（`workflow_dispatch`）。直接推送分支或标签不会触发测试。向已有 PR 的源分支追加提交时，PR 更新仍会触发检查。推送 `v*` 标签时，独立的 `release` 工作流照常运行。
+
+Linux 作业在 Xvfb 和 Openbox 下运行完整工作区测试，另检查格式、Clippy、数据库迁移、JS 桥接与打包。Windows GNU 作业运行核心和 TUI 测试。核心播放测试无需声卡、真实电台或 GTK 显示环境。GTK 集成测试需要显示环境，窗口最大化测试还需要窗口管理器。
 
 Windows 的默认临时目录不可写或 SQLite 无法建库时，可在当前 PowerShell 会话设置独立目录：
 
@@ -55,5 +57,11 @@ cargo test --locked -p lx-music-core --lib player::control_tests
 - `player::download` 使用临时数据库和本地 WAV，验证损坏历史、整批损坏的等待任务、空闲唤醒和单任务歌词重试。`core::db` 另测进度去重、暂停和删除后的迟到写入。
 - GTK 的 `tests/search_input.rs` 验证进度连续变化后原进度条更新到 75%，移除任务后控件解绑。TUI 测试覆盖进度与异步读取交错、同 ID 切榜、翻页失败、内置歌单、连续跳转和可见区收藏缓存失效。
 - 本地巡检回归在第 100 首的分页边界放入同 ID 不同路径的记录，检查跨歌单去重和并发删除后的下一页。完整歌单另测缺少排序记录、负序号和重号下的顺序与元数据。
+
+## 本地音乐与窗口
+
+- `player::local` 用临时目录检查多层文件夹、大小写扩展名、损坏文件和 FLAC 音质。`application::state` 检查后台导入完成后仍停留在用户选中的页面和歌单。
+- `core::db` 用 4500 条本地记录验证旧库迁移后的歌曲顺序、续播位置、歌词偏移和 2 MiB 同步上限。另测事务回滚和重试、旧版歌单 JSON、同步快照与统一备份的归类，以及拒绝向“本地歌曲”写入无本地路径的条目。
+- `tests/search_input.rs` 检查侧栏入口、文件夹按钮、最大化及迷你模式切换，并验证选择 900 × 600 档位后重建窗口能恢复尺寸。`tests/interface_design.rs` 检查 980 × 670 和 820 × 540 窗口中首行歌单封面的显示范围。
 
 使用说明见 [播放与数据工具](playback-tools.md)。

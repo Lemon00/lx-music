@@ -1,5 +1,6 @@
 //! Local metadata import.
 use crate::core::models::MusicInfo;
+use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -25,9 +26,34 @@ fn local_content_fingerprint(path: &Path) -> anyhow::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+pub(super) fn quality_label(file: &TaggedFile) -> String {
+    let format = match file.file_type() {
+        FileType::Flac => "FLAC",
+        FileType::Wav => "WAV",
+        FileType::Mpeg => "MP3",
+        FileType::Mp4 => "M4A",
+        FileType::Aac => "AAC",
+        FileType::Vorbis => "Vorbis",
+        FileType::Opus => "Opus",
+        FileType::Aiff => "AIFF",
+        FileType::Ape => "APE",
+        _ => "音频文件",
+    };
+    let props = file.properties();
+    let mut parts = vec![format.to_owned()];
+    if let Some(bits) = props.bit_depth().filter(|&n| n > 0) {
+        parts.push(format!("{bits} bit"));
+    } else if let Some(kbps) = props.audio_bitrate().filter(|&n| n > 0) {
+        parts.push(format!("{kbps} kbps"));
+    }
+    if let Some(rate) = props.sample_rate().filter(|&n| n > 0) {
+        parts.push(format!("{} kHz", f64::from(rate) / 1000.0));
+    }
+    parts.join(" · ")
+}
+
 pub fn import_local_file(path: &Path) -> anyhow::Result<MusicInfo> {
-    use lofty::file::AudioFile;
-    use lofty::prelude::{Accessor, TaggedFileExt};
+    use lofty::prelude::Accessor;
     let canonical = path.canonicalize()?;
     let path = canonical.as_path();
     let path_text = path
@@ -68,31 +94,82 @@ pub fn import_local_file(path: &Path) -> anyhow::Result<MusicInfo> {
         path_text.into(),
         duration_ms,
     );
-    music.meta = Some(serde_json::json!({"lxLocalFingerprint": fingerprint}));
+    music.meta = Some(serde_json::json!({
+        "lxLocalFingerprint": fingerprint,
+        "lxLocalQuality": quality_label(&tagged),
+    }));
     Ok(music)
 }
 
 pub fn import_local_dir(dir: &Path) -> Vec<MusicInfo> {
+    import_local_dir_report(dir).0
+}
+
+pub fn import_local_dir_report(dir: &Path) -> (Vec<MusicInfo>, usize) {
     let exts = ["mp3", "flac", "wav", "ogg", "m4a", "aac", "opus", "wma"];
-    walkdir::WalkDir::new(dir)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .filter(|e| {
-            e.path()
+    let mut songs = Vec::new();
+    let mut skipped = 0;
+    for entry in walkdir::WalkDir::new(dir) {
+        let Ok(entry) = entry else {
+            skipped += 1;
+            continue;
+        };
+        if entry.file_type().is_file()
+            && entry
+                .path()
                 .extension()
                 .and_then(|s| s.to_str())
-                .map(|s| exts.contains(&s.to_ascii_lowercase().as_str()))
-                .unwrap_or(false)
-        })
-        .filter_map(|e| import_local_file(e.path()).ok())
-        .collect()
+                .is_some_and(|s| exts.contains(&s.to_ascii_lowercase().as_str()))
+        {
+            match import_local_file(entry.path()) {
+                Ok(track) => songs.push(track),
+                Err(_) => skipped += 1,
+            }
+        }
+    }
+    (songs, skipped)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::TestDb;
+
+    #[test]
+    fn nested_folder_import_counts_unreadable_audio_and_keeps_file_quality() {
+        let fixture = TestDb::new();
+        let nested = fixture.dir.join("album/disc");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(fixture.dir.join("one.wav"), crate::test_support::wav()).unwrap();
+        std::fs::write(nested.join("two.WAV"), crate::test_support::wav()).unwrap();
+        std::fs::write(nested.join("broken.mp3"), b"bad").unwrap();
+        std::fs::write(nested.join("notes.txt"), b"ignore").unwrap();
+        let (songs, skipped) = import_local_dir_report(&fixture.dir);
+        assert_eq!((songs.len(), skipped), (2, 1));
+        assert!(songs
+            .iter()
+            .all(|track| track.meta.as_ref().unwrap()["lxLocalQuality"] == "WAV · 16 bit · 8 kHz"));
+    }
+
+    #[test]
+    fn flac_stream_info_provides_quality_without_online_preferences() {
+        let fixture = TestDb::new();
+        // Minimal STREAMINFO block, 44.1 kHz stereo, 24 bits per sample.
+        let mut bytes = b"fLaC".to_vec();
+        bytes.extend([128, 0, 0, 34, 16, 0, 16, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend(((44100u64 << 44) | (1 << 41) | (23 << 36) | 44100).to_be_bytes());
+        bytes.extend([0; 16]);
+        let path = fixture.dir.join("test.flac");
+        std::fs::write(&path, bytes).unwrap();
+        let track = import_local_file(&path).unwrap();
+        let expected = "FLAC · 24 bit · 44.1 kHz";
+        assert_eq!(track.meta.unwrap()["lxLocalQuality"], expected);
+        let (_, quality) = super::super::replaygain::read_playback_info(
+            &path,
+            super::super::diagnostics::ReplayGainMode::Off,
+        );
+        assert_eq!(quality.as_deref(), Some(expected));
+    }
 
     #[test]
     fn non_audio_and_corrupt_audio_are_rejected() {

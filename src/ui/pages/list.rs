@@ -1,5 +1,5 @@
 use crate::application::state::{list_label, AppState};
-use crate::core::models::{Page, Playlist, LIST_DEFAULT, LIST_LOVE};
+use crate::core::models::{is_builtin_list, Page, Playlist, LIST_DEFAULT};
 use crate::ui::bus::{self, UiWake};
 use crate::ui::library_actions;
 use crate::ui::*;
@@ -25,7 +25,7 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
     card.add_css_class("lx-playlist-card");
     card.set_valign(Align::Fill);
     card.set_vexpand(true);
-    let card_title = Label::new(Some("自建歌单"));
+    let card_title = Label::new(Some("我的歌单"));
     card_title.add_css_class("lx-card-title");
     card_title.set_halign(Align::Start);
     card_title.set_margin_start(12);
@@ -123,6 +123,18 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
         pick_local_files(&win, state_i.clone());
     });
     action_bar.append(&import_btn);
+    let folder = Button::with_label("导入文件夹");
+    folder.add_css_class("lx-import-folder");
+    folder.set_tooltip_text(Some("导入文件夹（含子文件夹）"));
+    folder.add_css_class("lx-pill-white");
+    let state_dir = state.clone();
+    let win = window.downgrade();
+    folder.connect_clicked(move |_| {
+        if let Some(window) = win.upgrade() {
+            pick_local_dir(&window, state_dir.clone());
+        }
+    });
+    action_bar.append(&folder);
 
     let filter_btn = Button::with_label("筛选");
     filter_btn.add_css_class("lx-pill-white");
@@ -309,6 +321,7 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
             let current_name = all
                 .iter()
                 .find(|(list, _)| list.id == current_list_id)
+                .filter(|(list, _)| !is_builtin_list(&list.id))
                 .map(|(list, _)| list.name.clone())
                 .unwrap_or_else(|| list_label(&current_list_id).into());
             let sidebar_changed = *last_sidebar_lists_c.borrow() != all;
@@ -317,7 +330,7 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
                     lists_c.remove(&c);
                 }
                 for (list, songs_count) in &all {
-                    let name = if matches!(list.id.as_str(), LIST_DEFAULT | LIST_LOVE) {
+                    let name = if is_builtin_list(&list.id) {
                         list_label(&list.id).to_string()
                     } else {
                         list.name.clone()
@@ -373,13 +386,7 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
                             });
                         }
                     });
-                    if !matches!(
-                        list.id.as_str(),
-                        LIST_DEFAULT
-                            | LIST_LOVE
-                            | crate::core::models::LIST_TEMP
-                            | crate::core::models::LIST_DOWNLOAD
-                    ) {
+                    if !is_builtin_list(&list.id) {
                         attach_list_menu(&btn, state_l.clone(), list.id.clone(), list.name.clone());
                     }
                     lists_c.append(&btn);
@@ -391,7 +398,12 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
             title_c.set_text(&current_name);
             play_all.set_sensitive(!musics.songs.is_empty());
             if musics.songs.is_empty() {
-                if requested_query.is_empty() {
+                if requested_query.is_empty() && current_list_id == LIST_LOCAL {
+                    empty.show(
+                        "还没有本地歌曲",
+                        "点击上方「导入歌曲」或「导入文件夹」，文件夹会连同子目录一起扫描。",
+                    );
+                } else if requested_query.is_empty() {
                     empty.show(
                         "歌单里还没有音乐",
                         "导入本地音乐，或从搜索结果中添加喜欢的歌曲。",
@@ -411,7 +423,7 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
             search_prev.set_sensitive(requested_page > 1);
             search_next.set_sensitive(musics.has_more);
             count_c.set_text(&if requested_query.is_empty() {
-                format!("共收藏 {} 首", musics.songs.len())
+                format!("共 {} 首", musics.songs.len())
             } else {
                 format!("搜索第 {requested_page} 页 · {} 首", musics.songs.len())
             });

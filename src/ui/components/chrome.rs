@@ -161,7 +161,7 @@ pub(in crate::ui) fn build_header(
     }
 
     let import_files = Button::with_label("导入本地音乐");
-    let import_dir = Button::with_label("导入本地文件夹");
+    let import_dir = Button::with_label("导入文件夹（含子文件夹）");
     let about = Button::with_label("关于 LX Music");
     for b in [&import_files, &import_dir, &about] {
         b.add_css_class("lx-more-menu-item");
@@ -439,6 +439,10 @@ pub(in crate::ui) fn build_sidebar(state: &Arc<AppState>) -> (GtkBox, SidebarNav
             }
             let state = state.clone();
             btn.connect_clicked(move |_| {
+                if page == Page::List {
+                    *state.navigation.current_list_id.lock() =
+                        crate::core::models::LIST_LOVE.into();
+                }
                 state.goto_page(page);
             });
             nav.append(&btn);
@@ -449,10 +453,10 @@ pub(in crate::ui) fn build_sidebar(state: &Arc<AppState>) -> (GtkBox, SidebarNav
 
     let library = Button::new();
     library.add_css_class("lx-sidebar-library");
-    library.set_tooltip_text(Some("打开我的音乐，导入与管理本地歌曲"));
+    library.set_tooltip_text(Some("本地歌曲 · 导入文件或文件夹"));
     let content = GtkBox::new(Orientation::Horizontal, 9);
-    let dot = GtkBox::new(Orientation::Vertical, 0);
-    dot.add_css_class("lx-sidebar-library-dot");
+    let dot = Image::from_icon_name("folder-music-symbolic");
+    dot.set_pixel_size(18);
     dot.set_valign(Align::Center);
     content.append(&dot);
     let text = GtkBox::new(Orientation::Vertical, 2);
@@ -469,8 +473,12 @@ pub(in crate::ui) fn build_sidebar(state: &Arc<AppState>) -> (GtkBox, SidebarNav
     content.append(&text);
     library.set_child(Some(&content));
     let state = state.clone();
-    library.connect_clicked(move |_| state.goto_page(Page::List));
+    library.connect_clicked(move |_| {
+        *state.navigation.current_list_id.lock() = crate::core::models::LIST_LOCAL.into();
+        state.goto_page(Page::List);
+    });
     bar.append(&library);
+    buttons.borrow_mut().push((Page::List, library));
     (bar, buttons)
 }
 

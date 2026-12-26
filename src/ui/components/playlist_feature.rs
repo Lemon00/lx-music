@@ -20,7 +20,7 @@ impl PlaylistFeature {
     pub fn new(state: &Arc<AppState>) -> Self {
         let item: Rc<RefCell<Option<OnlineSongList>>> = Rc::new(RefCell::new(None));
         let art = gtk::DrawingArea::new();
-        art.set_content_height(176);
+        art.set_content_height(100);
         art.set_hexpand(true);
         let drawn_item = item.clone();
         art.set_draw_func(move |_, cr, w, h| {
@@ -86,7 +86,9 @@ impl PlaylistFeature {
         widget.add_css_class("lx-discovery-hero");
         widget.set_child(Some(&art));
         widget.set_visible(false);
-        let copy = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        let copy = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        let info = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        info.set_hexpand(true);
         copy.add_css_class("lx-hero-copy");
         copy.set_valign(gtk::Align::Center);
         copy.set_halign(gtk::Align::Fill);
@@ -114,9 +116,11 @@ impl PlaylistFeature {
                 open_online_songlist(&state, item.clone(), Page::SongList);
             }
         });
-        copy.append(&source);
-        copy.append(&title);
-        copy.append(&sub);
+        open.set_valign(gtk::Align::Center);
+        info.append(&source);
+        info.append(&title);
+        info.append(&sub);
+        copy.append(&info);
         copy.append(&open);
         widget.add_overlay(&copy);
         widget.set_measure_overlay(&copy, true);
@@ -128,6 +132,13 @@ impl PlaylistFeature {
             art,
             item,
         }
+    }
+
+    pub fn adapt_to_height(&self, height: f64) {
+        let compact = height > 0.0 && height < 360.0;
+        self.source.set_visible(!compact);
+        self.sub.set_visible(!compact);
+        self.art.set_content_height(if compact { 48 } else { 100 });
     }
 
     pub fn set(&self, item: Option<&OnlineSongList>) {

@@ -16,6 +16,7 @@ pub enum LightweightMode {
 pub struct Settings {
     pub window_width: i32,
     pub window_height: i32,
+    pub window_maximized: bool,
     pub font_size: i32,
     pub lang_id: String,
     pub api_source: String,
@@ -178,6 +179,7 @@ impl Default for Settings {
         Self {
             window_width: 980,
             window_height: 670,
+            window_maximized: false,
             font_size: 20,
             lang_id: "zh-cn".into(),
             api_source: "custom".into(),

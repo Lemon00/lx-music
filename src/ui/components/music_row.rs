@@ -446,6 +446,12 @@ pub(in crate::ui) fn row_subtitle(music: &MusicInfo) -> String {
 
 /// Quality tag shown next to the title, mirroring the mock-ups' SQ / Hi-Res chips.
 pub(in crate::ui) fn quality_tag(music: &MusicInfo) -> Option<(&'static str, bool)> {
+    if let Some(path) = music.file_path.as_deref() {
+        return std::path::Path::new(path)
+            .extension()
+            .filter(|ext| ext.eq_ignore_ascii_case("flac"))
+            .map(|_| ("FLAC", true));
+    }
     let has = |q: &str| music.qualitys.iter().any(|item| item == q);
     if has("flac24bit") {
         Some(("Hi-Res", true))

@@ -63,6 +63,11 @@ button.lx-sidebar-library {
   padding: 8px 10px;
   margin: 8px 0 0;
 }
+button.lx-sidebar-library.active {
+  background: @SOFT@;
+  color: @ACCENTINK@;
+  border-color: @SOFTBORDER@;
+}
 button.lx-sidebar-library:hover {
   background: @INSET@;
   border-color: @SOFTBORDER@;
@@ -351,7 +356,7 @@ button.lx-tab:checked:hover, button.lx-tab.active:hover {
 }
 
 .lx-discovery-hero { border-radius: 14px; border: 1px solid @BORDER@; }
-.lx-hero-copy { padding: 20px 24px; }
+.lx-hero-copy { padding: 10px 18px; }
 .lx-hero-kicker { color: @ACCENTINK@; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; }
 .lx-hero-title { color: @FONT@; font-size: 24px; font-weight: 750; letter-spacing: -0.4px; }
 .lx-hero-sub { color: @MUTED@; font-size: 11px; }

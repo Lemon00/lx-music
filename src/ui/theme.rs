@@ -264,12 +264,12 @@ pub fn notify_ambient_surfaces() {
     });
 }
 
-pub fn set_ambient_colors(colors: Option<((f64, f64, f64), (f64, f64, f64))>) {
+pub fn set_ambient_colors(colors: Option<AmbientPair>) {
     AMBIENT_COLORS.with(|slot| *slot.borrow_mut() = colors);
     notify_ambient_surfaces();
 }
 
-pub fn current_ambient_colors() -> Option<((f64, f64, f64), (f64, f64, f64))> {
+pub fn current_ambient_colors() -> Option<AmbientPair> {
     AMBIENT_COLORS.with(|slot| *slot.borrow())
 }
 

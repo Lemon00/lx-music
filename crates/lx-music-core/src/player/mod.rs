@@ -19,7 +19,7 @@ use crate::core::runtime_settings::RuntimeSettings;
 use crate::radio::models::{RadioStation, ResolvedStream, StreamKind};
 use crate::radio::playlist::looks_like_hls_url;
 use audio::{spawn_audio_thread, AudioCmd};
-pub use local::{import_local_dir, import_local_file};
+pub use local::{import_local_dir, import_local_dir_report, import_local_file};
 pub use resource::MediaResources;
 use resource::SourceResources;
 
@@ -157,6 +157,7 @@ pub struct Player {
     sleep_timer: Mutex<timer::PlaybackTimer>,
     stop_after_current: AtomicBool,
     active_audio_path: Mutex<Option<PathBuf>>,
+    file_quality: Mutex<Option<(String, String)>>,
     listening: Mutex<history::ListeningSession>,
     history_writer: Arc<history::HistoryWriter>,
     active_radio: Mutex<Option<Arc<RadioStation>>>,
@@ -298,6 +299,7 @@ impl Player {
             sleep_timer: Mutex::new(timer::PlaybackTimer::default()),
             stop_after_current: AtomicBool::new(false),
             active_audio_path: Mutex::new(None),
+            file_quality: Mutex::new(None),
             active_radio: Mutex::new(None),
             radio_live_title: Mutex::new(None),
             radio_context: Mutex::new(Arc::from([])),
@@ -387,6 +389,41 @@ impl Player {
 
     pub fn current(&self) -> Option<Arc<MusicInfo>> {
         self.current.lock().clone()
+    }
+
+    /// Only remote streams use the configured quality. Never probe the filesystem on a UI tick.
+    pub fn quality_label(&self, music: &MusicInfo) -> String {
+        if let Some(path) = music.file_path.as_deref() {
+            if let Some((active, quality)) = self.file_quality.lock().as_ref() {
+                if active == path {
+                    return quality.clone();
+                }
+            }
+            if let Some(label) = music
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("lxLocalQuality"))
+                .and_then(|q| q.as_str())
+            {
+                return label.to_owned();
+            }
+            return std::path::Path::new(path)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .filter(|s| {
+                    s.len() <= 8 && !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+                .map(str::to_ascii_uppercase)
+                .unwrap_or_else(|| "音频文件".into());
+        }
+        if music.source == crate::core::models::Source::Local {
+            return "音频文件".into();
+        }
+        self.settings
+            .read()
+            .play_quality
+            .as_str()
+            .to_ascii_uppercase()
     }
 
     pub fn is_live(&self) -> bool {
@@ -1231,6 +1268,7 @@ impl Player {
         self.buffering.store(false, Ordering::Relaxed);
         *self.load_error.lock() = None;
         *self.active_audio_path.lock() = None;
+        *self.file_quality.lock() = None;
         self.load_gen.fetch_add(1, Ordering::Relaxed);
         self.send_audio(AudioCmd::Stop);
         {
@@ -1648,11 +1686,15 @@ impl Player {
             if player.load_gen.load(Ordering::Relaxed) != my_gen {
                 return;
             }
-            let gain = if music_r.source == crate::core::models::Source::Local {
-                let mode = player.settings.read().replay_gain;
-                replaygain::read(std::path::Path::new(&path), mode)
+            let (gain, file_quality) = if music_r.file_path.is_some() {
+                let mode = if music_r.source == crate::core::models::Source::Local {
+                    player.settings.read().replay_gain
+                } else {
+                    diagnostics::ReplayGainMode::Off
+                };
+                replaygain::read_playback_info(std::path::Path::new(&path), mode)
             } else {
-                1.0
+                (1.0, None)
             };
             // Re-read mute/volume/speed here — user may have toggled mute
             // while the URL was still resolving.
@@ -1663,6 +1705,7 @@ impl Player {
                     return;
                 }
                 *player.active_audio_path.lock() = Some(PathBuf::from(&path));
+                *player.file_quality.lock() = file_quality.map(|label| (path.clone(), label));
                 player.send_audio(AudioCmd::Play {
                     generation: my_gen,
                     path,
@@ -2000,6 +2043,25 @@ mod tests {
             duration_ms: 120_000,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn local_quality_uses_the_playing_file_and_falls_back_to_legacy_extensions() {
+        use crate::core::models::Source;
+        let db = TestDb::new();
+        let player = player(&db);
+        let mut track = named_song("legacy");
+        track.source = Source::Local;
+        track.file_path = Some("first.flac".into());
+        assert_eq!(player.quality_label(&track), "FLAC");
+        let quality = "FLAC · 24 bit · 44.1 kHz";
+        *player.file_quality.lock() = Some(("first.flac".into(), quality.into()));
+        assert_eq!(player.quality_label(&track), quality);
+        track.file_path = Some("second.wav".into());
+        assert_eq!(player.quality_label(&track), "WAV");
+        track.file_path = None;
+        track.source = Source::Kw;
+        assert_eq!(player.quality_label(&track), "128K");
     }
 
     #[test]

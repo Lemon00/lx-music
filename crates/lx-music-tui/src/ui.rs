@@ -975,19 +975,16 @@ fn draw_lyrics<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     let card_inner = card_block.inner(card_area);
     frame.render_widget(card_block, card_area);
     let current = app.state.player.current();
-    let quality = app
-        .state
-        .settings
-        .read()
-        .play_quality
-        .as_str()
-        .to_uppercase();
     let (title, artist, album, badge) = match &current {
         Some(m) => (
             m.name.as_str(),
             m.singer.as_str(),
             m.album.as_str(),
-            format!("{} · {}", m.source.short(), quality),
+            format!(
+                "{} · {}",
+                m.source.short(),
+                app.state.player.quality_label(m)
+            ),
         ),
         None => ("暂无播放", "选择一首歌曲开始聆听", "", String::new()),
     };
@@ -1585,14 +1582,6 @@ fn draw_playbar<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
         "🔊"
     };
     let mode_label = app.state.player.mode().label();
-    let quality_badge = app
-        .state
-        .settings
-        .read()
-        .play_quality
-        .as_str()
-        .to_uppercase();
-
     let right_w = if inner.width >= 96 {
         44
     } else if inner.width >= 66 {
@@ -1649,8 +1638,12 @@ fn draw_playbar<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     if inner.width >= 96 {
         let right_tag = if snap.is_live {
             format!(" ● LIVE · {source_badge} ")
+        } else if let Some(music) = &cur {
+            let quality = app.state.player.quality_label(music);
+            let short = quality.split(" · ").next().unwrap_or(&quality);
+            format!(" {source_badge} · {short} ")
         } else {
-            format!(" {source_badge} · {quality_badge} ")
+            String::new()
         };
         right_spans.push(Span::styled(
             right_tag,

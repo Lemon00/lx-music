@@ -3,7 +3,7 @@ use crossbeam_channel::Receiver;
 use lx_music_core::{
     core::{
         db::Db,
-        models::{Page, LIST_DEFAULT, LIST_DOWNLOAD, LIST_LOVE, LIST_TEMP},
+        models::{Page, LIST_DEFAULT, LIST_DOWNLOAD, LIST_LOCAL, LIST_LOVE, LIST_TEMP},
         runtime_settings::{RuntimeHints, RuntimeSettings},
         settings::{LightweightMode, Settings, SettingsFile},
     },
@@ -459,7 +459,13 @@ fn builtin_playlists_reject_delete_and_rename_without_false_success() {
     with_app(|app, _| {
         app.playlist_focus_right = false;
         let revision = app.state.db.revision();
-        for id in [LIST_DEFAULT, LIST_LOVE, LIST_TEMP, LIST_DOWNLOAD] {
+        for id in [
+            LIST_DEFAULT,
+            LIST_LOCAL,
+            LIST_LOVE,
+            LIST_TEMP,
+            LIST_DOWNLOAD,
+        ] {
             app.playlist_idx = app
                 .playlists
                 .iter()

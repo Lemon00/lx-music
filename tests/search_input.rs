@@ -145,11 +145,29 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
     app.register(None::<&gio::Cancellable>).unwrap();
-    let fixture = TestWindow {
+    let mut fixture = TestWindow {
         window: ui::build(&app, state.clone()),
         state: state.clone(),
     };
     settle();
+    find_widget::<gtk::Button>(&fixture.window, "lx-sidebar-library")
+        .unwrap()
+        .emit_clicked();
+    settle();
+    assert_eq!(
+        *state.navigation.current_list_id.lock(),
+        lx_music_gtk::core::models::LIST_LOCAL
+    );
+    assert!(
+        find_widget::<gtk::Button>(&fixture.window, "lx-import-folder")
+            .unwrap()
+            .is_mapped()
+    );
+    assert!(
+        find_widget::<gtk::Button>(&fixture.window, "lx-sidebar-library")
+            .unwrap()
+            .has_css_class("active")
+    );
     assert_library_split_resize(&fixture.window, &state);
     let entry = find_widget::<gtk::Entry>(&fixture.window, "lx-search-field").unwrap();
     let popover = find_widget::<gtk::Popover>(&entry, "lx-suggest-pop").unwrap();
@@ -289,6 +307,28 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
     assert_player_modes(&fixture.window, &state);
     assert_command_palette_lifecycle(&fixture.window, &state);
     assert_download_progress(&fixture.window, &state);
+
+    *state.navigation.setting_tab.lock() = lx_music_gtk::core::models::SettingTab::Basic;
+    state.goto_page(Page::Setting);
+    settle();
+    button_with_label(&fixture.window, "较小")
+        .unwrap()
+        .emit_clicked();
+    settle();
+    settle();
+    assert_eq!(
+        (fixture.window.width(), fixture.window.height()),
+        (900, 600)
+    );
+    let saved = state.settings_snapshot();
+    assert_eq!((saved.window_width, saved.window_height), (900, 600));
+    fixture.window.destroy();
+    fixture.window = ui::build(&app, state.clone());
+    settle();
+    assert_eq!(
+        (fixture.window.width(), fixture.window.height()),
+        (900, 600)
+    );
 }
 
 fn assert_download_progress(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
@@ -598,6 +638,8 @@ fn assert_player_modes(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
         window.height()
     );
     let mini_size = (window.width(), window.height());
+    let saved = state.settings_snapshot();
+    assert_eq!((saved.window_width, saved.window_height), normal_size);
     lightweight.emit_clicked();
     settle();
     capture_dialog(window.upcast_ref(), "detail-mini-standard");
@@ -629,6 +671,7 @@ fn assert_player_modes(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
     menu.popdown();
     settle();
 
+    let saved = state.settings_snapshot();
     window.maximize();
     wait_until(|| window.is_maximized(), "window did not become maximized");
     mini.emit_clicked();
@@ -646,6 +689,12 @@ fn assert_player_modes(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
         window.width(),
         window.height(),
         window.default_size()
+    );
+    let maximized = state.settings_snapshot();
+    assert!(maximized.window_maximized);
+    assert_eq!(
+        (maximized.window_width, maximized.window_height),
+        (saved.window_width, saved.window_height)
     );
     mini.emit_clicked();
     wait_until(

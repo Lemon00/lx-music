@@ -26,8 +26,8 @@ mod native_window;
 pub mod taskbar;
 
 use crate::application::state::AppState;
-use crate::core::models::{MusicInfo, OnlineSongList, Page, LIST_DEFAULT};
-use crate::player::{import_local_dir, import_local_file, PlayerEvent};
+use crate::core::models::{MusicInfo, OnlineSongList, Page, LIST_LOCAL};
+use crate::player::{import_local_dir_report, import_local_file, PlayerEvent};
 use bus::UiWake;
 use gtk::prelude::*;
 use gtk::{
@@ -263,6 +263,11 @@ impl MainUi {
 
     fn refresh_visible(&self) {
         let current = *self.state.navigation.page.lock();
+        sync_sidebar_nav(
+            &self.nav_buttons,
+            current,
+            &self.state.navigation.current_list_id.lock(),
+        );
         self.page_refresh
             .borrow_mut()
             .retain(|(widget, _, _)| widget.upgrade().is_some());
@@ -422,7 +427,6 @@ impl MainUi {
         self.page_last_used.borrow_mut().insert(name, now);
         if self.stack.visible_child_name().as_deref() != Some(name) {
             self.stack.set_visible_child_name(name);
-            sync_sidebar_nav(&self.nav_buttons, page);
         }
         self.sync_lyric();
         self.schedule_idle_eviction();
@@ -654,8 +658,12 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
     }
     install_window_resize(&window);
     icon::apply_to_window(&window);
+    let remember_window =
+        std::env::var_os("LX_SHOT_SIZE").is_none() && std::env::var_os("LX_SHOT").is_none();
     if state.settings.read().start_in_fullscreen {
         window.fullscreen();
+    } else if remember_window && state.settings.read().window_maximized {
+        window.maximize();
     }
     if state.policy().transparent_window {
         window.set_opacity(0.92);
@@ -747,13 +755,13 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
                     (win_m.width(), win_m.height())
                 };
                 saved_size.set((w.max(820), h.max(540), maximized, fullscreen));
+                win_m.add_css_class("lx-mini");
                 if fullscreen {
                     win_m.unfullscreen();
                 }
                 if maximized {
                     win_m.unmaximize();
                 }
-                win_m.add_css_class("lx-mini");
                 search_m.set_visible(false);
                 body_m.set_visible(false);
                 win_m.set_resizable(true);
@@ -853,6 +861,27 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
     ambient_canvas.set_hexpand(true);
     ambient_canvas.set_vexpand(true);
     theme::register_ambient_surface(&ambient_canvas);
+    if remember_window {
+        let weak = window.downgrade();
+        let state_size = state.clone();
+        ambient_canvas.connect_resize(move |_, w, h| {
+            let Some(win) = weak.upgrade() else { return };
+            if !win.has_css_class("lx-mini")
+                && !win.is_fullscreen()
+                && !win.is_maximized()
+                && w >= 820
+                && h >= 540
+            {
+                state_size.remember_window(Some((w, h)), false);
+            }
+        });
+        let state_max = state.clone();
+        window.connect_maximized_notify(move |win| {
+            if !win.has_css_class("lx-mini") && !win.is_fullscreen() {
+                state_max.remember_window(None, win.is_maximized());
+            }
+        });
+    }
     {
         let state_amb = state.clone();
         ambient_canvas.set_draw_func(move |_, cr, w, h| {
@@ -1126,13 +1155,22 @@ pub(in crate::ui) fn page_frame() -> GtkBox {
     shell
 }
 
-pub(in crate::ui) fn sync_sidebar_nav(buttons: &Rc<RefCell<Vec<(Page, Button)>>>, page: Page) {
+fn sync_sidebar_nav(buttons: &Rc<RefCell<Vec<(Page, Button)>>>, page: Page, list: &str) {
     let nav_page = match page {
         Page::SongListDetail => Page::SongList,
         other => other,
     };
     for (p, btn) in buttons.borrow().iter() {
-        let active = *p == nav_page;
+        let active = *p == nav_page
+            && (*p != Page::List
+                || if btn.has_css_class("lx-sidebar-library") {
+                    list == LIST_LOCAL
+                } else {
+                    list == crate::core::models::LIST_LOVE
+                });
+        if btn.has_css_class("active") == active {
+            continue;
+        }
         if active {
             btn.add_css_class("active");
         } else {
@@ -1255,7 +1293,22 @@ fn install_window_resize(window: &impl IsA<Window>) {
     window.add_controller(click);
 }
 
+fn import_list_id(page: Page, selected: &str) -> &str {
+    use crate::core::models::{LIST_DEFAULT, LIST_DOWNLOAD, LIST_TEMP};
+    match (page, selected) {
+        (Page::List, "" | LIST_DEFAULT | LIST_DOWNLOAD | LIST_TEMP) => LIST_LOCAL,
+        (Page::List, id) => id,
+        _ => LIST_LOCAL,
+    }
+}
+
+fn local_import_target(state: &AppState) -> String {
+    let page = *state.navigation.page.lock();
+    import_list_id(page, &state.navigation.current_list_id.lock()).to_owned()
+}
+
 fn pick_local_files(window: &ApplicationWindow, state: Arc<AppState>) {
+    let target = local_import_target(&state);
     let dialog = FileDialog::new();
     dialog.set_title("导入本地音乐");
     let filter = gtk::FileFilter::new();
@@ -1268,8 +1321,10 @@ fn pick_local_files(window: &ApplicationWindow, state: Arc<AppState>) {
     let filters = gio::ListStore::new::<gtk::FileFilter>();
     filters.append(&filter);
     dialog.set_filters(Some(&filters));
-    dialog.open_multiple(Some(window), None::<&gio::Cancellable>, move |res| {
-        match res {
+    dialog.open_multiple(
+        Some(window),
+        None::<&gio::Cancellable>,
+        move |res| match res {
             Ok(files) => {
                 let paths: Vec<_> = (0..files.n_items())
                     .filter_map(|i| {
@@ -1281,32 +1336,14 @@ fn pick_local_files(window: &ApplicationWindow, state: Arc<AppState>) {
                     .collect();
                 let _ = crate::ui::spawn_action(state.clone(), false, move || {
                     let mut musics = Vec::new();
-                    let mut failed = 0u32;
+                    let mut failed = 0usize;
                     for path in paths {
                         match import_local_file(&path) {
                             Ok(m) => musics.push(m),
                             Err(_) => failed += 1,
                         }
                     }
-                    if musics.is_empty() {
-                        state.toast(if failed > 0 {
-                            format!("未能导入音频（失败 {failed} 个）")
-                        } else {
-                            "未选择可导入的音频文件".into()
-                        });
-                        return;
-                    }
-                    let n = musics.len();
-                    if let Err(error) = state.db.add_musics(LIST_DEFAULT, &musics, false) {
-                        state.toast(format!("导入失败: {error}"));
-                        return;
-                    }
-                    state.bump_settings_ui();
-                    // The page wake is dispatched synchronously, so the target
-                    // list must be set before goto_page reads it.
-                    *state.navigation.current_list_id.lock() = LIST_DEFAULT.into();
-                    state.goto_page(Page::List);
-                    state.toast(format!("已导入 {n} 首到试听列表"));
+                    state.finish_local_import(&target, &musics, failed);
                 });
             }
             Err(e) => {
@@ -1314,14 +1351,14 @@ fn pick_local_files(window: &ApplicationWindow, state: Arc<AppState>) {
                     state.toast(format!("打开文件失败: {e}"));
                 }
             }
-        }
-    });
+        },
+    );
 }
 
 pub(in crate::ui) fn pick_local_dir(window: &ApplicationWindow, state: Arc<AppState>) {
     let dialog = FileDialog::new();
-    dialog.set_title("导入文件夹");
-    let list_id = state.navigation.current_list_id.lock().clone();
+    dialog.set_title("导入文件夹（含子文件夹）");
+    let target = local_import_target(&state);
     dialog.select_folder(
         Some(window),
         None::<&gio::Cancellable>,
@@ -1329,16 +1366,8 @@ pub(in crate::ui) fn pick_local_dir(window: &ApplicationWindow, state: Arc<AppSt
             Ok(file) => {
                 if let Some(path) = file.path() {
                     let _ = crate::ui::spawn_action(state.clone(), false, move || {
-                        let musics = import_local_dir(&path);
-                        let n = musics.len();
-                        if n == 0 {
-                            state.toast("文件夹里没有可识别的音频文件");
-                            return;
-                        }
-                        match state.db.add_musics(&list_id, &musics, false) {
-                            Ok(()) => state.toast(format!("已导入 {n} 首")),
-                            Err(error) => state.toast(format!("导入失败: {error}")),
-                        }
+                        let (tracks, skipped) = import_local_dir_report(&path);
+                        state.finish_local_import(&target, &tracks, skipped);
                     });
                 } else {
                     state.toast("无法读取所选文件夹路径");
@@ -1512,6 +1541,17 @@ pub fn shutdown() {
 mod audit_tests {
     use super::*;
     use crate::core::models::{DownloadStatus, DownloadTask, Quality};
+
+    #[test]
+    fn file_and_folder_import_target_the_open_playlist_or_local_library() {
+        use crate::core::models::{LIST_DEFAULT, LIST_DOWNLOAD, LIST_LOVE, LIST_TEMP};
+        for id in [LIST_DEFAULT, LIST_TEMP, LIST_DOWNLOAD, LIST_LOCAL, ""] {
+            assert_eq!(import_list_id(Page::List, id), LIST_LOCAL);
+        }
+        assert_eq!(import_list_id(Page::List, "my-album"), "my-album");
+        assert_eq!(import_list_id(Page::List, LIST_LOVE), LIST_LOVE);
+        assert_eq!(import_list_id(Page::Search, "my-album"), LIST_LOCAL);
+    }
 
     #[test]
     fn completed_download_uses_local_file_and_rejects_invalid_paths() {

@@ -324,8 +324,26 @@ pub(in crate::ui) fn virtual_songlist_grid(
     (view, store, items)
 }
 
-/// Renders songlist tiles into a FlowBox using the mock-up 02 geometry
-/// (167×200 tile, square abstract cover, play-count chip, two text lines).
+/// Leave room for the featured playlist, toolbar and two lines of caption.
+pub(in crate::ui) fn size_songlist_covers(flow: &gtk::FlowBox, height: f64) {
+    let size = match height as i32 {
+        1..=305 => 100,
+        306..=349 => 128,
+        _ => 165,
+    };
+    let mut child = flow.first_child();
+    while let Some(tile) = child {
+        child = tile.next_sibling();
+        if let Some(area) = named_widget::<gtk::DrawingArea>(&tile, "playlist-cover") {
+            if area.content_width() != size {
+                area.set_content_width(size);
+                area.set_content_height(size);
+                area.set_size_request(size, size);
+            }
+        }
+    }
+}
+
 pub(in crate::ui) fn render_songlist_tiles(
     flow: &gtk::FlowBox,
     state: &Arc<AppState>,
@@ -338,11 +356,11 @@ pub(in crate::ui) fn render_songlist_tiles(
     for item in lists {
         let card = GtkBox::new(Orientation::Vertical, 0);
         card.add_css_class("lx-card-tile");
-        card.set_size_request(165, -1);
         card.set_halign(Align::Center);
         card.set_valign(Align::Start);
 
         let cover = CoverView::new(165, 10);
+        cover.widget().set_widget_name("playlist-cover");
         let cover_wrap = GtkBox::new(Orientation::Vertical, 0);
         cover_wrap.add_css_class("lx-tile-cover-wrap");
         cover_wrap.append(cover.widget());
@@ -368,6 +386,7 @@ pub(in crate::ui) fn render_songlist_tiles(
         play_icon.set_vexpand(true);
         play_badge.append(&play_icon);
         let overlay = gtk::Overlay::new();
+        overlay.set_halign(Align::Center);
         overlay.set_child(Some(&cover_wrap));
         overlay.add_overlay(&badge);
         overlay.add_overlay(&play_badge);
@@ -410,6 +429,12 @@ pub(in crate::ui) fn render_songlist_tiles(
         });
         card.add_controller(click);
         flow.append(&card);
+    }
+    if let Some(scroll) = flow
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+    {
+        size_songlist_covers(flow, scroll.vadjustment().page_size());
     }
 }
 

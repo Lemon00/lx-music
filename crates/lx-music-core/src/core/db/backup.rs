@@ -170,6 +170,7 @@ impl DatabaseBackup {
                 !list.id.trim().is_empty() && lists.insert(&list.id),
                 "歌单 ID 为空或重复"
             );
+            Db::validate_list_tracks(&list.id, &list.list)?;
             let mut songs = HashSet::new();
             for music in &list.list {
                 Db::stored_duration(music)?;
@@ -320,6 +321,7 @@ impl Db {
                 params![list.id,list.name,list.source.map(Source::id),list.source_list_id,position as i64])?;
             Self::add_musics_transaction(&tx, &list.id, &list.list, false)?;
         }
+        Self::ensure_local_list(&tx)?;
         for rule in &backup.dislikes {
             tx.execute("INSERT OR IGNORE INTO dislike(rule) VALUES(?1)", [rule])?;
         }

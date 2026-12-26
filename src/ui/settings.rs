@@ -484,20 +484,30 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     setting_toggle(&window_card, state, "显示界面动画", |s| {
         &mut s.is_show_animation
     });
-    setting_choice(
-        &window_card,
-        state,
-        "窗口大小档位",
-        &[
-            ("1", "最小"),
-            ("2", "较小"),
-            ("3", "标准"),
-            ("4", "较大"),
-            ("5", "最大"),
-        ],
-        |s| s.window_size_id.clamp(1, 5).to_string(),
-        |s, v| s.window_size_id = v.parse().unwrap_or(3).clamp(1, 5),
-    );
+    let sizes = setting_row(&window_card, "窗口大小");
+    let bar = GtkBox::new(Orientation::Horizontal, 2);
+    bar.add_css_class("lx-segmented");
+    bar.add_css_class("lx-setting-segment");
+    for (label, width, height) in [
+        ("最小", 820, 540),
+        ("较小", 900, 600),
+        ("标准", 980, 670),
+        ("较大", 1120, 720),
+        ("最大", 1280, 800),
+    ] {
+        let button = Button::with_label(label);
+        button.set_tooltip_text(Some(&format!("{width} × {height}")));
+        let win = window.downgrade();
+        button.connect_clicked(move |_| {
+            if let Some(win) = win.upgrade() {
+                win.unfullscreen();
+                win.unmaximize();
+                crate::ui::resize_player_window(&win, width, height);
+            }
+        });
+        bar.append(&button);
+    }
+    sizes.controls.append(&bar);
     setting_choice(
         &window_card,
         state,

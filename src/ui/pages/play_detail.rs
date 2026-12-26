@@ -251,6 +251,7 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
 
     let meta_badge = Label::new(Some("播放详情"));
     meta_badge.add_css_class("lx-badge");
+    meta_badge.set_ellipsize(pango::EllipsizeMode::End);
     meta_badge.set_halign(Align::Start);
     top.append(&meta_badge);
 
@@ -595,6 +596,7 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
                 }
                 title.set_text(&station.name);
                 subtitle.set_text(&station.subtitle());
+                meta_badge.set_tooltip_text(None);
                 meta_badge.set_text(if loading {
                     "直播 · 正在连接"
                 } else if state.player.is_buffering() {
@@ -658,6 +660,7 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
                 }
                 title.set_text("未在播放");
                 subtitle.set_text("选择一首歌曲开始播放");
+                meta_badge.set_tooltip_text(None);
                 meta_badge.set_text("播放详情");
                 set_fav(&fav_btn, false);
                 if *last_lyric_key.borrow() != "empty" {
@@ -677,6 +680,15 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
                 return;
             };
 
+            let label = format!(
+                "{} · {}",
+                music.source.short(),
+                state.player.quality_label(&music)
+            );
+            if meta_badge.text().as_str() != label {
+                meta_badge.set_text(&label);
+                meta_badge.set_tooltip_text(Some(&label));
+            }
             let track_changed = last_track_id.borrow().as_deref() != Some(music.id.as_str());
             if track_changed {
                 *blurred_bg.borrow_mut() = None;
@@ -690,12 +702,6 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
                     format!("{} · {}", music.singer, music.album)
                 };
                 subtitle.set_text(&sub_text);
-                meta_badge.set_text(&format!(
-                    "{} · {}",
-                    music.source.short(),
-                    state.settings.read().play_quality.as_str()
-                ));
-
                 let my_gen = cover_gen.fetch_add(1, Ordering::Relaxed) + 1;
                 let state_w = state.clone();
                 let music_w = (*music).clone();

@@ -485,7 +485,7 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
             }
         }
     });
-    let discovery = GtkBox::new(Orientation::Vertical, 18);
+    let discovery = GtkBox::new(Orientation::Vertical, 10);
     discovery.append(&featured.widget);
     discovery.append(&list_header);
     discovery.append(&discovery_state.widget);
@@ -496,6 +496,13 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
         .child(&discovery)
         .build();
     scroll.set_hexpand(true);
+    let weak_flow = flow.downgrade();
+    scroll.vadjustment().connect_page_size_notify(move |adj| {
+        featured.adapt_to_height(adj.page_size());
+        if let Some(flow) = weak_flow.upgrade() {
+            size_songlist_covers(&flow, adj.page_size());
+        }
+    });
 
     // Detail songs stay in the ListView template; coming back only rebinds labels.
     let (detail, detail_store, detail_songs, detail_list_id) = virtual_music_view(state);

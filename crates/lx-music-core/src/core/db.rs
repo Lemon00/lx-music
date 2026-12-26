@@ -1,6 +1,6 @@
 use crate::core::models::{
     DownloadStatus, DownloadTask, LyricInfo, MusicInfo, Playlist, Quality, Source, LIST_DEFAULT,
-    LIST_DOWNLOAD, LIST_LOVE, LIST_TEMP,
+    LIST_DOWNLOAD, LIST_LOCAL, LIST_LOVE, LIST_TEMP,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 pub mod backup;
@@ -216,7 +216,8 @@ impl Db {
     }
 
     fn ensure_builtin_lists(&self) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let conn = conn.transaction()?;
         let builtins = [
             (LIST_DEFAULT, "试听列表", 0),
             (LIST_LOVE, "我的收藏", 1),
@@ -229,6 +230,45 @@ impl Db {
                 params![id, name, pos],
             )?;
         }
+        Self::ensure_local_list(&conn)?;
+        conn.commit()?;
+        Ok(())
+    }
+
+    // The presence of the local list marks a modern library. Never reclassify
+    // tracks the user later puts in the default list, even after a restore.
+    fn ensure_local_list(tx: &rusqlite::Transaction<'_>) -> anyhow::Result<()> {
+        if tx.execute(
+            "INSERT OR IGNORE INTO my_list(id,name,position) VALUES(?1,'本地歌曲',4)",
+            [LIST_LOCAL],
+        )? == 0
+        {
+            return Ok(());
+        }
+        // Move membership in place, preserving IDs, metadata and sparse ordinals.
+        let moved = tx.execute(
+            "UPDATE my_list_music_info SET list_id=?1
+             WHERE list_id=?2 AND source='local' AND length(trim(file_path, char(9,10,11,12,13,32)))>0
+               AND instr(file_path, '://')=0 AND instr(file_path, char(0))=0",
+            params![LIST_LOCAL, LIST_DEFAULT],
+        )?;
+        if moved == 0 {
+            return Ok(());
+        }
+        tx.execute(
+            "UPDATE my_list_music_info_order SET list_id=?1 WHERE list_id=?2
+             AND music_info_id IN (SELECT id FROM my_list_music_info WHERE list_id=?1)",
+            params![LIST_LOCAL, LIST_DEFAULT],
+        )?;
+        // A temporary track resumes from its queue anchor, not its own ID.
+        tx.execute(
+            "UPDATE kv SET v=json_set(v,'$.list_id',?1) WHERE k=?3 AND CASE WHEN json_valid(v) THEN
+                json_extract(v,'$.list_id')=?2 AND
+                (CASE WHEN json_extract(v,'$.temporary') THEN json_extract(v,'$.anchor_id')
+                      ELSE json_extract(v,'$.music.id') END)
+                IN (SELECT id FROM my_list_music_info WHERE list_id=?1) END",
+            params![LIST_LOCAL, LIST_DEFAULT, backup::PLAYBACK_SESSION_KEY],
+        )?;
         Ok(())
     }
 
@@ -371,8 +411,8 @@ impl Db {
              WHERE m.list_id=?1 ORDER BY COALESCE(o.ord,0), m.name, m.id",
         )?;
         // SQLite lower() is ASCII-only. Keep Rust's Unicode matching and
-        // default-list precedence, including deduplication before dislikes.
-        for list in [LIST_DEFAULT, LIST_LOVE] {
+        // local-list precedence, including deduplication before dislikes.
+        for list in [LIST_LOCAL, LIST_DEFAULT, LIST_LOVE] {
             let mut rows = stmt.query([list])?;
             while let Some(row) = rows.next()? {
                 let name = row.get_ref(2)?.as_str()?;
@@ -536,6 +576,16 @@ impl Db {
         Self::write_musics(tx, list_id, musics, to_top, None)
     }
 
+    fn validate_list_tracks(list_id: &str, tracks: &[MusicInfo]) -> anyhow::Result<()> {
+        // A file can be on a disconnected drive. Do not probe the filesystem
+        // during snapshot validation or under the database writer lock.
+        anyhow::ensure!(
+            list_id != LIST_LOCAL || tracks.iter().all(MusicInfo::has_local_file_path),
+            "本地歌曲只接受带有本地文件路径的歌曲"
+        );
+        Ok(())
+    }
+
     fn stored_duration(music: &MusicInfo) -> anyhow::Result<i64> {
         i64::try_from(music.duration_ms)
             .map_err(|_| anyhow::anyhow!("歌曲时长超出数据库范围: {}", music.id))
@@ -562,6 +612,7 @@ impl Db {
             )?,
             "目标列表不存在: {list_id}"
         );
+        Self::validate_list_tracks(list_id, musics)?;
         let base_sql = if to_top {
             "SELECT COALESCE(MIN(ord), 0) FROM my_list_music_info_order WHERE list_id = ?1"
         } else {
@@ -1558,7 +1609,10 @@ impl Db {
             source_list_id: Option<String>,
             list: Vec<MusicInfo>,
         }
-        let lists: Vec<ImportedList> = serde_json::from_str(raw)?;
+        let mut lists: Vec<ImportedList> = serde_json::from_str(raw)?;
+        // Only split incoming legacy data. Existing memberships and modern
+        // snapshots (including an explicitly empty local list) are intentional.
+        let legacy = !lists.iter().any(|list| list.id == LIST_LOCAL);
         let rules: Vec<String> = serde_json::from_str(dislikes)?;
         for list in &lists {
             anyhow::ensure!(!list.id.trim().is_empty(), "列表 ID 为空");
@@ -1576,19 +1630,25 @@ impl Db {
         let mut connection = self.conn.lock().unwrap();
         let transaction = connection.transaction()?;
         let mut count = 0;
-        for (position, list) in lists.iter().enumerate() {
-            if !matches!(
-                list.id.as_str(),
-                LIST_DEFAULT | LIST_LOVE | LIST_TEMP | LIST_DOWNLOAD
-            ) {
+        for (position, list) in lists.iter_mut().enumerate() {
+            if !super::models::is_builtin_list(&list.id) {
                 transaction.execute(
                     "INSERT INTO my_list(id,name,source,source_list_id,position) VALUES(?1,?2,?3,?4,?5)
                      ON CONFLICT(id) DO UPDATE SET name=excluded.name,source=excluded.source,source_list_id=excluded.source_list_id",
                     params![list.id, list.name, list.source, list.source_list_id, 100 + position as i64],
                 )?;
             }
-            Self::add_musics_transaction(&transaction, &list.id, &list.list, false)?;
             count += list.list.len();
+            if legacy && list.id == LIST_DEFAULT {
+                let local: Vec<_> = list
+                    .list
+                    .extract_if(.., |track| {
+                        track.source == Source::Local && track.has_local_file_path()
+                    })
+                    .collect();
+                Self::add_musics_transaction(&transaction, LIST_LOCAL, &local, false)?;
+            }
+            Self::add_musics_transaction(&transaction, &list.id, &list.list, false)?;
         }
         for rule in &rules {
             transaction.execute(
@@ -1657,6 +1717,186 @@ fn map_music(row: &rusqlite::Row) -> rusqlite::Result<MusicInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn local_song(id: &str) -> MusicInfo {
+        MusicInfo::local(
+            id.into(),
+            id.into(),
+            "artist".into(),
+            "album".into(),
+            format!("/home/music/artist/album/disc01/{id}.flac"),
+            247000,
+        )
+    }
+
+    fn list_ids(db: &Db, list: &str) -> Vec<String> {
+        db.list_musics(list)
+            .unwrap()
+            .into_iter()
+            .map(|song| song.id)
+            .collect()
+    }
+
+    #[test]
+    fn legacy_database_moves_tracks_once_and_stays_within_sync_budget() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM my_list WHERE id=?1", [LIST_LOCAL])
+            .unwrap();
+        let tracks: Vec<_> = (0..4500)
+            .map(|i| local_song(&format!("local-{i}")))
+            .collect();
+        db.add_musics(LIST_DEFAULT, &tracks, false).unwrap();
+        let limit = 2 * 1024 * 1024;
+        let before = db.export_sync_snapshot(limit).unwrap().len();
+        db.set_lyric_offset("local-12", 300).unwrap();
+        db.try_set_kv(backup::PLAYBACK_SESSION_KEY, &serde_json::json!({
+            "music": tracks[12], "list_id": LIST_DEFAULT, "temporary": false, "position_ms": 3000
+        }).to_string()).unwrap();
+        let upgraded = Db::open(fixture.path.clone()).unwrap();
+        let after = upgraded.export_sync_snapshot(limit).unwrap().len();
+        assert!(after < before + 256, "sync grew from {before} to {after}");
+        assert!(list_ids(&upgraded, LIST_DEFAULT).is_empty());
+        let ids = list_ids(&upgraded, LIST_LOCAL);
+        assert!(ids.iter().eq(tracks.iter().map(|song| &song.id)));
+        assert_eq!(upgraded.lyric_offset("local-12").unwrap(), 300);
+        let session: serde_json::Value =
+            serde_json::from_str(&upgraded.get_kv(backup::PLAYBACK_SESSION_KEY).unwrap()).unwrap();
+        assert_eq!(session["list_id"], LIST_LOCAL);
+        assert_eq!(session["position_ms"], 3000);
+        assert_eq!(session["music"]["id"], "local-12");
+    }
+
+    #[test]
+    fn failed_local_migration_rolls_back_membership_and_retries() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        db.add_musics(LIST_DEFAULT, &[local_song("old")], false)
+            .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM my_list WHERE id='local_music';
+             CREATE TRIGGER fail_move BEFORE UPDATE ON my_list_music_info_order
+             BEGIN SELECT RAISE(ABORT,'fail'); END;",
+            )
+            .unwrap();
+        assert!(Db::open(fixture.path.clone()).is_err());
+        assert_eq!(list_ids(db, LIST_DEFAULT), ["old"]);
+        assert!(!db.lists().unwrap().iter().any(|l| l.id == LIST_LOCAL));
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_move")
+            .unwrap();
+        let upgraded = Db::open(fixture.path.clone()).unwrap();
+        assert_eq!(list_ids(&upgraded, LIST_LOCAL), ["old"]);
+        assert!(list_ids(&upgraded, LIST_DEFAULT).is_empty());
+    }
+
+    #[test]
+    fn legacy_and_modern_imports_preserve_explicit_playlist_memberships() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let remote = MusicInfo {
+            source: Source::Kw,
+            ..song("online")
+        };
+        let songs = [
+            local_song("z"),
+            remote,
+            local_song("a"),
+            song("missing-path"),
+        ];
+        db.add_musics(LIST_DEFAULT, &songs, false).unwrap();
+        db.add_musics(LIST_LOVE, &songs[..1], false).unwrap();
+        let mut old = db.export_data_backup().unwrap();
+        old.lists.retain(|list| list.id != LIST_LOCAL);
+        let json = serde_json::to_string(&old.lists).unwrap();
+        let check = || {
+            assert_eq!(list_ids(db, LIST_LOCAL), ["z", "a"]);
+            assert_eq!(list_ids(db, LIST_DEFAULT), ["online", "missing-path"]);
+            assert_eq!(list_ids(db, LIST_LOVE), ["z"]);
+            assert_eq!(db.search_local("z", 1).unwrap().1, 1);
+        };
+        db.restore_data_backup_with(&old, || Ok(())).unwrap();
+        check();
+        db.remove_musics(LIST_LOCAL, &["z".into(), "a".into()])
+            .unwrap();
+        assert_eq!(db.import_lists_json(&json).unwrap(), 5);
+        check();
+        assert_eq!(db.import_snapshot_json(&json, "[]").unwrap(), (5, 0));
+        check();
+        assert!(db.remove_list(LIST_LOCAL).is_err());
+        assert!(db.rename_list(LIST_LOCAL, "other").is_err());
+        db.remove_musics(LIST_LOCAL, &["z".into(), "a".into()])
+            .unwrap();
+        db.add_musics(LIST_DEFAULT, &[local_song("intentional")], false)
+            .unwrap();
+        db.import_lists_json(&db.export_lists_json().unwrap())
+            .unwrap();
+        let modern = db.export_data_backup().unwrap();
+        db.restore_data_backup_with(&modern, || Ok(())).unwrap();
+        db.ensure_builtin_lists().unwrap();
+        assert!(list_ids(db, LIST_LOCAL).is_empty());
+        assert_eq!(
+            list_ids(db, LIST_DEFAULT),
+            ["online", "missing-path", "intentional"]
+        );
+    }
+
+    #[test]
+    fn every_local_list_write_requires_a_file_path_and_rolls_back_invalid_batches() {
+        let fixture = Fixture::new();
+        let db = fixture.db();
+        let downloaded = MusicInfo {
+            source: Source::Kw,
+            ..local_song("downloaded")
+        };
+        db.add_musics(LIST_LOCAL, &[downloaded], false).unwrap();
+        let revision = db.revision();
+        for path in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("https://example.invalid/song"),
+        ] {
+            let bad = MusicInfo {
+                source: Source::Kw,
+                file_path: path.map(str::to_owned),
+                ..song("online")
+            };
+            assert!(db
+                .add_musics(LIST_LOCAL, &[local_song("ok"), bad.clone()], false)
+                .is_err());
+            let raw = serde_json::json!([
+                {"id":LIST_DEFAULT,"name":"default","list":[song("other")]},
+                {"id":LIST_LOCAL,"name":"local","list":[bad]}
+            ])
+            .to_string();
+            assert!(db.import_snapshot_json(&raw, "[]").is_err());
+            assert!(db.import_lists_json(&raw).is_err());
+            let mut backup = db.export_data_backup().unwrap();
+            backup
+                .lists
+                .iter_mut()
+                .find(|l| l.id == LIST_LOCAL)
+                .unwrap()
+                .list
+                .push(bad);
+            assert!(backup.validate().is_err());
+            assert!(db
+                .restore_data_backup_with(&backup, || panic!("invalid backup"))
+                .is_err());
+        }
+        assert_eq!(list_ids(db, LIST_LOCAL), ["downloaded"]);
+        assert!(list_ids(db, LIST_DEFAULT).is_empty());
+        assert_eq!(db.revision(), revision);
+    }
 
     #[test]
     fn local_search_deduplicates_filters_and_decodes_only_the_page() {
