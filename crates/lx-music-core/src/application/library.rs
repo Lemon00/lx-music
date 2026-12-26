@@ -21,12 +21,13 @@ impl LibraryService {
         self.db.add_musics(list, musics, to_top)
     }
 
-    pub(super) fn import_tracks(&self, list: &str, tracks: &mut [MusicInfo]) -> anyhow::Result<()> {
+    pub(super) fn import_tracks(
+        &self,
+        list: &str,
+        tracks: &[MusicInfo],
+    ) -> anyhow::Result<crate::core::db::MusicWriteReport> {
         let to_top = self.settings.read().list_add_location == "top";
-        for (index, id) in self.db.add_musics_resolving_ids(list, tracks, to_top)? {
-            tracks[index].id = id;
-        }
-        Ok(())
+        self.db.add_musics_resolving_ids(list, tracks, to_top)
     }
 
     pub fn toggle_favorite(&self, music: &MusicInfo) -> anyhow::Result<bool> {

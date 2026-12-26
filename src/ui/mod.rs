@@ -1307,17 +1307,20 @@ fn local_import_target(state: &AppState) -> String {
     import_list_id(page, &state.navigation.current_list_id.lock()).to_owned()
 }
 
+pub fn local_audio_filter() -> gtk::FileFilter {
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some("音频文件"));
+    for suffix in crate::player::LOCAL_AUDIO_EXTENSIONS {
+        filter.add_suffix(suffix);
+    }
+    filter
+}
+
 fn pick_local_files(window: &ApplicationWindow, state: Arc<AppState>) {
     let target = local_import_target(&state);
     let dialog = FileDialog::new();
     dialog.set_title("导入本地音乐");
-    let filter = gtk::FileFilter::new();
-    filter.set_name(Some("音频文件"));
-    for pattern in [
-        "*.mp3", "*.flac", "*.wav", "*.ogg", "*.m4a", "*.aac", "*.opus", "*.wma",
-    ] {
-        filter.add_pattern(pattern);
-    }
+    let filter = local_audio_filter();
     let filters = gio::ListStore::new::<gtk::FileFilter>();
     filters.append(&filter);
     dialog.set_filters(Some(&filters));
@@ -1326,6 +1329,7 @@ fn pick_local_files(window: &ApplicationWindow, state: Arc<AppState>) {
         None::<&gio::Cancellable>,
         move |res| match res {
             Ok(files) => {
+                let selected_count = files.n_items() as usize;
                 let paths: Vec<_> = (0..files.n_items())
                     .filter_map(|i| {
                         files
@@ -1336,7 +1340,7 @@ fn pick_local_files(window: &ApplicationWindow, state: Arc<AppState>) {
                     .collect();
                 let _ = crate::ui::spawn_action(state.clone(), false, move || {
                     let mut musics = Vec::new();
-                    let mut failed = 0usize;
+                    let mut failed = selected_count - paths.len();
                     for path in paths {
                         match import_local_file(&path) {
                             Ok(m) => musics.push(m),

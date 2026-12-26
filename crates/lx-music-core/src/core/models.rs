@@ -1,5 +1,26 @@
 use serde::{Deserialize, Serialize};
 
+/// Counts refer to the destination playlist, even when another list shares a file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LocalImportStats {
+    pub added: usize,
+    pub existing: usize,
+    pub replaced: usize,
+}
+
+impl std::fmt::Display for LocalImportStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "新增 {} 首", self.added)?;
+        if self.existing > 0 {
+            write!(f, "，已存在 {} 首", self.existing)?;
+        }
+        if self.replaced > 0 {
+            write!(f, "，替换 {} 首", self.replaced)?;
+        }
+        Ok(())
+    }
+}
+
 pub const LIST_DEFAULT: &str = "default";
 pub const LIST_LOCAL: &str = "local_music";
 pub const LIST_LOVE: &str = "love";

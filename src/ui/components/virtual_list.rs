@@ -182,6 +182,7 @@ pub(in crate::ui) fn bind_songlist_labels(
 ) {
     if let Some(title) = named_widget::<Label>(root, "title") {
         title.set_text(&item.name);
+        title.set_tooltip_text(Some(&item.name));
     }
     if let Some(sub) = named_widget::<Label>(root, "sub") {
         let sub_text = if item.total > 0 {
@@ -191,7 +192,9 @@ pub(in crate::ui) fn bind_songlist_labels(
         } else {
             item.author.clone()
         };
-        sub.set_text(&format!("{} · {sub_text}", item.source.short()));
+        let text = format!("{} · {sub_text}", item.source.short());
+        sub.set_text(&text);
+        sub.set_tooltip_text(Some(&text));
     }
     if let Some(badge) = named_widget::<Label>(root, "badge") {
         let plays = if item.play_count.is_empty() {
@@ -324,16 +327,35 @@ pub(in crate::ui) fn virtual_songlist_grid(
     (view, store, items)
 }
 
-/// Leave room for the featured playlist, toolbar and two lines of caption.
+/// Measure the first row relative to the content, independent of scroll position.
+/// The header and both caption lines grow with the user's font size.
 pub(in crate::ui) fn size_songlist_covers(flow: &gtk::FlowBox, height: f64) {
-    let size = match height as i32 {
-        1..=305 => 100,
-        306..=349 => 128,
-        _ => 165,
+    let Some(first) = flow.first_child() else {
+        return;
     };
+    let Some(cover) = named_widget::<gtk::DrawingArea>(&first, "playlist-cover") else {
+        return;
+    };
+    let Some(bounds) = flow
+        .parent()
+        .and_then(|parent| flow.compute_bounds(&parent))
+    else {
+        return;
+    };
+    let overhead = first.measure(Orientation::Vertical, -1).0 - cover.content_height();
+    let size = (height as i32 - bounds.y().ceil() as i32 - overhead).clamp(64, 165);
     let mut child = flow.first_child();
     while let Some(tile) = child {
         child = tile.next_sibling();
+        if let Some(badge) = named_widget::<Label>(&tile, "badge") {
+            if badge.is_visible() {
+                badge.set_opacity(if badge.measure(Orientation::Horizontal, -1).1 <= size {
+                    1.0
+                } else {
+                    0.0
+                });
+            }
+        }
         if let Some(area) = named_widget::<gtk::DrawingArea>(&tile, "playlist-cover") {
             if area.content_width() != size {
                 area.set_content_width(size);
@@ -387,6 +409,9 @@ pub(in crate::ui) fn render_songlist_tiles(
         play_badge.append(&play_icon);
         let overlay = gtk::Overlay::new();
         overlay.set_halign(Align::Center);
+        if !item.play_count.is_empty() {
+            overlay.set_tooltip_text(Some(&format!("播放量 {}", item.play_count)));
+        }
         overlay.set_child(Some(&cover_wrap));
         overlay.add_overlay(&badge);
         overlay.add_overlay(&play_badge);
@@ -429,12 +454,6 @@ pub(in crate::ui) fn render_songlist_tiles(
         });
         card.add_controller(click);
         flow.append(&card);
-    }
-    if let Some(scroll) = flow
-        .ancestor(gtk::ScrolledWindow::static_type())
-        .and_downcast::<gtk::ScrolledWindow>()
-    {
-        size_songlist_covers(flow, scroll.vadjustment().page_size());
     }
 }
 

@@ -13,6 +13,8 @@ pub struct ExportReport {
 #[derive(Debug, Clone, Default)]
 pub struct ImportReport {
     pub tracks: Vec<MusicInfo>,
+    /// Populated after the parsed playlist has been written to the library.
+    pub stats: crate::core::models::LocalImportStats,
     pub skipped_missing: usize,
     pub skipped_invalid: usize,
 }

@@ -113,6 +113,21 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
         eprintln!("skipping GTK input test: no display");
         return;
     }
+    let filter = ui::local_audio_filter();
+    for name in [
+        "demo.FLAC",
+        "demo.fLaC",
+        "wave.WAV",
+        "long.WaVe",
+        "book.M4B",
+    ] {
+        let info = gio::FileInfo::new();
+        info.set_display_name(name);
+        assert!(filter.match_(&info), "audio filter excluded {name}");
+    }
+    let info = gio::FileInfo::new();
+    info.set_display_name("demo.flac.txt");
+    assert!(!filter.match_(&info));
     let directory = TestDirectory(
         std::env::temp_dir().join(format!("lx-search-input-{}", uuid::Uuid::new_v4())),
     );
@@ -168,6 +183,7 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
             .unwrap()
             .has_css_class("active")
     );
+    assert_compact_library(&fixture.window, &state);
     assert_library_split_resize(&fixture.window, &state);
     let entry = find_widget::<gtk::Entry>(&fixture.window, "lx-search-field").unwrap();
     let popover = find_widget::<gtk::Popover>(&entry, "lx-suggest-pop").unwrap();
@@ -479,6 +495,52 @@ fn assert_song_columns(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
         s.list_action_buttons = original.list_action_buttons;
     });
     window.set_default_size(original.window_width, original.window_height);
+    settle();
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[path = "../src/ui/native_window.rs"]
+mod native_window;
+
+fn assert_compact_library(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
+    let original = state.settings_snapshot();
+    state.update_settings(|s| s.font_size = 32);
+    window.set_default_size(820, 540);
+    settle();
+    #[cfg(target_os = "windows")]
+    native_window::resize_client(window, 820, 540);
+    settle();
+    assert!(
+        window.width() <= 840,
+        "test needs a narrow window, got {}",
+        window.width()
+    );
+    let split = find_widget::<gtk::Paned>(window, "lx-library-split").unwrap();
+    let pane = split.end_child().unwrap();
+    let batch = button_with_label(&pane, "批量").unwrap();
+    let count = find_widget::<gtk::Label>(&pane, "lx-page-count").unwrap();
+    let folder = find_widget::<gtk::Button>(&pane, "lx-import-folder").unwrap();
+    capture_dialog(window.upcast_ref(), "compact-library");
+    for widget in [
+        batch.upcast::<gtk::Widget>(),
+        count.upcast(),
+        folder.upcast(),
+    ] {
+        let bounds = widget.compute_bounds(&pane).unwrap();
+        assert!(
+            widget.is_mapped()
+                && bounds.x() >= 0.0
+                && bounds.x() + bounds.width() <= pane.width() as f32 + 1.0,
+            "{} outside {}px library pane: {bounds:?}",
+            widget.widget_name(),
+            pane.width()
+        );
+    }
+    state.update_settings(|s| s.font_size = original.font_size);
+    window.set_default_size(original.window_width, original.window_height);
+    #[cfg(target_os = "windows")]
+    native_window::resize_client(window, original.window_width, original.window_height);
     settle();
 }
 

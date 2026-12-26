@@ -238,7 +238,11 @@ impl AppState {
         );
         let mut report = M3uExchangePlugin.import_playlist(&raw, src.parent())?;
         if !report.tracks.is_empty() {
-            self.library.import_tracks(list_id, &mut report.tracks)?;
+            let written = self.library.import_tracks(list_id, &report.tracks)?;
+            report.stats = written.local;
+            for (index, id) in written.resolved_ids {
+                report.tracks[index].id = id;
+            }
         }
         Ok(report)
     }
@@ -522,10 +526,13 @@ impl AppState {
             self.toast(format!("没有可导入的音频文件，跳过 {failed} 项"));
             return;
         }
-        if let Err(error) = self.library.add_many(target, tracks) {
-            self.toast(format!("导入失败: {error}"));
-            return;
-        }
+        let stats = match self.library.import_tracks(target, tracks) {
+            Ok(report) => report.local,
+            Err(error) => {
+                self.toast(format!("导入失败: {error}"));
+                return;
+            }
+        };
         let name = if crate::core::models::is_builtin_list(target) {
             list_label(target).to_owned()
         } else {
@@ -541,7 +548,7 @@ impl AppState {
         } else {
             format!("，跳过 {failed} 项")
         };
-        self.toast(format!("已导入 {} 首到「{name}」{skipped}", tracks.len()));
+        self.toast(format!("「{name}」{stats}{skipped}"));
     }
 
     pub fn add_to_list(&self, list_id: &str, music: &MusicInfo) {
@@ -721,7 +728,22 @@ mod tests {
         assert_eq!(*state.navigation.current_list_id.lock(), LIST_LOVE);
         assert_eq!(state.db.list_musics(LIST_LOCAL).unwrap().len(), 1);
         assert!(state.db.list_musics(LIST_LOVE).unwrap().is_empty());
-        assert_eq!(*state.toast.lock(), "已导入 1 首到「本地歌曲」，跳过 1 项");
+        assert_eq!(*state.toast.lock(), "「本地歌曲」新增 1 首，跳过 1 项");
+        state.finish_local_import(LIST_LOCAL, &tracks, 0);
+        assert_eq!(*state.toast.lock(), "「本地歌曲」新增 0 首，已存在 1 首");
+        assert_eq!(state.db.list_musics(LIST_LOCAL).unwrap().len(), 1);
+        state.finish_local_import(LIST_LOVE, &tracks, 0);
+        assert_eq!(*state.toast.lock(), "「我喜欢的音乐」新增 1 首");
+        let mut mixed = tracks.clone();
+        std::fs::write(fixture.dir.join("second.wave"), crate::test_support::wav()).unwrap();
+        let second = crate::player::import_local_file(&fixture.dir.join("second.wave")).unwrap();
+        mixed.extend([second.clone(), second]);
+        state.finish_local_import(LIST_LOCAL, &mixed, 1);
+        assert_eq!(
+            *state.toast.lock(),
+            "「本地歌曲」新增 1 首，已存在 2 首，跳过 1 项"
+        );
+        assert_eq!(state.db.list_musics(LIST_LOCAL).unwrap().len(), 2);
     }
 
     #[test]
@@ -771,9 +793,12 @@ mod tests {
         .unwrap();
         let report = state.import_playlist_m3u(LIST_DEFAULT, &playlist).unwrap();
         assert_eq!(report.tracks[0].id, id);
+        assert_eq!(report.stats.existing, 1);
         *audio.last_mut().unwrap() = 1;
         std::fs::write(&path, audio).unwrap();
         let report = state.import_playlist_m3u(LIST_DEFAULT, &playlist).unwrap();
+        assert_eq!(report.stats.replaced, 1);
+        assert_eq!(report.stats.added, 0);
         let replacement = &report.tracks[0].id;
         assert_ne!(replacement, &id);
         assert!(ManualLyricProvider::load(&state.db, replacement)

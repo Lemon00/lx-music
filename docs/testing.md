@@ -6,7 +6,7 @@
 cargo test --locked -p lx-music-core -p lx-music-tui --all-targets
 ```
 
-[`tests` 工作流](../.github/workflows/tests.yml) 只响应 `pull_request` 和手动运行（`workflow_dispatch`）。直接推送分支或标签不会触发测试。向已有 PR 的源分支追加提交时，PR 更新仍会触发检查。推送 `v*` 标签时，独立的 `release` 工作流照常运行。
+推送任意标签到 GitHub 都会触发 [`tests` 工作流](../.github/workflows/tests.yml)。直接推送分支不会触发测试，但向已有 PR 的源分支追加提交时，PR 更新仍会触发检查。也可以手动运行测试（`workflow_dispatch`）。推送 `v*` 标签时，还会触发独立的 `release` 工作流。
 
 Linux 作业在 Xvfb 和 Openbox 下运行完整工作区测试，另检查格式、Clippy、数据库迁移、JS 桥接与打包。Windows GNU 作业运行核心和 TUI 测试。核心播放测试无需声卡、真实电台或 GTK 显示环境。GTK 集成测试需要显示环境，窗口最大化测试还需要窗口管理器。
 
@@ -60,8 +60,8 @@ cargo test --locked -p lx-music-core --lib player::control_tests
 
 ## 本地音乐与窗口
 
-- `player::local` 用临时目录检查多层文件夹、大小写扩展名、损坏文件和 FLAC 音质。`application::state` 检查后台导入完成后仍停留在用户选中的页面和歌单。
+- `player::local` 用临时目录检查多层文件夹、大小写扩展名、损坏文件和 FLAC 音质。`application::state` 检查后台导入完成后仍停留在用户选中的页面和歌单，并验证同批重复、跨歌单导入、重新定位及文件替换时的统计。
 - `core::db` 用 4500 条本地记录验证旧库迁移后的歌曲顺序、续播位置、歌词偏移和 2 MiB 同步上限。另测事务回滚和重试、旧版歌单 JSON、同步快照与统一备份的归类，以及拒绝向“本地歌曲”写入无本地路径的条目。
-- `tests/search_input.rs` 检查侧栏入口、文件夹按钮、最大化及迷你模式切换，并验证选择 900 × 600 档位后重建窗口能恢复尺寸。`tests/interface_design.rs` 检查 980 × 670 和 820 × 540 窗口中首行歌单封面的显示范围。
+- `tests/search_input.rs` 检查文件过滤器的大小写匹配、侧栏入口、窄窗口大字体下的导入和批量按钮、歌曲总数、最大化及迷你模式切换，并验证选择 900 × 600 档位后重建窗口能恢复尺寸。`tests/interface_design.rs` 在 820 × 540 到 980 × 670 的多个窗口档位下检查首行歌单封面和说明区域，覆盖字号 20 和 32。
 
 使用说明见 [播放与数据工具](playback-tools.md)。

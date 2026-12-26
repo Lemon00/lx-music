@@ -499,6 +499,9 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     let weak_flow = flow.downgrade();
     scroll.vadjustment().connect_page_size_notify(move |adj| {
         featured.adapt_to_height(adj.page_size());
+    });
+    // Recalculate after layout, including a newly loaded grid or a font change.
+    scroll.vadjustment().connect_changed(move |adj| {
         if let Some(flow) = weak_flow.upgrade() {
             size_songlist_covers(&flow, adj.page_size());
         }

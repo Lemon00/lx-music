@@ -303,8 +303,8 @@ pub(super) fn batch_menu(
         dialog.set_title("导入 M3U / M3U8 歌单");
         let filter = gtk::FileFilter::new();
         filter.set_name(Some("M3U 歌单 (*.m3u, *.m3u8)"));
-        filter.add_pattern("*.m3u");
-        filter.add_pattern("*.m3u8");
+        filter.add_suffix("m3u");
+        filter.add_suffix("m3u8");
         let filters = gio::ListStore::new::<gtk::FileFilter>();
         filters.append(&filter);
         dialog.set_filters(Some(&filters));
@@ -317,10 +317,8 @@ pub(super) fn batch_menu(
                     let _ = crate::ui::spawn_action(state.clone(), false, move || {
                         match state.import_playlist_m3u(&list, &path) {
                             Ok(report) => state.toast(format!(
-                                "已导入 {} 首（缺失 {} 首，无效 {} 条）",
-                                report.tracks.len(),
-                                report.skipped_missing,
-                                report.skipped_invalid
+                                "{}（缺失 {} 首，无效 {} 条）",
+                                report.stats, report.skipped_missing, report.skipped_invalid
                             )),
                             Err(error) => state.toast(format!("导入 M3U 失败: {error}")),
                         }

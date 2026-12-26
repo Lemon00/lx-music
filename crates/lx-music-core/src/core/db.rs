@@ -29,6 +29,12 @@ pub struct DownloadList {
     pub skipped: usize,
 }
 
+#[derive(Default)]
+pub(crate) struct MusicWriteReport {
+    pub resolved_ids: Vec<(usize, String)>,
+    pub local: super::models::LocalImportStats,
+}
+
 struct DislikeRules {
     original: Vec<String>,
     normalized: Vec<String>,
@@ -556,15 +562,15 @@ impl Db {
         list_id: &str,
         musics: &[MusicInfo],
         to_top: bool,
-    ) -> anyhow::Result<Vec<(usize, String)>> {
+    ) -> anyhow::Result<MusicWriteReport> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let mut resolved = Vec::new();
-        Self::write_musics(&tx, list_id, musics, to_top, Some(&mut resolved))?;
+        let mut report = MusicWriteReport::default();
+        Self::write_musics(&tx, list_id, musics, to_top, Some(&mut report))?;
         tx.commit()?;
         drop(conn);
         self.bump();
-        Ok(resolved)
+        Ok(report)
     }
 
     fn add_musics_transaction(
@@ -596,7 +602,7 @@ impl Db {
         list_id: &str,
         musics: &[MusicInfo],
         to_top: bool,
-        mut resolved_ids: Option<&mut Vec<(usize, String)>>,
+        mut report: Option<&mut MusicWriteReport>,
     ) -> anyhow::Result<()> {
         // Append continues from the tail; only prepend needs the head. With a
         // unique (list_id, music_info_id) index the REPLACE below is an upsert,
@@ -628,8 +634,8 @@ impl Db {
         .ok_or_else(|| anyhow::anyhow!("歌单排序值超出范围"))?;
         for (i, music) in musics.iter().enumerate() {
             anyhow::ensure!(!music.id.trim().is_empty(), "歌曲 ID 为空");
-            let resolved = if resolved_ids.is_some() {
-                Self::resolve_local_import(tx, list_id, music)?
+            let resolved = if let Some(report) = report.as_deref_mut() {
+                Self::resolve_local_import(tx, list_id, music, &mut report.local)?
             } else {
                 None
             };
@@ -665,8 +671,8 @@ impl Db {
                 "INSERT OR REPLACE INTO my_list_music_info_order (list_id, music_info_id, ord) VALUES (?1,?2,?3)",
                 params![list_id, stored_id, ord],
             )?;
-            if let (Some(ids), Some(id)) = (resolved_ids.as_deref_mut(), resolved) {
-                ids.push((i, id));
+            if let (Some(report), Some(id)) = (report.as_deref_mut(), resolved) {
+                report.resolved_ids.push((i, id));
             }
         }
         Ok(())
@@ -676,6 +682,7 @@ impl Db {
         tx: &rusqlite::Transaction<'_>,
         list_id: &str,
         music: &MusicInfo,
+        stats: &mut super::models::LocalImportStats,
     ) -> anyhow::Result<Option<String>> {
         let (Some(path), Some(fingerprint)) =
             (music.file_path.as_deref(), music.local_fingerprint())
@@ -692,17 +699,29 @@ impl Db {
         )?;
         let mut rows = query.query(params![path, list_id])?;
         let mut matched = None;
+        let mut existing = false;
         let mut replaced = Vec::new();
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let previous: Option<String> = row.get(2)?;
+            let in_target = row.get::<_, String>(1)? == list_id;
             if previous.as_deref() == Some(fingerprint) {
+                existing |= in_target;
                 matched.get_or_insert(id);
-            } else if row.get::<_, String>(1)? == list_id {
+            } else if in_target {
                 replaced.push(id);
             }
         }
         drop(rows);
+        // Count inside the write transaction so repeated entries in this batch
+        // and concurrent imports see the same membership as the upsert.
+        if existing {
+            stats.existing += 1;
+        } else if !replaced.is_empty() {
+            stats.replaced += 1;
+        } else {
+            stats.added += 1;
+        }
         Self::remove_musics_on(tx, list_id, &replaced)?;
         if matched.is_some() {
             return Ok(matched.filter(|id| *id != music.id));

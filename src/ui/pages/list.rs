@@ -101,7 +101,16 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
     title_line.append(&count);
     head_meta.append(&title_line);
 
-    let action_bar = GtkBox::new(Orientation::Horizontal, 8);
+    // Wrap the actions within the song pane when the divider moves or fonts grow.
+    let action_bar = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .min_children_per_line(1)
+        .max_children_per_line(5)
+        .column_spacing(6)
+        .row_spacing(4)
+        .halign(Align::Start)
+        .build();
+    action_bar.add_css_class("lx-playlist-actions");
     let state_l = state.clone();
     let (songs, song_store, visible_songs, visible_list_id) =
         virtual_music_view_styled(&state_l, RowStyle::PLAYLIST);

@@ -5,6 +5,11 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+/// Audio file suffixes offered by both the file picker and recursive import.
+pub const LOCAL_AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "mp2", "mp1", "flac", "wav", "wave", "ogg", "m4a", "m4b", "m4r", "aac", "opus", "wma",
+];
+
 fn local_content_fingerprint(path: &Path) -> anyhow::Result<String> {
     const SAMPLE: u64 = 16 * 1024;
     let mut file = std::fs::File::open(path)?;
@@ -106,7 +111,6 @@ pub fn import_local_dir(dir: &Path) -> Vec<MusicInfo> {
 }
 
 pub fn import_local_dir_report(dir: &Path) -> (Vec<MusicInfo>, usize) {
-    let exts = ["mp3", "flac", "wav", "ogg", "m4a", "aac", "opus", "wma"];
     let mut songs = Vec::new();
     let mut skipped = 0;
     for entry in walkdir::WalkDir::new(dir) {
@@ -119,7 +123,11 @@ pub fn import_local_dir_report(dir: &Path) -> (Vec<MusicInfo>, usize) {
                 .path()
                 .extension()
                 .and_then(|s| s.to_str())
-                .is_some_and(|s| exts.contains(&s.to_ascii_lowercase().as_str()))
+                .is_some_and(|ext| {
+                    LOCAL_AUDIO_EXTENSIONS
+                        .iter()
+                        .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+                })
         {
             match import_local_file(entry.path()) {
                 Ok(track) => songs.push(track),
@@ -142,10 +150,11 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(fixture.dir.join("one.wav"), crate::test_support::wav()).unwrap();
         std::fs::write(nested.join("two.WAV"), crate::test_support::wav()).unwrap();
+        std::fs::write(nested.join("three.WaVe"), crate::test_support::wav()).unwrap();
         std::fs::write(nested.join("broken.mp3"), b"bad").unwrap();
         std::fs::write(nested.join("notes.txt"), b"ignore").unwrap();
         let (songs, skipped) = import_local_dir_report(&fixture.dir);
-        assert_eq!((songs.len(), skipped), (2, 1));
+        assert_eq!((songs.len(), skipped), (3, 1));
         assert!(songs
             .iter()
             .all(|track| track.meta.as_ref().unwrap()["lxLocalQuality"] == "WAV · 16 bit · 8 kHz"));

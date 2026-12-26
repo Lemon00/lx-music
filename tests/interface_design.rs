@@ -252,22 +252,33 @@ fn multi_source_discovery_detail_and_responsive_shell() {
         .unwrap();
     assert!(kw.is_active());
     capture_dialog(window.upcast_ref(), "discovery-wide");
-    for (w, h) in [(980, 670), (820, 540)] {
+    for (w, h, font) in [
+        (980, 670, 20),
+        (820, 540, 20),
+        (820, 540, 32),
+        (900, 600, 32),
+        (980, 650, 32),
+    ] {
+        state.update_settings(|s| s.font_size = font);
         window.set_default_size(w, h);
         #[cfg(target_os = "windows")]
         native_window::resize_client(window, w, h);
         settle();
         settle();
-        capture_dialog(window.upcast_ref(), &format!("discovery-{w}x{h}"));
+        capture_dialog(window.upcast_ref(), &format!("discovery-{w}x{h}-{font}"));
         let cover = find_widget::<gtk::Box>(window, "lx-tile-cover-wrap").unwrap();
         let view = cover.ancestor(gtk::ScrolledWindow::static_type()).unwrap();
-        let bounds = cover.compute_bounds(&view).unwrap();
-        assert!(
-            bounds.y() >= 0.0 && bounds.y() + bounds.height() <= view.height() as f32 + 1.0,
-            "first cover at {w}x{h}: {bounds:?} in {}",
-            view.height()
-        );
+        let footer = find_widget::<gtk::Box>(window, "lx-tile-footer").unwrap();
+        for widget in [cover, footer] {
+            let bounds = widget.compute_bounds(&view).unwrap();
+            assert!(
+                bounds.y() >= 0.0 && bounds.y() + bounds.height() <= view.height() as f32 + 1.0,
+                "first tile at {w}x{h}, font {font}: {bounds:?} in {}",
+                view.height()
+            );
+        }
     }
+    state.update_settings(|s| s.font_size = 20);
     resize(window, 1280);
     wait_for(|| button_with_label(window, "酷我爵士").is_some());
     button_with_label(window, "酷我爵士")

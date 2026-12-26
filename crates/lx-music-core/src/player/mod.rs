@@ -19,7 +19,9 @@ use crate::core::runtime_settings::RuntimeSettings;
 use crate::radio::models::{RadioStation, ResolvedStream, StreamKind};
 use crate::radio::playlist::looks_like_hls_url;
 use audio::{spawn_audio_thread, AudioCmd};
-pub use local::{import_local_dir, import_local_dir_report, import_local_file};
+pub use local::{
+    import_local_dir, import_local_dir_report, import_local_file, LOCAL_AUDIO_EXTENSIONS,
+};
 pub use resource::MediaResources;
 use resource::SourceResources;
 
