@@ -165,28 +165,59 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
         let state_bg = state.clone();
         let blurred_bg_c = blurred_bg.clone();
         ambient_bg.set_draw_func(move |_, cr, w, h| {
+            let (wf, hf) = (w as f64, h as f64);
+            let dark = is_dark_theme(&state_bg.settings.read());
             if state_bg.policy().lightweight {
                 return;
             }
             let guard = blurred_bg_c.borrow();
-            let Some(pb) = guard.as_ref() else {
-                return;
-            };
-            let pw = pb.width().max(1) as f64;
-            let ph = pb.height().max(1) as f64;
-            let scale = (w as f64 / pw).max(h as f64 / ph);
-            let _ = cr.save();
-            cr.translate((w as f64 - pw * scale) / 2.0, (h as f64 - ph * scale) / 2.0);
-            cr.scale(scale, scale);
-            cr.set_source_pixbuf(pb, 0.0, 0.0);
-            let _ = cr.paint();
-            let _ = cr.restore();
-
-            let dark = is_dark_theme(&state_bg.settings.read());
-            if dark {
-                cr.set_source_rgba(0.063, 0.125, 0.122, 0.82);
+            if let Some(pb) = guard.as_ref() {
+                let pw = pb.width().max(1) as f64;
+                let ph = pb.height().max(1) as f64;
+                let scale = (wf / pw).max(hf / ph);
+                let _ = cr.save();
+                cr.translate((wf - pw * scale) / 2.0, (hf - ph * scale) / 2.0);
+                cr.scale(scale, scale);
+                cr.set_source_pixbuf(pb, 0.0, 0.0);
+                let _ = cr.paint();
+                let _ = cr.restore();
             } else {
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.86);
+                let base = crate::ui::theme::active_canvas_rgb();
+                cr.set_source_rgb(base.0, base.1, base.2);
+                let _ = cr.paint();
+            }
+
+            // Salt Player fluid ambient radial blooms derived from current cover art or theme accent.
+            let active = crate::ui::theme::active_theme();
+            let (c1, c2) = crate::ui::theme::current_ambient_colors().unwrap_or_else(|| {
+                let p = (
+                    active.primary.0 as f64 / 255.0,
+                    active.primary.1 as f64 / 255.0,
+                    active.primary.2 as f64 / 255.0,
+                );
+                (p, p)
+            });
+            let bloom_alpha = if dark { 0.34 } else { 0.24 };
+            let r = wf.max(hf) * 0.65;
+            let g1 =
+                gtk::cairo::RadialGradient::new(wf * 0.22, hf * 0.30, 0.0, wf * 0.22, hf * 0.30, r);
+            g1.add_color_stop_rgba(0.0, c1.0, c1.1, c1.2, bloom_alpha);
+            g1.add_color_stop_rgba(1.0, c1.0, c1.1, c1.2, 0.0);
+            let _ = cr.set_source(&g1);
+            let _ = cr.paint();
+
+            let g2 =
+                gtk::cairo::RadialGradient::new(wf * 0.78, hf * 0.72, 0.0, wf * 0.78, hf * 0.72, r);
+            g2.add_color_stop_rgba(0.0, c2.0, c2.1, c2.2, bloom_alpha * 0.9);
+            g2.add_color_stop_rgba(1.0, c2.0, c2.1, c2.2, 0.0);
+            let _ = cr.set_source(&g2);
+            let _ = cr.paint();
+
+            // Balanced atmospheric veil for razor-sharp lyric contrast.
+            if dark {
+                cr.set_source_rgba(0.039, 0.047, 0.063, 0.46);
+            } else {
+                cr.set_source_rgba(0.973, 0.976, 0.988, 0.54);
             }
             let _ = cr.paint();
         });
@@ -340,7 +371,7 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
     let cover_wrap = GtkBox::new(Orientation::Vertical, 0);
     cover_wrap.add_css_class("lx-detail-cover-wrap");
     cover_wrap.set_halign(Align::Center);
-    let cover = CoverView::new(260, 18);
+    let cover = CoverView::new(260, 14);
     cover_wrap.append(cover.widget());
     left.append(&cover_wrap);
 
@@ -361,6 +392,7 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
     left.append(&subtitle);
 
     let controls = GtkBox::new(Orientation::Horizontal, 14);
+    controls.add_css_class("lx-detail-controls");
     controls.set_halign(Align::Center);
     controls.set_margin_top(6);
     let prev_btn = Button::from_icon_name("media-skip-backward-symbolic");
@@ -372,6 +404,7 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
     }
     let play_btn = Button::from_icon_name("media-playback-start-symbolic");
     play_btn.add_css_class("lx-dock-play");
+    play_btn.add_css_class("lx-detail-play");
     play_btn.set_tooltip_text(Some("播放 / 暂停"));
     {
         let state = state.clone();
@@ -477,6 +510,11 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
                     .as_deref()
                     .and_then(|b| decode_cover_pixbuf_for(b, 560));
                 *blurred_bg_c.borrow_mut() = pixbuf.as_ref().and_then(blur_cover_pixbuf);
+                crate::ui::theme::set_ambient_colors(
+                    pixbuf
+                        .as_ref()
+                        .map(crate::ui::theme::extract_ambient_from_pixbuf),
+                );
                 ambient_bg_c.queue_draw();
                 cover_c.set_pixbuf(pixbuf);
             }) as Rc<dyn Fn(u64, Option<Vec<u8>>)>)

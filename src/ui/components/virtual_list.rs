@@ -342,7 +342,10 @@ pub(in crate::ui) fn render_songlist_tiles(
         card.set_halign(Align::Center);
         card.set_valign(Align::Start);
 
-        let cover = CoverView::new(165, 12);
+        let cover = CoverView::new(165, 10);
+        let cover_wrap = GtkBox::new(Orientation::Vertical, 0);
+        cover_wrap.add_css_class("lx-tile-cover-wrap");
+        cover_wrap.append(cover.widget());
         let badge = Label::new(None);
         badge.set_widget_name("badge");
         badge.add_css_class("lx-tile-badge");
@@ -350,9 +353,24 @@ pub(in crate::ui) fn render_songlist_tiles(
         badge.set_valign(Align::Start);
         badge.set_margin_start(8);
         badge.set_margin_top(8);
+        let play_badge = GtkBox::new(Orientation::Horizontal, 0);
+        play_badge.add_css_class("lx-tile-play-badge");
+        play_badge.set_halign(Align::End);
+        play_badge.set_valign(Align::End);
+        play_badge.set_margin_end(8);
+        play_badge.set_margin_bottom(8);
+        play_badge.set_can_target(false);
+        let play_icon = gtk::Image::from_icon_name("media-playback-start-symbolic");
+        play_icon.set_pixel_size(15);
+        play_icon.set_halign(Align::Center);
+        play_icon.set_valign(Align::Center);
+        play_icon.set_hexpand(true);
+        play_icon.set_vexpand(true);
+        play_badge.append(&play_icon);
         let overlay = gtk::Overlay::new();
-        overlay.set_child(Some(cover.widget()));
+        overlay.set_child(Some(&cover_wrap));
         overlay.add_overlay(&badge);
+        overlay.add_overlay(&play_badge);
 
         let footer = GtkBox::new(Orientation::Vertical, 3);
         footer.add_css_class("lx-tile-footer");

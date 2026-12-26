@@ -1,5 +1,6 @@
 use crate::core::runtime_settings::{EffectivePolicy, RuntimeHints};
 use crate::core::settings::Settings;
+use gtk::prelude::*;
 use gtk::CssProvider;
 use std::cell::RefCell;
 
@@ -13,13 +14,19 @@ struct AppliedTheme {
     provider: CssProvider,
 }
 
+type AmbientPair = ((f64, f64, f64), (f64, f64, f64));
+
 thread_local! {
     // Retain only the active stylesheet, regardless of how many palettes exist.
     static APP_CSS: RefCell<Option<AppliedTheme>> = const { RefCell::new(None) };
+    // Salt Player ambient cover colors + weak observers to redraw on track/theme changes.
+    static AMBIENT_COLORS: RefCell<Option<AmbientPair>> = const { RefCell::new(None) };
+    static AMBIENT_SURFACES: RefCell<Vec<glib::WeakRef<gtk::DrawingArea>>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 const DESIGN_FONT_PX: f32 = 20.0;
-const TYPE_BOOST: f32 = 1.25;
+const TYPE_BOOST: f32 = 1.08;
 
 /// All themes share one widget tree and stylesheet; only static colors vary.
 #[derive(Debug, Clone)]
@@ -39,16 +46,19 @@ impl Theme {
 
     pub fn by_id(id: &str) -> &'static Theme {
         let normalized = match id {
-            // Migrate retired themes to the closest bright or light-dark replacement.
-            "deep_space" | "midnight_blue" | "mist_pine" | "black" | "ios_alpine_dark"
-            | "jade_dark" | "android_m3e_dark" | "harmonoid_dark" | "ink_night" => {
-                "nordic_mist_slate"
+            // Migrate retired dark themes to the single dark theme.
+            "nordic_mist_slate" | "midnight_indigo" | "obsidian_amber" | "velvet_plum"
+            | "amoled_teal" | "deep_space" | "midnight_blue" | "mist_pine" | "black"
+            | "ios_alpine_dark" | "jade_dark" | "android_m3e_dark" | "harmonoid_dark"
+            | "ink_night" => "tianqing_dark",
+            // Migrate retired light themes to the closest surviving light theme.
+            "morning_mint" | "matcha_cream" | "ios_alpine_light" | "green" | "bamboo"
+            | "android_m3e_light" => "tianqing",
+            "sakura_bloom" | "camellia" | "pink" => "peach_soda",
+            "lavender_cloud" | "purple" | "quiet_paper" | "blue" | "blue2" | "mist" | "canghai" => {
+                "glacier_azure"
             }
-            "quiet_paper" | "blue" | "blue2" | "mist" | "canghai" => "glacier_azure",
             "oat_latte" | "orange" | "lemon" => "sunlit_apricot",
-            "camellia" | "pink" => "sakura_bloom",
-            "purple" => "lavender_cloud",
-            "ios_alpine_light" | "green" | "bamboo" | "android_m3e_light" => "morning_mint",
             other => other,
         };
         THEMES
@@ -95,9 +105,12 @@ impl Theme {
             .replace("@BORDER@", palette.border)
             .replace("@BORDERSTRONG@", palette.border_strong)
             .replace("@CANVAS@", palette.canvas)
+            .replace("@MAINBG@", palette.main_bg)
             .replace("@CARD@", palette.surface)
             .replace("@SURFACESOFT@", palette.raised)
             .replace("@INSET@", palette.inset)
+            .replace("@DOCKBG@", palette.dock_bg)
+            .replace("@DOCKBORDER@", palette.dock_border)
             .replace("@TRACK@", palette.track)
             .replace("@SIDEBARBG@", palette.raised)
             .replace("@SOFT@", palette.accent_soft)
@@ -127,6 +140,137 @@ impl Theme {
             canvas = palette.canvas,
         )
     }
+}
+
+/// Parse a `#rrggbb` hex string into normalized `(r, g, b)` floats for Cairo.
+fn parse_hex_rgb(hex: &str) -> (f64, f64, f64) {
+    let hex = hex.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return (0.106, 0.420, 0.396);
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(27) as f64 / 255.0;
+    let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(107) as f64 / 255.0;
+    let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(101) as f64 / 255.0;
+    (r, g, b)
+}
+
+/// Active theme's `(accent_rgb, track_rgb)` for Cairo widgets (scrubber, hero banner).
+pub fn active_palette_rgb() -> ((f64, f64, f64), (f64, f64, f64)) {
+    let id = APP_CSS.with(|slot| slot.borrow().as_ref().map(|a| a.id));
+    let theme = id.map(Theme::by_id).unwrap_or(&THEMES[0]);
+    let accent = (
+        theme.primary.0 as f64 / 255.0,
+        theme.primary.1 as f64 / 255.0,
+        theme.primary.2 as f64 / 255.0,
+    );
+    let track = parse_hex_rgb(theme.palette.track);
+    (accent, track)
+}
+
+/// Returns the active theme metadata (falls back to default if none applied yet).
+pub fn active_theme() -> &'static Theme {
+    let id = APP_CSS.with(|slot| slot.borrow().as_ref().map(|a| a.id));
+    id.map(Theme::by_id).unwrap_or(&THEMES[0])
+}
+
+/// Active theme's canvas base color as `(r, g, b)` floats for Cairo backdrops.
+pub fn active_canvas_rgb() -> (f64, f64, f64) {
+    parse_hex_rgb(active_theme().palette.canvas)
+}
+
+/// Fast ambient color extraction from a cover pixbuf (~0.05ms on a 16x16 sample).
+pub fn extract_ambient_from_pixbuf(
+    pixbuf: &gtk::gdk_pixbuf::Pixbuf,
+) -> ((f64, f64, f64), (f64, f64, f64)) {
+    let fallback = (
+        active_theme().primary.0 as f64 / 255.0,
+        active_theme().primary.1 as f64 / 255.0,
+        active_theme().primary.2 as f64 / 255.0,
+    );
+    let Some(small) = pixbuf.scale_simple(16, 16, gtk::gdk_pixbuf::InterpType::Bilinear) else {
+        return (fallback, fallback);
+    };
+    let w = usize::try_from(small.width()).unwrap_or(0);
+    let h = usize::try_from(small.height()).unwrap_or(0);
+    let stride = usize::try_from(small.rowstride()).unwrap_or(0);
+    let ch = usize::try_from(small.n_channels()).unwrap_or(0);
+    if w == 0 || h == 0 || ch < 3 {
+        return (fallback, fallback);
+    }
+    let bytes = small.read_pixel_bytes();
+    let src = bytes.as_ref();
+    let mut best1 = (0.0_f64, fallback);
+    let mut best2 = (0.0_f64, fallback);
+    for y in 0..h {
+        let row = y * stride;
+        for x in 0..w {
+            let idx = row + x * ch;
+            if idx + 2 >= src.len() {
+                continue;
+            }
+            let r = f64::from(src[idx]) / 255.0;
+            let g = f64::from(src[idx + 1]) / 255.0;
+            let b = f64::from(src[idx + 2]) / 255.0;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let sat = if max_c > 0.01 {
+                (max_c - min_c) / max_c
+            } else {
+                0.0
+            };
+            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            // Favor vibrant mid-luminance hues suitable for ambient glow.
+            let lum_weight = 1.0 - (lum - 0.50).abs() * 1.6;
+            let score = sat * lum_weight.max(0.05);
+            if score > best1.0 {
+                let prev = best1.1;
+                let dist = (prev.0 - r).abs() + (prev.1 - g).abs() + (prev.2 - b).abs();
+                if dist > 0.28 {
+                    best2 = best1;
+                }
+                best1 = (score, (r, g, b));
+            } else if score > best2.0 {
+                let dist = (best1.1 .0 - r).abs() + (best1.1 .1 - g).abs() + (best1.1 .2 - b).abs();
+                if dist > 0.28 {
+                    best2 = (score, (r, g, b));
+                }
+            }
+        }
+    }
+    let c1 = if best1.0 > 0.02 { best1.1 } else { fallback };
+    let c2 = if best2.0 > 0.02 { best2.1 } else { c1 };
+    (c1, c2)
+}
+
+pub fn register_ambient_surface(area: &gtk::DrawingArea) {
+    AMBIENT_SURFACES.with(|list| {
+        let mut list = list.borrow_mut();
+        list.retain(|w| w.upgrade().is_some());
+        list.push(area.downgrade());
+    });
+}
+
+pub fn notify_ambient_surfaces() {
+    AMBIENT_SURFACES.with(|list| {
+        let mut list = list.borrow_mut();
+        list.retain(|w| {
+            if let Some(area) = w.upgrade() {
+                area.queue_draw();
+                true
+            } else {
+                false
+            }
+        });
+    });
+}
+
+pub fn set_ambient_colors(colors: Option<((f64, f64, f64), (f64, f64, f64))>) {
+    AMBIENT_COLORS.with(|slot| *slot.borrow_mut() = colors);
+    notify_ambient_surfaces();
+}
+
+pub fn current_ambient_colors() -> Option<((f64, f64, f64), (f64, f64, f64))> {
+    AMBIENT_COLORS.with(|slot| *slot.borrow())
 }
 
 /// Effective multiplier applied to every design px at `font_size`.
@@ -281,6 +425,7 @@ pub fn apply_from_policy(settings: &Settings, policy: &EffectivePolicy) {
             provider,
         });
     });
+    notify_ambient_surfaces();
 }
 
 const APP_SPEC: &str = r#"
@@ -1966,20 +2111,35 @@ mod tests {
     fn theme_catalog_and_legacy_migration() {
         use std::collections::HashSet;
         let ids: HashSet<&str> = Theme::all().iter().map(|t| t.id).collect();
-        assert_eq!(Theme::all().len(), 8);
-        assert_eq!(ids.len(), 8);
+        assert_eq!(Theme::all().len(), 5);
+        assert_eq!(ids.len(), 5);
+        assert_eq!(Theme::all().iter().filter(|t| t.is_dark).count(), 1);
 
         assert_eq!(Theme::by_id("tianqing").id, "tianqing");
+        assert_eq!(Theme::by_id("peach_soda").id, "peach_soda");
+        assert_eq!(Theme::by_id("glacier_azure").id, "glacier_azure");
+        assert_eq!(Theme::by_id("sunlit_apricot").id, "sunlit_apricot");
         assert_eq!(Theme::by_id("tianqing_dark").id, "tianqing_dark");
-        assert_eq!(Theme::by_id("morning_mint").id, "morning_mint");
-        assert_eq!(Theme::by_id("nordic_mist_slate").id, "nordic_mist_slate");
-        assert_eq!(Theme::by_id("ios_alpine_light").id, "morning_mint");
-        assert_eq!(Theme::by_id("deep_space").id, "nordic_mist_slate");
+
+        // Retired light themes migrate cleanly.
+        assert_eq!(Theme::by_id("morning_mint").id, "tianqing");
+        assert_eq!(Theme::by_id("matcha_cream").id, "tianqing");
+        assert_eq!(Theme::by_id("ios_alpine_light").id, "tianqing");
+        assert_eq!(Theme::by_id("sakura_bloom").id, "peach_soda");
+        assert_eq!(Theme::by_id("camellia").id, "peach_soda");
+        assert_eq!(Theme::by_id("lavender_cloud").id, "glacier_azure");
         assert_eq!(Theme::by_id("quiet_paper").id, "glacier_azure");
         assert_eq!(Theme::by_id("oat_latte").id, "sunlit_apricot");
-        assert_eq!(Theme::by_id("camellia").id, "sakura_bloom");
-        assert_eq!(Theme::by_id("midnight_blue").id, "nordic_mist_slate");
-        assert_eq!(Theme::by_id("mist_pine").id, "nordic_mist_slate");
+
+        // Retired dark themes migrate to the single dark theme.
+        assert_eq!(Theme::by_id("nordic_mist_slate").id, "tianqing_dark");
+        assert_eq!(Theme::by_id("midnight_indigo").id, "tianqing_dark");
+        assert_eq!(Theme::by_id("obsidian_amber").id, "tianqing_dark");
+        assert_eq!(Theme::by_id("velvet_plum").id, "tianqing_dark");
+        assert_eq!(Theme::by_id("amoled_teal").id, "tianqing_dark");
+        assert_eq!(Theme::by_id("deep_space").id, "tianqing_dark");
+        assert_eq!(Theme::by_id("midnight_blue").id, "tianqing_dark");
+        assert_eq!(Theme::by_id("mist_pine").id, "tianqing_dark");
         assert_eq!(Theme::by_id("unknown_id").id, "tianqing");
     }
 

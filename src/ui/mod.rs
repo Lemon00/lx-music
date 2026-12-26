@@ -849,6 +849,62 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
             toast.set_max_width_chars(if mini { 20 } else { 48 });
         }
     });
+    let ambient_canvas = gtk::DrawingArea::new();
+    ambient_canvas.set_hexpand(true);
+    ambient_canvas.set_vexpand(true);
+    theme::register_ambient_surface(&ambient_canvas);
+    {
+        let state_amb = state.clone();
+        ambient_canvas.set_draw_func(move |_, cr, w, h| {
+            let (wf, hf) = (w as f64, h as f64);
+            let active = theme::active_theme();
+            let base = theme::active_canvas_rgb();
+            cr.set_source_rgb(base.0, base.1, base.2);
+            let _ = cr.paint();
+            if state_amb.policy().lightweight {
+                return;
+            }
+            let extracted = theme::current_ambient_colors();
+            let (c1, c2, alpha) = match extracted {
+                Some((a, b)) => (a, b, if active.is_dark { 0.17 } else { 0.10 }),
+                None => {
+                    let p = (
+                        active.primary.0 as f64 / 255.0,
+                        active.primary.1 as f64 / 255.0,
+                        active.primary.2 as f64 / 255.0,
+                    );
+                    (p, p, if active.is_dark { 0.09 } else { 0.055 })
+                }
+            };
+            let r1 = wf.max(hf) * 0.62;
+            let g1 = gtk::cairo::RadialGradient::new(
+                wf * 0.14,
+                hf * 0.12,
+                0.0,
+                wf * 0.14,
+                hf * 0.12,
+                r1,
+            );
+            g1.add_color_stop_rgba(0.0, c1.0, c1.1, c1.2, alpha);
+            g1.add_color_stop_rgba(1.0, c1.0, c1.1, c1.2, 0.0);
+            let _ = cr.set_source(&g1);
+            let _ = cr.paint();
+
+            let r2 = wf.max(hf) * 0.58;
+            let g2 = gtk::cairo::RadialGradient::new(
+                wf * 0.88,
+                hf * 0.86,
+                0.0,
+                wf * 0.88,
+                hf * 0.86,
+                r2,
+            );
+            g2.add_color_stop_rgba(0.0, c2.0, c2.1, c2.2, alpha * 0.88);
+            g2.add_color_stop_rgba(1.0, c2.0, c2.1, c2.2, 0.0);
+            let _ = cr.set_source(&g2);
+            let _ = cr.paint();
+        });
+    }
     let overlay = gtk::Overlay::new();
     let shell_window = window.downgrade();
     let shell_sidebar = sidebar.downgrade();
@@ -857,7 +913,9 @@ pub fn build(app: &Application, state: Arc<AppState>) -> ApplicationWindow {
             set_compact_navigation(&window, &sidebar, compact);
         }
     });
-    overlay.set_child(Some(&shell));
+    overlay.set_child(Some(&ambient_canvas));
+    overlay.add_overlay(&shell);
+    overlay.set_measure_overlay(&shell, true);
     overlay.add_overlay(&toast);
 
     let lyric_win: Rc<RefCell<Option<Window>>> = Rc::new(RefCell::new(None));

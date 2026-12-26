@@ -418,18 +418,20 @@ pub(in crate::ui) fn column_label(width: i32, class: &str) -> (GtkBox, Label) {
     (cell, label)
 }
 
-/// Green playing dot in the # column (docs/ui-preview.html).
+/// Crisp 3-bar equalizer indicator in the # column for the active track.
 pub(in crate::ui) fn eq_indicator(margin_start: i32) -> GtkBox {
-    let eq = GtkBox::new(Orientation::Horizontal, 0);
+    let eq = GtkBox::new(Orientation::Horizontal, 2);
     eq.set_valign(Align::Center);
     eq.set_halign(Align::Start);
     eq.set_margin_start(margin_start);
     eq.set_visible(false);
-    let dot = GtkBox::new(Orientation::Vertical, 0);
-    dot.add_css_class("lx-playing-dot");
-    dot.set_size_request(10, 10);
-    dot.set_valign(Align::Center);
-    eq.append(&dot);
+    for height in [7, 13, 9] {
+        let bar = GtkBox::new(Orientation::Vertical, 0);
+        bar.add_css_class("lx-eq-bar");
+        bar.set_size_request(3, height);
+        bar.set_valign(Align::End);
+        eq.append(&bar);
+    }
     eq
 }
 

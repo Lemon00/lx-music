@@ -20,7 +20,7 @@ impl PlaylistFeature {
     pub fn new(state: &Arc<AppState>) -> Self {
         let item: Rc<RefCell<Option<OnlineSongList>>> = Rc::new(RefCell::new(None));
         let art = gtk::DrawingArea::new();
-        art.set_content_height(218);
+        art.set_content_height(176);
         art.set_hexpand(true);
         let drawn_item = item.clone();
         art.set_draw_func(move |_, cr, w, h| {
@@ -28,28 +28,57 @@ impl PlaylistFeature {
                 .borrow()
                 .as_ref()
                 .map_or(0, |item| seed_of(&item.name));
+            let theme = crate::ui::theme::active_theme();
+            let (pr, pg, pb) = (
+                theme.primary.0 as f64 / 255.0,
+                theme.primary.1 as f64 / 255.0,
+                theme.primary.2 as f64 / 255.0,
+            );
             let (w, h) = (w as f64, h as f64);
             rounded_rect(cr, w, h, 14.0);
             cr.clip();
             let sky = gtk::cairo::LinearGradient::new(0.0, 0.0, w, h);
-            sky.add_color_stop_rgb(0.0, 0.055, 0.145, 0.142);
-            sky.add_color_stop_rgb(1.0, 0.22, 0.43, 0.42);
+            if theme.is_dark {
+                sky.add_color_stop_rgb(0.0, pr * 0.24, pg * 0.24, pb * 0.26);
+                sky.add_color_stop_rgb(0.6, pr * 0.36, pg * 0.36, pb * 0.38);
+                sky.add_color_stop_rgb(1.0, pr * 0.18, pg * 0.20, pb * 0.24);
+            } else {
+                sky.add_color_stop_rgb(0.0, 0.84 + pr * 0.12, 0.90 + pg * 0.08, 0.89 + pb * 0.08);
+                sky.add_color_stop_rgb(0.55, 0.78 + pr * 0.15, 0.86 + pg * 0.10, 0.85 + pb * 0.10);
+                sky.add_color_stop_rgb(1.0, 0.70 + pr * 0.22, 0.80 + pg * 0.14, 0.79 + pb * 0.14);
+            }
             let _ = cr.set_source(&sky);
             let _ = cr.paint();
-            cr.set_source_rgba(0.612, 0.812, 0.800, 0.26);
-            cr.arc(w * 0.79, h * 0.3, h * 0.115, 0.0, std::f64::consts::TAU);
+
+            // Soft Android 17 Expressive translucent orbs on the right side.
+            let orb_alpha = if theme.is_dark { 0.20 } else { 0.22 };
+            cr.set_source_rgba(pr, pg, pb, orb_alpha);
+            cr.arc(w * 0.82, h * 0.28, h * 0.34, 0.0, std::f64::consts::TAU);
             let _ = cr.fill();
-            for layer in 0..5 {
-                let phase = f64::from(seed % 73) * 0.1 + f64::from(layer) * 1.8;
+            cr.set_source_rgba(1.0, 1.0, 1.0, if theme.is_dark { 0.07 } else { 0.36 });
+            cr.arc(w * 0.72, h * 0.72, h * 0.26, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+            cr.set_source_rgba(pr, pg, pb, if theme.is_dark { 0.14 } else { 0.13 });
+            cr.arc(w * 0.90, h * 0.78, h * 0.20, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+
+            // Gentle layered tonal hills for depth without harsh contrast.
+            for layer in 0..3 {
+                let phase = f64::from(seed % 73) * 0.1 + f64::from(layer) * 1.9;
                 cr.move_to(0.0, h);
                 for step in 0..=96 {
                     let x = f64::from(step) / 96.0;
-                    let ridge = (x * 10.0 + phase).sin() * 0.065 + (x * 29.0 + phase).sin() * 0.024;
-                    cr.line_to(x * w, h * (0.65 + f64::from(layer) * 0.065 + ridge));
+                    let ridge = (x * 7.5 + phase).sin() * 0.055 + (x * 19.0 + phase).sin() * 0.018;
+                    cr.line_to(x * w, h * (0.72 + f64::from(layer) * 0.08 + ridge));
                 }
                 cr.line_to(w, h);
                 cr.close_path();
-                cr.set_source_rgba(0.035, 0.105, 0.102, 0.22 + f64::from(layer) * 0.10);
+                cr.set_source_rgba(
+                    pr,
+                    pg,
+                    pb,
+                    (if theme.is_dark { 0.14 } else { 0.08 }) + f64::from(layer) * 0.04,
+                );
                 let _ = cr.fill();
             }
         });

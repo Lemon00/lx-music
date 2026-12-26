@@ -64,17 +64,84 @@ pub(in crate::ui) fn build_header(
     } else {
         "轻量"
     });
-    lightweight_btn.add_css_class("lx-header-pill");
+    lightweight_btn.add_css_class("lx-more-menu-item");
     lightweight_btn.add_css_class("lx-lightweight-toggle");
+    lightweight_btn.set_halign(Align::Fill);
+    if let Some(label) = lightweight_btn.child().and_downcast::<Label>() {
+        label.set_xalign(0.0);
+    }
     if state.policy().lightweight {
         lightweight_btn.add_css_class("active");
     }
     lightweight_btn.set_tooltip_text(Some(
         "轻量模式：减少动效、频谱与背景绘制，保留页面布局和播放操作",
     ));
+
+    let more_menu = MenuButton::new();
+    more_menu.set_icon_name("open-menu-symbolic");
+    more_menu.add_css_class("lx-icon-btn");
+    more_menu.set_tooltip_text(Some("更多功能与本地导入"));
+    let menu_box = GtkBox::new(Orientation::Vertical, 2);
+    menu_box.set_size_request(192, -1);
+    menu_box.set_margin_top(6);
+    menu_box.set_margin_bottom(6);
+    menu_box.set_margin_start(6);
+    menu_box.set_margin_end(6);
+    let menu_pop = Popover::new();
+    menu_pop.add_css_class("lx-more-menu-pop");
+    menu_pop.set_has_arrow(false);
+    menu_pop.set_child(Some(&menu_box));
+    more_menu.set_popover(Some(&menu_pop));
+
+    let tools_btn = Button::with_label("命令面板  ·  Ctrl+K");
+    tools_btn.add_css_class("lx-tools-button");
+    tools_btn.add_css_class("lx-more-menu-item");
+    tools_btn.set_halign(Align::Fill);
+    if let Some(label) = tools_btn.child().and_downcast::<Label>() {
+        label.set_xalign(0.0);
+    }
+    tools_btn.set_tooltip_text(Some("命令面板、最近播放、音源状态与文件巡检 · Ctrl+K"));
+    {
+        let state_tools = state.clone();
+        let window_tools = window.downgrade();
+        let pop = menu_pop.clone();
+        tools_btn.connect_clicked(move |_| {
+            pop.popdown();
+            if let Some(window) = window_tools.upgrade() {
+                crate::ui::tools::show(
+                    &window,
+                    &state_tools,
+                    crate::application::commands::ToolRequest::Palette(String::new()),
+                );
+            }
+        });
+    }
+
+    let refresh = Button::with_label("刷新当前页面");
+    refresh.add_css_class("lx-more-menu-item");
+    refresh.set_halign(Align::Fill);
+    if let Some(label) = refresh.child().and_downcast::<Label>() {
+        label.set_xalign(0.0);
+    }
     {
         let state = state.clone();
+        let pop = menu_pop.clone();
+        refresh.connect_clicked(move |_| {
+            pop.popdown();
+            if *state.navigation.page.lock() == Page::Search {
+                state.request_search();
+            } else {
+                state.source_epoch.fetch_add(1, Ordering::Relaxed);
+                state.bump_settings_ui();
+            }
+        });
+    }
+
+    {
+        let state = state.clone();
+        let pop = menu_pop.clone();
         lightweight_btn.connect_clicked(move |_| {
+            pop.popdown();
             use crate::core::settings::LightweightMode;
             let enabled = state.update_settings(|s| {
                 s.lightweight_mode = match s.lightweight_mode {
@@ -93,41 +160,24 @@ pub(in crate::ui) fn build_header(
         });
     }
 
-    let refresh = Button::from_icon_name("view-refresh-symbolic");
-    refresh.add_css_class("lx-icon-btn");
-    refresh.set_tooltip_text(Some("刷新当前页面"));
-    {
-        let state = state.clone();
-        refresh.connect_clicked(move |_| {
-            if *state.navigation.page.lock() == Page::Search {
-                state.request_search();
-            } else {
-                state.source_epoch.fetch_add(1, Ordering::Relaxed);
-                state.bump_settings_ui();
-            }
-        });
-    }
-
-    let account = MenuButton::new();
-    account.set_icon_name("avatar-default-symbolic");
-    account.add_css_class("lx-icon-btn");
-    account.set_tooltip_text(Some("本地导入与关于"));
-    let menu_box = GtkBox::new(Orientation::Vertical, 2);
-    menu_box.set_margin_top(8);
-    menu_box.set_margin_bottom(8);
-    menu_box.set_margin_start(8);
-    menu_box.set_margin_end(8);
     let import_files = Button::with_label("导入本地音乐");
     let import_dir = Button::with_label("导入本地文件夹");
     let about = Button::with_label("关于 LX Music");
     for b in [&import_files, &import_dir, &about] {
-        b.add_css_class("lx-secondary");
+        b.add_css_class("lx-more-menu-item");
         b.set_halign(Align::Fill);
-        menu_box.append(b);
+        if let Some(label) = b.child().and_downcast::<Label>() {
+            label.set_xalign(0.0);
+        }
     }
-    let menu_pop = Popover::new();
-    menu_pop.set_child(Some(&menu_box));
-    account.set_popover(Some(&menu_pop));
+    menu_box.append(&tools_btn);
+    menu_box.append(&refresh);
+    menu_box.append(&lightweight_btn);
+    menu_box.append(&gtk::Separator::new(Orientation::Horizontal));
+    menu_box.append(&import_files);
+    menu_box.append(&import_dir);
+    menu_box.append(&gtk::Separator::new(Orientation::Horizontal));
+    menu_box.append(&about);
     {
         let state = state.clone();
         let win = window.clone();
@@ -157,12 +207,20 @@ pub(in crate::ui) fn build_header(
     }
 
     let dark_now = is_dark_setting(&state.settings.read());
-    let theme_btn = Button::with_label(if dark_now { "浅色" } else { "深色" });
-    theme_btn.add_css_class("lx-header-pill");
+    let theme_btn = Button::from_icon_name(if dark_now {
+        "weather-clear-symbolic"
+    } else {
+        "weather-clear-night-symbolic"
+    });
+    theme_btn.add_css_class("lx-icon-btn");
     if dark_now {
         theme_btn.add_css_class("active");
     }
-    theme_btn.set_tooltip_text(Some("切换深色 / 浅色皮肤"));
+    theme_btn.set_tooltip_text(Some(if dark_now {
+        "切换浅色主题"
+    } else {
+        "切换深色主题"
+    }));
     {
         let state = state.clone();
         theme_btn.connect_clicked(move |btn| {
@@ -177,7 +235,16 @@ pub(in crate::ui) fn build_header(
                 };
                 to_dark
             });
-            btn.set_label(if next_dark { "浅色" } else { "深色" });
+            btn.set_icon_name(if next_dark {
+                "weather-clear-symbolic"
+            } else {
+                "weather-clear-night-symbolic"
+            });
+            btn.set_tooltip_text(Some(if next_dark {
+                "切换浅色主题"
+            } else {
+                "切换深色主题"
+            }));
             if next_dark {
                 btn.add_css_class("active");
             } else {
@@ -189,29 +256,10 @@ pub(in crate::ui) fn build_header(
     }
 
     let mini_btn = Button::with_label("迷你");
-    let tools_btn = Button::with_label("工具");
-    tools_btn.add_css_class("lx-tools-button");
-    tools_btn.add_css_class("lx-header-pill");
-    tools_btn.set_tooltip_text(Some("命令面板、最近播放、音源状态与文件巡检 · Ctrl+K"));
-    let state_tools = state.clone();
-    let window_tools = window.downgrade();
-    tools_btn.connect_clicked(move |_| {
-        if let Some(window) = window_tools.upgrade() {
-            crate::ui::tools::show(
-                &window,
-                &state_tools,
-                crate::application::commands::ToolRequest::Palette(String::new()),
-            );
-        }
-    });
     mini_btn.add_css_class("lx-header-pill");
     mini_btn.add_css_class("lx-mini-toggle");
     mini_btn.set_widget_name("mini-toggle");
     mini_btn.set_tooltip_text(Some("切换迷你播放器模式"));
-
-    let sep = GtkBox::new(Orientation::Vertical, 0);
-    sep.add_css_class("lx-header-sep");
-    sep.set_valign(Align::Center);
 
     let min_btn = Button::from_icon_name("window-minimize-symbolic");
     min_btn.add_css_class("lx-win-btn");
@@ -248,12 +296,8 @@ pub(in crate::ui) fn build_header(
     }
 
     right.append(&theme_btn);
+    right.append(&more_menu);
     right.append(&mini_btn);
-    right.append(&lightweight_btn);
-    right.append(&refresh);
-    right.append(&account);
-    right.append(&tools_btn);
-    right.append(&sep);
     right.append(&min_btn);
     right.append(&max_btn);
     right.append(&close_btn);
@@ -262,10 +306,7 @@ pub(in crate::ui) fn build_header(
     // remain owned by the header; this observer must not keep the window alive.
     let full_only = [
         theme_btn.upcast::<gtk::Widget>(),
-        refresh.upcast(),
-        account.upcast(),
-        tools_btn.upcast(),
-        sep.upcast(),
+        more_menu.upcast(),
         max_btn.upcast(),
     ]
     .map(|widget| widget.downgrade());
@@ -289,13 +330,12 @@ pub(in crate::ui) fn build_header(
             title.set_visible(!compact);
         }
     });
-    let center = GtkBox::new(Orientation::Horizontal, 12);
-    center.append(&left);
-    center.append(search);
-    let spacer = GtkBox::new(Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-    center.append(&spacer);
-    center.append(&right);
+    search.set_halign(Align::Center);
+    search.set_valign(Align::Center);
+    let center = gtk::CenterBox::new();
+    center.set_start_widget(Some(&left));
+    center.set_center_widget(Some(search));
+    center.set_end_widget(Some(&right));
     center.set_hexpand(true);
     center.set_vexpand(true);
     center.set_valign(Align::Fill);

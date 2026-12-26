@@ -375,8 +375,37 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     themes.set_row_spacing(8);
     let current_theme = state.settings.read().theme_id.clone();
     for t in theme::Theme::all() {
-        let btn = Button::with_label(t.name);
+        let btn = Button::new();
         btn.add_css_class("lx-setting-theme");
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.set_valign(Align::Center);
+        row.set_halign(Align::Center);
+        let swatch = gtk::DrawingArea::new();
+        swatch.set_content_width(12);
+        swatch.set_content_height(12);
+        swatch.set_valign(Align::Center);
+        let (pr, pg, pb) = (
+            t.primary.0 as f64 / 255.0,
+            t.primary.1 as f64 / 255.0,
+            t.primary.2 as f64 / 255.0,
+        );
+        swatch.set_draw_func(move |_, cr, w, h| {
+            let r = (w.min(h) as f64) / 2.0;
+            cr.arc(
+                w as f64 / 2.0,
+                h as f64 / 2.0,
+                r,
+                0.0,
+                std::f64::consts::TAU,
+            );
+            cr.set_source_rgb(pr, pg, pb);
+            let _ = cr.fill();
+        });
+        let label = Label::new(Some(t.name));
+        label.set_ellipsize(EllipsizeMode::End);
+        row.append(&swatch);
+        row.append(&label);
+        btn.set_child(Some(&row));
         if current_theme != "auto" && theme::Theme::by_id(&current_theme).id == t.id {
             btn.add_css_class("active");
         }

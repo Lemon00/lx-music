@@ -297,11 +297,216 @@ pub(in crate::ui) fn volume_icon_name(muted: bool, volume: f32) -> &'static str 
     }
 }
 
+/// Android 17 / Material 3 Expressive wavy progress scrubber drawn cleanly in Cairo.
+#[derive(Clone)]
+struct WavyScrubber {
+    area: gtk::DrawingArea,
+    value: Rc<Cell<f64>>,
+    phase: Rc<Cell<f64>>,
+    playing: Rc<Cell<bool>>,
+    lightweight: Rc<Cell<bool>>,
+    sensitive: Rc<Cell<bool>>,
+}
+
+impl WavyScrubber {
+    fn new(on_seek: impl Fn(f64) + 'static) -> Self {
+        let area = gtk::DrawingArea::new();
+        area.set_content_height(18);
+        area.set_size_request(120, 18);
+        area.set_hexpand(true);
+        area.set_valign(Align::Center);
+        area.add_css_class("lx-dock-progress");
+
+        let value = Rc::new(Cell::new(0.0_f64));
+        let phase = Rc::new(Cell::new(0.0_f64));
+        let playing = Rc::new(Cell::new(false));
+        let lightweight = Rc::new(Cell::new(false));
+        let sensitive = Rc::new(Cell::new(true));
+        let dragging = Rc::new(Cell::new(false));
+
+        {
+            let value = value.clone();
+            let phase = phase.clone();
+            let playing = playing.clone();
+            let lightweight = lightweight.clone();
+            let sensitive = sensitive.clone();
+            let dragging = dragging.clone();
+            area.set_draw_func(move |_, cr, w, h| {
+                let (wf, hf) = (w as f64, h as f64);
+                let pad = 7.0;
+                let cy = hf / 2.0;
+                let usable = (wf - 2.0 * pad).max(1.0);
+                let val = value.get().clamp(0.0, 1.0);
+                let split = pad + usable * val;
+                let (accent, track) = crate::ui::theme::active_palette_rgb();
+                let alpha = if sensitive.get() { 1.0 } else { 0.45 };
+
+                // Unplayed straight track segment.
+                let track_start = (split + 5.0).min(wf - pad);
+                if wf - pad - track_start > 1.0 {
+                    cr.set_line_width(3.0);
+                    cr.set_line_cap(gtk::cairo::LineCap::Round);
+                    cr.set_source_rgba(track.0, track.1, track.2, alpha);
+                    cr.move_to(track_start, cy);
+                    cr.line_to(wf - pad, cy);
+                    let _ = cr.stroke();
+                }
+
+                // Played segment: subtle Salt-inspired sine wave when playing, sleek bar when paused/lightweight.
+                let played_len = (split - pad).max(0.0);
+                if played_len > 1.0 {
+                    let wave = playing.get() && !lightweight.get() && sensitive.get();
+                    cr.set_line_width(2.6);
+                    cr.set_line_cap(gtk::cairo::LineCap::Round);
+                    cr.set_line_join(gtk::cairo::LineJoin::Round);
+                    cr.set_source_rgba(accent.0, accent.1, accent.2, alpha);
+                    if wave {
+                        let ph = phase.get();
+                        let amp = 2.0;
+                        let freq = 0.25;
+                        let step = 2.0;
+                        let mut x = pad;
+                        cr.move_to(x, cy);
+                        while x < split {
+                            let d_left = ((x - pad) / 9.0).clamp(0.0, 1.0);
+                            let d_right = ((split - x) / 9.0).clamp(0.0, 1.0);
+                            let env = d_left.min(d_right);
+                            let env = env * env * (3.0 - 2.0 * env);
+                            let y = cy + ((x - pad) * freq - ph).sin() * amp * env;
+                            cr.line_to(x, y);
+                            x += step;
+                        }
+                        cr.line_to(split, cy);
+                    } else {
+                        cr.move_to(pad, cy);
+                        cr.line_to(split, cy);
+                    }
+                    let _ = cr.stroke();
+                }
+
+                // Crisp circular desktop thumb.
+                let tr = if dragging.get() { 5.5 } else { 4.5 };
+                cr.arc(split, cy, tr, 0.0, std::f64::consts::TAU);
+                cr.set_source_rgba(accent.0, accent.1, accent.2, alpha);
+                let _ = cr.fill();
+            });
+        }
+
+        let ratio_at = |widget: &gtk::DrawingArea, x: f64| {
+            let pad = 7.0;
+            let usable = (widget.width() as f64 - 2.0 * pad).max(1.0);
+            ((x - pad) / usable).clamp(0.0, 1.0)
+        };
+
+        let on_seek = Rc::new(on_seek);
+        {
+            let click = gtk::GestureClick::new();
+            click.set_button(1);
+            let area_c = area.downgrade();
+            let value_c = value.clone();
+            let sensitive_c = sensitive.clone();
+            let on_seek_c = on_seek.clone();
+            click.connect_pressed(move |_, _, x, _| {
+                if !sensitive_c.get() {
+                    return;
+                }
+                if let Some(a) = area_c.upgrade() {
+                    let r = ratio_at(&a, x);
+                    value_c.set(r);
+                    a.queue_draw();
+                    on_seek_c(r);
+                }
+            });
+            area.add_controller(click);
+        }
+        {
+            let drag = gtk::GestureDrag::new();
+            drag.set_button(1);
+            let start_x = Rc::new(Cell::new(0.0));
+            let area_b = area.downgrade();
+            let start_b = start_x.clone();
+            let dragging_b = dragging.clone();
+            let sensitive_b = sensitive.clone();
+            drag.connect_drag_begin(move |_, x, _| {
+                if !sensitive_b.get() {
+                    return;
+                }
+                start_b.set(x);
+                dragging_b.set(true);
+                if let Some(a) = area_b.upgrade() {
+                    a.queue_draw();
+                }
+            });
+            let area_u = area.downgrade();
+            let start_u = start_x;
+            let value_u = value.clone();
+            let sensitive_u = sensitive.clone();
+            let on_seek_u = on_seek;
+            drag.connect_drag_update(move |_, dx, _| {
+                if !sensitive_u.get() {
+                    return;
+                }
+                if let Some(a) = area_u.upgrade() {
+                    let r = ratio_at(&a, start_u.get() + dx);
+                    value_u.set(r);
+                    a.queue_draw();
+                    on_seek_u(r);
+                }
+            });
+            let area_e = area.downgrade();
+            let dragging_e = dragging.clone();
+            drag.connect_drag_end(move |_, _, _| {
+                dragging_e.set(false);
+                if let Some(a) = area_e.upgrade() {
+                    a.queue_draw();
+                }
+            });
+            area.add_controller(drag);
+        }
+
+        Self {
+            area,
+            value,
+            phase,
+            playing,
+            lightweight,
+            sensitive,
+        }
+    }
+
+    fn widget(&self) -> &gtk::DrawingArea {
+        &self.area
+    }
+
+    fn set_value(&self, v: f64) {
+        self.value.set(v.clamp(0.0, 1.0));
+        self.area.queue_draw();
+    }
+
+    fn set_sensitive(&self, sensitive: bool) {
+        self.sensitive.set(sensitive);
+        self.area.set_sensitive(sensitive);
+        self.area.queue_draw();
+    }
+
+    fn set_state(&self, playing: bool, lightweight: bool, advance_phase: bool) {
+        let was_playing = self.playing.replace(playing);
+        let was_lw = self.lightweight.replace(lightweight);
+        if playing && !lightweight && advance_phase {
+            let next = (self.phase.get() + 0.42) % (std::f64::consts::TAU * 100.0);
+            self.phase.set(next);
+            self.area.queue_draw();
+        } else if was_playing != playing || was_lw != lightweight {
+            self.area.queue_draw();
+        }
+    }
+}
+
 pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     let ui_generation = UI_GENERATION.load(Ordering::Relaxed);
     let outer = GtkBox::new(Orientation::Vertical, 0);
     outer.add_css_class("lx-dock");
-    outer.set_size_request(-1, 82);
+    outer.set_size_request(-1, 70);
     outer.set_valign(Align::End);
     outer.set_halign(Align::Fill);
     // The dock must never claim vertical slack: the page stack above owns it.
@@ -312,23 +517,16 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
     time_pos.set_width_chars(5);
     time_pos.set_xalign(0.0);
 
-    let progress = Scale::with_range(Orientation::Horizontal, 0.0, 1.0, 0.001);
-    progress.set_draw_value(false);
-    progress.set_hexpand(true);
-    progress.set_valign(Align::Center);
-    progress.set_size_request(120, 20);
-    progress.add_css_class("lx-dock-progress");
     let seeking = Rc::new(RefCell::new(false));
     let state_seek = state.clone();
     let seeking_c = seeking.clone();
     let seek_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     let seek_generation = Arc::new(AtomicU64::new(0));
-    progress.connect_change_value(move |scale, _scroll, value| {
+    let progress = WavyScrubber::new(move |value| {
         if !value.is_finite() {
-            return glib::Propagation::Stop;
+            return;
         }
         *seeking_c.borrow_mut() = true;
-        scale.set_value(value.clamp(0.0, 1.0));
         if let Some(timer) = seek_timer.borrow_mut().take() {
             timer.remove();
         }
@@ -364,7 +562,6 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
                 });
             });
         *seek_timer.borrow_mut() = Some(timer);
-        glib::Propagation::Stop
     });
 
     let time_dur = Label::new(Some("00:00"));
@@ -372,7 +569,7 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
     time_dur.set_width_chars(5);
     time_dur.set_xalign(0.0);
 
-    let cover = CoverView::new(48, 10);
+    let cover = CoverView::new(46, 8);
 
     // Title/status stay clean on the left; scrubber spans the full top edge.
     let info = GtkBox::new(Orientation::Vertical, 2);
@@ -752,7 +949,7 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
     scrub.set_margin_end(0);
     scrub.set_margin_top(4);
     scrub.append(&time_pos);
-    scrub.append(&progress);
+    scrub.append(progress.widget());
     scrub.append(&time_dur);
 
     // Tier 2: 3-zone CenterBox (track+heart | centered transport | 4 compact actions).
@@ -788,7 +985,11 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
         });
         cover.widget().add_controller(click);
     }
-    now.append(cover.widget());
+    let cover_wrap = GtkBox::new(Orientation::Vertical, 0);
+    cover_wrap.add_css_class("lx-dock-cover-wrap");
+    cover_wrap.set_valign(Align::Center);
+    cover_wrap.append(cover.widget());
+    now.append(&cover_wrap);
     now.append(&info);
     now.append(&add);
     center_row.set_start_widget(Some(&now));
@@ -895,7 +1096,13 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
                 if cover_gen_ui.load(Ordering::Relaxed) != gen {
                     return;
                 }
-                cover_c.set_pixbuf(bytes.as_deref().and_then(decode_cover_pixbuf));
+                let pixbuf = bytes.as_deref().and_then(decode_cover_pixbuf);
+                crate::ui::theme::set_ambient_colors(
+                    pixbuf
+                        .as_ref()
+                        .map(crate::ui::theme::extract_ambient_from_pixbuf),
+                );
+                cover_c.set_pixbuf(pixbuf);
             }) as Rc<dyn Fn(u64, Option<Vec<u8>>)>);
         });
     }
@@ -927,6 +1134,11 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
             let mut title = String::new();
             let mut subtitle = String::from("空闲");
             progress_meta_c.set_sensitive(!snap.is_live);
+            progress_meta_c.set_state(
+                playing && !snap.is_live,
+                state_tick.policy().lightweight,
+                false,
+            );
             scrub.set_visible(!snap.is_live);
             live_state.set_visible(snap.is_live);
             if snap.is_live {
@@ -1068,6 +1280,7 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
             } else if last_music_id.borrow().is_some() {
                 cover_gen.fetch_add(1, Ordering::Relaxed);
                 cover_c.set_pixbuf(None);
+                crate::ui::theme::set_ambient_colors(None);
                 *last_music_id.borrow_mut() = None;
                 *cached_queue_len.borrow_mut() = 1;
             }
@@ -1153,6 +1366,11 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
             }
             let dur_ms = state_tick.player.duration_ms();
             let progress = state_tick.player.progress();
+            progress_c.set_state(
+                state_tick.player.is_playing(),
+                state_tick.policy().lightweight,
+                true,
+            );
             if !*seeking_tick.borrow() {
                 let milli = (progress * 1000.0).round() as i32;
                 if *last_progress_milli.borrow() != milli {

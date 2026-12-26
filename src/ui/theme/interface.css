@@ -1,133 +1,567 @@
-/* Ru-ware celadon ("天青色") surfaces. Shared by native pages, dialogs and menus. */
-.lx-root, .lx-body, .lx-main { background: @CANVAS@; }
+/* Salt Player ambient glow + Apple Music / Spotify crisp compact desktop geometry (8-12px corners). */
+.lx-root, .lx-body { background: transparent; }
 .lx-root { font-size: 12px; }
-.lx-header { background: @CARD@; border-bottom: 1px solid @BORDER@; min-height: 60px; padding: 0 10px 0 0; }
-.lx-brand { background: @SURFACESOFT@; padding-left: 10px; border-right: 1px solid @BORDER@; }
+window { background: @CANVAS@; }
+
+.lx-header {
+  background: transparent;
+  border: none;
+  border-bottom: none;
+  min-height: 50px;
+  padding: 0 10px 0 0;
+}
+.lx-brand {
+  background: transparent;
+  padding-left: 12px;
+  border-right: none;
+}
 window.lx-mini .lx-brand { background: transparent; border-right: none; }
-.lx-app-title { font-size: 17px; font-weight: 700; }
-.lx-sidebar { min-width: 0; padding: 13px 10px 14px; background: @SURFACESOFT@; border-right: 1px solid @BORDER@; }
-.lx-nav button { min-height: 38px; border-radius: 10px; font-size: 12px; }
-.lx-sidebar-group-title { font-size: 11px; padding: 18px 10px 5px; }
-window.lx-compact .lx-sidebar { padding: 13px 6px 14px; }
-window.lx-compact .lx-nav button { min-width: 34px; margin: 3px 0; }
-window.lx-compact button.lx-sidebar-library { padding: 9px 6px; margin: 12px 0 0; }
-.lx-search-capsule { border-radius: 10px; min-width: 260px; min-height: 34px; background: @SEARCHBG@; }
+.lx-brand-mark {
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, @P@, @ACCENTINK@);
+  color: @ONACCENT@;
+  font-size: 13px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+}
+.lx-app-title { font-size: 14.5px; font-weight: 700; letter-spacing: -0.2px; }
+
+.lx-sidebar {
+  min-width: 0;
+  padding: 8px 10px 10px;
+  background: transparent;
+  border-right: none;
+}
+.lx-nav button {
+  min-height: 36px;
+  border-radius: 8px;
+  padding: 0 4px;
+  margin: 1px 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: @NAVFG@;
+}
+.lx-nav button:hover {
+  background: @INSET@;
+  color: @FONT@;
+}
+.lx-nav button.active {
+  background: @SOFT@;
+  color: @ACCENTINK@;
+  font-weight: 650;
+  box-shadow: inset 3px 0 0 @P@;
+}
+.lx-nav button.active .lx-nav-icon {
+  color: @ACCENTINK@;
+}
+.lx-sidebar-group-title { font-size: 10px; padding: 12px 10px 4px; color: @NAVHEADING@; }
+button.lx-sidebar-library {
+  background: @MAINBG@;
+  border: 1px solid @BORDER@;
+  border-radius: 10px;
+  padding: 8px 10px;
+  margin: 8px 0 0;
+}
+button.lx-sidebar-library:hover {
+  background: @INSET@;
+  border-color: @SOFTBORDER@;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+window.lx-compact .lx-sidebar { padding: 8px 6px 10px; }
+window.lx-compact .lx-nav button { min-width: 34px; margin: 2px 0; padding: 0; }
+window.lx-compact button.lx-sidebar-library { padding: 8px 6px; margin: 8px 0 0; border-radius: 8px; }
+
+.lx-main {
+  background: @MAINBG@;
+  border: none;
+  border-top: 1px solid @BORDER@;
+  border-left: 1px solid @BORDER@;
+  border-radius: 12px 0 0 12px;
+}
+window.lx-compact .lx-main { border-radius: 10px 0 0 10px; }
+
+.lx-search-capsule {
+  border-radius: 9px;
+  min-width: 340px;
+  min-height: 34px;
+  background: @SEARCHBG@;
+  border: 1px solid @BORDER@;
+}
+.lx-search-capsule:focus-within {
+  background: @CARD@;
+  border-color: @P@;
+  box-shadow: 0 0 0 2px @SOFT@;
+}
 window.lx-compact .lx-search-capsule { min-width: 220px; }
-button.lx-header-pill { font-size: 11px; padding: 0 8px; }
-.lx-page { padding: 22px 26px 18px; }
-.lx-page-title { font-size: 28px; font-weight: 750; letter-spacing: -0.6px; }
-.lx-list-title { font-size: 24px; font-weight: 750; }
-.lx-section-title { font-size: 18px; font-weight: 700; }
+
+.lx-header button.lx-icon-btn,
+.lx-header menubutton.lx-icon-btn > button,
+button.lx-win-btn {
+  border-radius: 8px;
+  min-width: 32px;
+  min-height: 32px;
+  -gtk-icon-size: 16px;
+}
+button.lx-win-btn.lx-win-close:hover {
+  background: #e81123;
+  color: #ffffff;
+}
+button.lx-header-pill {
+  border-radius: 8px;
+  min-height: 28px;
+  font-size: 11px;
+  padding: 0 10px;
+}
+button.lx-header-pill.lx-mini-toggle {
+  background: @SURFACESOFT@;
+  color: @NAVFG@;
+}
+button.lx-header-pill.lx-mini-toggle:hover {
+  background: @SOFT@;
+  color: @ACCENTINK@;
+}
+button.lx-header-pill.lx-mini-toggle.active {
+  background: @P@;
+  color: @ONACCENT@;
+}
+
+.lx-more-menu-pop > contents {
+  border-radius: 12px;
+  border: 1px solid @BORDER@;
+  padding: 6px;
+}
+button.lx-more-menu-item {
+  border-radius: 7px;
+  min-height: 32px;
+  padding: 0 10px;
+  background: transparent;
+  border: none;
+  color: @FONT@;
+  font-size: 11.5px;
+  font-weight: 500;
+  box-shadow: none;
+}
+button.lx-more-menu-item:hover {
+  background: @INSET@;
+  color: @ACCENTINK@;
+}
+button.lx-more-menu-item.active {
+  background: @SOFT@;
+  color: @ACCENTINK@;
+  font-weight: 650;
+}
+
+.lx-page { padding: 18px 22px 14px; }
+.lx-page-title { font-size: 23px; font-weight: 700; letter-spacing: -0.4px; }
+.lx-list-title { font-size: 20px; font-weight: 700; letter-spacing: -0.3px; }
+.lx-section-title { font-size: 15px; font-weight: 650; }
 .lx-page-count { font-size: 11px; color: @MUTED@; }
-.lx-list-page { padding: 18px 10px 14px 18px; }
-.lx-playlist-card { background: @CARD@; border: 1px solid @BORDER@; border-radius: 10px; padding: 6px; }
-button.lx-playlist-item, button.lx-board-item { min-height: 33px; font-size: 11.5px; padding: 0 7px; }
-.lx-card-title { font-size: 10.5px; padding: 4px 6px; }
-paned.lx-library-split > separator { min-width: 8px; background: transparent; border: none; }
-paned.lx-library-split > separator:hover { background: @BORDER@; border-radius: 3px; }
-.lx-playlist-hero-art { min-width: 54px; min-height: 54px; border-radius: 10px; }
-.lx-music-list { background: @CARD@; border-radius: 10px; }
-.lx-music-table-head { padding: 0 8px; min-height: 34px; border-bottom: 1px solid @BORDER@; }
-.lx-row { border-radius: 5px; min-height: 52px; padding: 0 8px; margin: 0; }
-.lx-row:hover { background: @INSET@; }
+.lx-list-page { padding: 12px 10px 10px 12px; }
+
+.lx-playlist-card {
+  background: @SURFACESOFT@;
+  border: none;
+  border-radius: 12px;
+  padding: 6px;
+}
+button.lx-playlist-item, button.lx-board-item {
+  border-radius: 7px;
+  min-height: 33px;
+  font-size: 11.5px;
+  padding: 0 9px;
+}
+.lx-card-title { font-size: 10px; padding: 5px 8px; }
+paned.lx-library-split > separator {
+  min-width: 8px;
+  background: transparent;
+  border: none;
+}
+paned.lx-library-split > separator:hover {
+  background: @INSET@;
+  border-radius: 4px;
+}
+.lx-playlist-hero-art { min-width: 56px; min-height: 56px; border-radius: 12px; }
+
+.lx-table-surface {
+  background: transparent;
+  border: none;
+  border-radius: 10px;
+}
+.lx-music-list {
+  background: transparent;
+  border-radius: 10px;
+}
+.lx-music-table-head {
+  padding: 0 10px;
+  min-height: 30px;
+  border-bottom: 1px solid @BORDER@;
+  margin-bottom: 2px;
+}
+.lx-row {
+  border-radius: 8px;
+  min-height: 48px;
+  padding: 0 10px;
+  margin: 1px 0;
+  border-bottom: none;
+}
+.lx-row:hover { background: @SURFACESOFT@; }
 .lx-row.active { background: @SOFT@; box-shadow: inset 3px 0 0 @P@; }
-.lx-row-title { font-size: 12.5px; font-weight: 650; }
+.lx-row-title { font-size: 12.5px; font-weight: 550; }
+.lx-sq-badge {
+  border: 1px solid rgba(235, 90, 90, 0.25);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+.lx-hq-badge {
+  border: 1px solid @SOFTBORDER@;
+  border-radius: 4px;
+  padding: 1px 5px;
+}
 .lx-row-sub { font-size: 11px; }
 .lx-row-artist, .lx-row-album, .lx-row-dur { font-size: 11.5px; }
 .lx-row-index { min-width: 0; }
 .lx-action-capsule { background: transparent; box-shadow: none; border: none; opacity: 1; }
-.lx-action-capsule button { box-shadow: none; }
-button.lx-pill-primary, button.lx-pill-white, button.lx-pill-soft { border-radius: 8px; font-size: 11.5px; min-height: 30px; }
-button.lx-tab, menubutton.lx-tab > button { border-radius: 8px; background: @CARD@; color: @NAVFG@; }
-button.lx-tab:checked, button.lx-tab.active { background: @P@; color: @ONACCENT@; border-color: @P@; font-weight: 700; }
-button.lx-tab:checked:hover, button.lx-tab.active:hover { background: @ACCENTHOVER@; color: @ONACCENT@; border-color: @ACCENTHOVER@; }
-.lx-source-selector, .lx-board-sources { background: @CARD@; }
-.lx-source-selector button:checked, .lx-board-sources button:checked { background: @SOFT@; color: @ACCENTINK@; box-shadow: none; }
-.lx-card-tile { background: transparent; border: none; border-radius: 10px; padding: 0; }
-.lx-tile-footer { padding: 8px 0; }
-.lx-tile-title { font-size: 12.5px; font-weight: 650; }
-.lx-tile-sub { font-size: 11px; color: @MUTED@; }
-.lx-discovery-hero { border-radius: 14px; }
-.lx-hero-copy { padding: 26px; }
-.lx-hero-kicker { color: #d7ecea; font-size: 10px; font-weight: 700; }
-.lx-hero-title { color: #ffffff; font-size: 31px; font-weight: 700; }
-.lx-hero-sub { color: #e0eeec; font-size: 11px; }
-.lx-hero-copy button { background: #ffffff; color: #1d3b39; font-weight: 700; border-radius: 8px; border: none; min-height: 32px; padding: 0 12px; }
-.lx-hero-copy button:hover { background: #e6f3f2; }
-.lx-songlist-heading { margin-bottom: 5px; }
-.lx-detail-heading { padding: 12px 0; }
-.lx-dock { background: @CARD@; min-height: 84px; }
-.lx-dock-title { font-size: 12.5px; }
+.lx-action-capsule button { box-shadow: none; border-radius: 7px; }
+
+button.lx-pill-primary,
+button.lx-pill-white,
+button.lx-pill-soft,
+menubutton.lx-pill-primary > button,
+menubutton.lx-pill-white > button,
+menubutton.lx-pill-soft > button {
+  border-radius: 8px;
+  font-size: 11.5px;
+  min-height: 30px;
+  padding: 0 13px;
+}
+button.lx-pill-white {
+  background: @SURFACESOFT@;
+  border: none;
+}
+button.lx-pill-white:hover { background: @INSET@; }
+button.lx-pill-soft {
+  background: @SOFT@;
+  border: none;
+  color: @ACCENTINK@;
+}
+button.lx-secondary,
+menubutton.lx-secondary > button {
+  border-radius: 8px;
+  background: @SURFACESOFT@;
+  border: none;
+  min-height: 30px;
+}
+button.lx-secondary:hover,
+menubutton.lx-secondary > button:hover {
+  background: @INSET@;
+}
+
+button.lx-tab, menubutton.lx-tab > button {
+  border-radius: 8px;
+  background: @SURFACESOFT@;
+  border: none;
+  color: @NAVFG@;
+  min-height: 28px;
+  padding: 0 11px;
+}
+button.lx-tab:hover, menubutton.lx-tab > button:hover {
+  background: @INSET@;
+  color: @FONT@;
+}
+button.lx-tab:checked, button.lx-tab.active {
+  background: @P@;
+  color: @ONACCENT@;
+  border-color: @P@;
+  font-weight: 650;
+}
+button.lx-tab:checked:hover, button.lx-tab.active:hover {
+  background: @ACCENTHOVER@;
+  color: @ONACCENT@;
+  border-color: @ACCENTHOVER@;
+}
+
+.lx-segmented,
+.lx-source-selector,
+.lx-board-sources {
+  background: @INSET@;
+  border: none;
+  border-radius: 8px;
+  padding: 2px;
+}
+.lx-segmented button,
+.lx-segmented togglebutton {
+  border-radius: 6px;
+  padding: 0 10px;
+  min-height: 24px;
+}
+.lx-segmented button:checked,
+.lx-segmented button.active,
+.lx-segmented togglebutton:checked,
+.lx-segmented togglebutton.active,
+.lx-source-selector button:checked,
+.lx-board-sources button:checked {
+  background: @CARD@;
+  color: @ACCENTINK@;
+  font-weight: 650;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+.lx-card-tile {
+  background: transparent;
+  border: none;
+  border-radius: 10px;
+  padding: 6px;
+}
+.lx-card-tile:hover {
+  background: @SURFACESOFT@;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
+}
+.lx-tile-footer { padding: 7px 2px 3px; }
+.lx-tile-title { font-size: 12px; font-weight: 600; }
+.lx-tile-sub { font-size: 10.5px; color: @MUTED@; }
+.lx-tile-cover-wrap {
+  border-radius: 10px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+}
+.lx-tile-badge {
+  border-radius: 999px;
+  background: rgba(12, 14, 18, 0.58);
+  color: #ffffff;
+  padding: 2px 8px;
+  font-size: 9.5px;
+  font-weight: 600;
+}
+.lx-tile-play-badge {
+  min-width: 34px;
+  min-height: 34px;
+  border-radius: 999px;
+  background: @P@;
+  color: @ONACCENT@;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
+  opacity: 0;
+}
+.lx-card-tile:hover .lx-tile-play-badge {
+  opacity: 1;
+}
+.lx-eq-bar {
+  background: @ACCENTINK@;
+  border-radius: 2px;
+  min-width: 3px;
+}
+
+.lx-discovery-hero { border-radius: 14px; border: 1px solid @BORDER@; }
+.lx-hero-copy { padding: 20px 24px; }
+.lx-hero-kicker { color: @ACCENTINK@; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; }
+.lx-hero-title { color: @FONT@; font-size: 24px; font-weight: 750; letter-spacing: -0.4px; }
+.lx-hero-sub { color: @MUTED@; font-size: 11px; }
+.lx-hero-copy button {
+  background: @P@;
+  color: @ONACCENT@;
+  font-weight: 650;
+  border-radius: 8px;
+  border: none;
+  min-height: 32px;
+  padding: 0 14px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+}
+.lx-hero-copy button:hover { background: @ACCENTHOVER@; }
+
+.lx-songlist-heading { margin-bottom: 4px; }
+.lx-detail-heading { padding: 10px 0; }
+
+/* ---------- Sleek Translucent Floating Desktop Dock ---------- */
+.lx-dock,
+.lx-playbar {
+  background: @DOCKBG@;
+  border: 1px solid @DOCKBORDER@;
+  border-radius: 14px;
+  margin: 4px 12px 10px 12px;
+  padding: 2px 6px;
+  min-height: 70px;
+  box-shadow: inset 0 1px 0 @DOCKBORDER@, 0 8px 24px rgba(0, 0, 0, 0.14);
+}
+.lx-dock-cover-wrap {
+  border-radius: 8px;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.18);
+}
+window.lx-mini .lx-dock,
+window.lx-mini .lx-playbar {
+  margin: 4px 8px 8px 8px;
+  border-radius: 12px;
+  min-height: 64px;
+}
+.lx-dock-title { font-size: 12.5px; font-weight: 600; }
 .lx-dock-sub, .lx-dock-lyric { font-size: 11px; }
-button.lx-dock-play { min-width: 36px; min-height: 36px; }
+button.lx-dock-play {
+  min-width: 38px;
+  min-height: 38px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, @P@, @ACCENTHOVER@);
+  color: @ONACCENT@;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+}
+button.lx-dock-play:hover {
+  background: @ACCENTHOVER@;
+}
+button.lx-dock-ctrl,
+menubutton.lx-dock-ctrl > button {
+  border-radius: 8px;
+}
 .lx-dock-time, .lx-dock-time-sub { font-size: 10px; }
 .lx-dock-live { color: @ACCENTINK@; font-size: 11px; }
-.lx-queue-drawer { background: @CARD@; border-left: 1px solid @BORDER@; padding: 16px 12px; }
-.lx-page.lx-settings-page { padding: 20px 16px; }
-.lx-setting-nav-scroll { min-width: 150px; background: @CARD@; border: 1px solid @BORDER@; border-radius: 10px; }
-scrolledwindow.lx-setting-nav-scroll { min-width: 150px; background: @CARD@; border: 1px solid @BORDER@; }
-.lx-setting-nav { padding: 7px; }
-.lx-setting-nav-group { font-size: 11px; padding: 8px 6px 4px; }
-.lx-setting-nav button { min-height: 30px; padding: 0 8px; font-size: 11.5px; }
-.lx-setting-panel { padding: 0 16px; }
-.lx-setting-heading { font-size: 23px; font-weight: 700; margin-bottom: 16px; }
-.lx-setting-card { background: @CARD@; padding: 12px 14px; }
-.lx-setting-card-title { font-size: 13px; }
+
+.lx-queue-drawer {
+  background: @DOCKBG@;
+  border-left: 1px solid @BORDER@;
+  border-radius: 12px 0 0 12px;
+  padding: 14px 10px;
+  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.14);
+}
+
+.lx-page.lx-settings-page { padding: 18px 18px; }
+.lx-setting-nav-scroll,
+scrolledwindow.lx-setting-nav-scroll {
+  min-width: 150px;
+  background: @SURFACESOFT@;
+  border: none;
+  border-radius: 12px;
+}
+.lx-setting-nav { padding: 6px; }
+.lx-setting-nav-group { font-size: 10px; padding: 10px 8px 4px; }
+.lx-setting-nav button {
+  border-radius: 7px;
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+.lx-setting-panel { padding: 0 14px; }
+.lx-setting-heading { font-size: 20px; font-weight: 700; margin-bottom: 12px; }
+.lx-setting-card {
+  background: @SURFACESOFT@;
+  border: none;
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+.lx-setting-card-title { font-size: 12.5px; color: @FONT@; }
 .lx-setting-label { font-size: 11.5px; }
-.lx-setting-row { min-height: 46px; }
-.lx-setting-dropdown > button { min-width: 120px; }
-button.lx-setting-theme { min-width: 110px; font-size: 11.5px; }
-.lx-play-detail { padding: 20px 28px; }
-.lx-detail-cover-wrap { box-shadow: 0 12px 30px rgba(0,0,0,.16); border-radius: 13px; }
-.lx-detail-title { font-size: 25px; }
-.lx-detail-sub { font-size: 12px; }
+.lx-setting-row { min-height: 42px; border-bottom: none; }
+.lx-setting-row + .lx-setting-row { border-top: none; }
+.lx-setting-dropdown > button { min-width: 120px; border-radius: 8px; border: 1px solid @BORDER@; background: @CARD@; }
+button.lx-setting-theme {
+  min-width: 128px;
+  min-height: 34px;
+  border-radius: 8px;
+  border: 1px solid @BORDER@;
+  background: @CARD@;
+  font-size: 11.5px;
+  padding: 0 12px;
+}
+button.lx-setting-theme:hover {
+  background: @INSET@;
+  border-color: @SOFTBORDER@;
+}
+button.lx-setting-theme.active {
+  background: @SOFT@;
+  border-color: @P@;
+  color: @ACCENTINK@;
+  font-weight: 650;
+}
+
+/* ---------- Salt Player Immersive Play Detail ---------- */
+.lx-play-detail { padding: 18px 26px; }
+.lx-detail-cover-wrap {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 24px 54px rgba(0, 0, 0, 0.38);
+  border-radius: 14px;
+}
+.lx-detail-controls {
+  background: rgba(128, 128, 128, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 999px;
+  padding: 6px 14px;
+}
+button.lx-detail-play {
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 999px;
+}
+.lx-detail-title { font-size: 22px; font-weight: 750; letter-spacing: -0.3px; }
+.lx-detail-sub { font-size: 12px; color: @MUTED@; }
+.lx-play-detail button.lx-secondary,
+.lx-play-detail menubutton.lx-secondary > button {
+  background: rgba(128, 128, 128, 0.14);
+  border: none;
+  border-radius: 8px;
+  color: @FONT@;
+}
+.lx-play-detail button.lx-secondary:hover,
+.lx-play-detail menubutton.lx-secondary > button:hover {
+  background: rgba(128, 128, 128, 0.24);
+}
+button.lx-detail-lyric-btn {
+  font-size: 15px;
+  opacity: 0.45;
+  border-radius: 8px;
+  padding: 6px 12px;
+}
+button.lx-detail-lyric-btn:hover { opacity: 0.78; }
+button.lx-detail-lyric-btn.active {
+  font-size: 19px;
+  font-weight: 750;
+  color: @FONT@;
+  opacity: 1.0;
+}
+
 button:focus-visible, menubutton > button:focus-visible { outline: 2px solid @EQACCENT@; outline-offset: 2px; }
+window.lx-lightweight * { box-shadow: none; }
 window.lx-lightweight .lx-detail-cover-wrap { box-shadow: none; }
 
-scrollbar slider { min-width: 8px; min-height: 8px; }
-
-scale.lx-dock-progress slider { min-width: 12px; min-height: 12px; margin: 0; padding: 0; }
+popover > contents {
+  background: @DOCKBG@;
+  border: 1px solid @BORDERSTRONG@;
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+}
+scrollbar slider { min-width: 4px; min-height: 4px; }
 
 /* Shared page rhythm, surfaces and feedback for every native module. */
-.lx-module-heading { margin: 2px 8px 18px 0; }
-.lx-table-surface { background: @CARD@; border: 1px solid @BORDER@; border-radius: 11px; }
-.lx-table-surface .lx-row { border-bottom: 1px solid @BORDER@; border-radius: 0; }
+.lx-module-heading { margin: 2px 8px 14px 0; }
 .lx-page-state { padding: 28px; }
 .lx-state-icon { color: @ACCENTINK@; margin-bottom: 4px; }
-.lx-state-title { color: @FONT@; font-size: 16px; font-weight: 650; }
-.lx-state-detail, .lx-inline-state { color: @MUTED@; font-size: 12px; }
-.lx-inline-state { padding: 18px; background: @SURFACESOFT@; border-radius: 10px; }
-.lx-download-head, .lx-download-row { padding: 0 12px; }
-.lx-download-row { min-height: 72px; }
-progressbar.lx-download-progress trough { min-height: 5px; background: @TRACK@; border-radius: 4px; border: none; }
-progressbar.lx-download-progress progress { min-width: 0; min-height: 5px; margin: 0; background: linear-gradient(to right, @P@, @PLAYED@); border-radius: 4px; border: none; }
-.lx-download-actions button { min-width: 30px; min-height: 30px; padding: 0; border: none; background: transparent; box-shadow: none; }
+.lx-state-title { color: @FONT@; font-size: 15px; font-weight: 650; }
+.lx-state-detail, .lx-inline-state { color: @MUTED@; font-size: 11.5px; }
+.lx-inline-state { padding: 16px; background: @SURFACESOFT@; border-radius: 10px; }
+.lx-download-head, .lx-download-row { padding: 0 10px; }
+.lx-download-row { min-height: 64px; border-radius: 8px; }
+progressbar.lx-download-progress trough { min-height: 5px; background: @TRACK@; border-radius: 999px; border: none; }
+progressbar.lx-download-progress progress { min-width: 0; min-height: 5px; margin: 0; background: @P@; border-radius: 999px; border: none; }
+.lx-download-actions button { min-width: 28px; min-height: 28px; padding: 0; border: none; border-radius: 7px; background: transparent; box-shadow: none; }
 .lx-download-actions button:hover { background: @SOFT@; color: @ACCENTINK@; }
-menubutton.lx-pill-primary > button, menubutton.lx-pill-white > button, menubutton.lx-pill-soft > button { border-radius: 8px; }
-.lx-status { font-size: 11px; padding: 4px 6px; border-radius: 6px; }
+.lx-status { font-size: 10.5px; padding: 2px 8px; border-radius: 6px; }
 .lx-status.done { color: @ACCENTINK@; background: @SOFT@; }
 .lx-status.error { color: @DANGERFG@; background: @DANGERBG@; }
 .lx-status.paused { color: @WARNINGFG@; background: @WARNINGBG@; }
 .lx-status.running { color: @INFOFG@; background: @INFOBG@; }
 .lx-radio-tabs > flowboxchild { padding: 0; background: transparent; }
-.lx-radio-tabs button { padding: 5px 10px; min-height: 24px; }
-.lx-radio-row { min-height: 68px; border-bottom: 1px solid @BORDER@; }
-.lx-radio-row.active { background: @SOFT@; color: @ACCENTINK@; box-shadow: inset 3px 0 0 @P@; }
-.lx-board-page .lx-music-table-head { margin-top: 14px; }
-.lx-setting-card { border: 1px solid @BORDER@; border-radius: 11px; margin-bottom: 14px; }
-.lx-setting-card-title { color: @FONT@; }
-.lx-setting-row + .lx-setting-row { border-top: none; }
-window.lx-compact .lx-page { padding: 18px 16px; }
-window.lx-compact .lx-list-page { padding: 18px 10px 14px; }
+.lx-radio-tabs button { padding: 4px 10px; min-height: 24px; border-radius: 7px; }
+.lx-radio-row { min-height: 60px; border-radius: 8px; border-bottom: none; margin: 1px 0; }
+.lx-radio-row.active { background: @SOFT@; color: @ACCENTINK@; box-shadow: none; }
+.lx-board-page .lx-music-table-head { margin-top: 10px; }
+
+window.lx-compact .lx-page { padding: 14px 14px; }
+window.lx-compact .lx-list-page { padding: 12px 8px 8px; }
 window.lx-compact .lx-setting-panel { padding: 0 6px; }
-window.lx-compact .lx-page-title { font-size: 25px; }
-window.lx-compact .lx-play-detail { padding: 18px; }
-.lx-dialog-header { background: @SURFACESOFT@; border-bottom: 1px solid @BORDER@; }
+window.lx-compact .lx-page-title { font-size: 20px; }
+window.lx-compact .lx-play-detail { padding: 14px; }
+
+window.lx-dialog { border-radius: 14px; border: 1px solid @BORDER@; }
+.lx-dialog-header { background: @SURFACESOFT@; border-bottom: none; }
 .lx-dialog-content { background: @CANVAS@; }
-.lx-command-results { background: @CARD@; border: 1px solid @BORDER@; border-radius: 10px; }
+.lx-command-results { background: @CARD@; border: none; border-radius: 10px; }
 .lx-command-tabs { padding: 0 0 4px; }
 .lx-dialog button.lx-command-tab.active { background: @SOFT@; color: @ACCENTINK@; }
-.lx-queue-drawer { border-radius: 12px 0 0 12px; }
-.lx-queue-item { border-bottom: 1px solid @BORDER@; padding: 4px 0; }
-button.lx-queue-action { min-width: 26px; min-height: 28px; padding: 0; border: none; background: transparent; color: @MUTED@; box-shadow: none; }
+.lx-queue-item { border-bottom: none; border-radius: 7px; padding: 4px 6px; }
+button.lx-queue-action { min-width: 26px; min-height: 26px; padding: 0; border: none; border-radius: 7px; background: transparent; color: @MUTED@; box-shadow: none; }
 button.lx-queue-action:hover { background: @SOFT@; color: @ACCENTINK@; }
