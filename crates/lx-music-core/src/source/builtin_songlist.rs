@@ -52,13 +52,18 @@ pub fn song_list_tags(http: &HttpClient, source: Source) -> Result<SongListTags>
     }
 }
 
-pub fn song_list_detail(http: &HttpClient, list: &OnlineSongList, page: u32) -> Result<MusicPage> {
+pub fn song_list_detail(
+    http: &HttpClient,
+    list: &OnlineSongList,
+    page: u32,
+    cache: &super::detail::DetailCache,
+) -> Result<MusicPage> {
     anyhow::ensure!((1..=100_000).contains(&page), "歌单页码超出范围");
     match list.source {
         Source::Kw => kw_song_list_detail(http, list, page),
         Source::Kg => kg_song_list_detail(http, list, page),
-        Source::Tx => tx_song_list_detail(http, list, page),
-        Source::Wy => wy_song_list_detail(http, list, page),
+        Source::Tx => tx_song_list_detail(http, list, page, cache),
+        Source::Wy => wy_song_list_detail(http, list, page, cache),
         Source::Mg => mg_song_list_detail(http, list, page),
         _ => Ok(MusicPage::default()),
     }
@@ -580,22 +585,24 @@ fn tx_tags(http: &HttpClient) -> Result<SongListTags> {
     Ok(SongListTags { hot, groups })
 }
 
-fn tx_song_list_detail(http: &HttpClient, list: &OnlineSongList, page: u32) -> Result<MusicPage> {
+fn tx_song_list_detail(
+    http: &HttpClient,
+    list: &OnlineSongList,
+    page: u32,
+    cache: &super::detail::DetailCache,
+) -> Result<MusicPage> {
+    let (songs,has_more)=cache.tx.page(&list.id,page,|| {
     let disstid = list.id.strip_prefix("tx__").unwrap_or(list.id.as_str());
     let url = format!(
         "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&disstid={disstid}&format=json&g_tk=5381&loginUin=0&hostUin=0&platform=yqq&needNewCode=0"
     );
     let body = http_get_bytes_with_headers(http, &url, TX_HEADERS)?;
     let text = std::str::from_utf8(&body).context("QQ 歌单详情响应无效")?;
-    let value: Value = serde_json::from_str(strip_jsonp(text)?).context("QQ 歌单详情 JSON 无效")?;
-    Ok(music_page(
-        value
-            .pointer("/cdlist/0/songlist")
-            .and_then(Value::as_array),
-        page,
-        false,
-        parse_tx_item,
-    ))
+    let mut value: Value = serde_json::from_str(strip_jsonp(text)?).context("QQ 歌单详情 JSON 无效")?;
+    let rows=value.pointer_mut("/cdlist/0/songlist").and_then(Value::as_array_mut).context("QQ 歌单缺少列表")?;
+    Ok(std::mem::take(rows))
+    },parse_tx_item)?;
+    Ok(MusicPage { songs, has_more })
 }
 
 fn wy_song_lists(
@@ -839,46 +846,57 @@ fn wy_tags_fallback() -> SongListTags {
     SongListTags { hot, groups }
 }
 
-fn wy_song_list_detail(http: &HttpClient, list: &OnlineSongList, page: u32) -> Result<MusicPage> {
-    let id = list.id.strip_prefix("wy__").unwrap_or(list.id.as_str());
-    let page = page.max(1);
-    let limit = crate::core::mem::DETAIL_SONG_LIMIT;
-    let offset = (page - 1) as u64 * limit as u64;
-    let url = format!("https://music.163.com/api/v6/playlist/detail?id={id}");
-    let value =
-        http_get_json_with_headers(http, &url, WY_HEADERS).context("网易歌单详情请求失败")?;
-    if value.get("code").and_then(value_u32) != Some(200) {
-        bail!(
-            "网易歌单详情失败: {}",
-            value
-                .get("msg")
-                .and_then(Value::as_str)
-                .unwrap_or("未知错误")
-        );
-    }
-    let ids = value
-        .pointer("/playlist/trackIds")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-                .take(limit)
-                .filter_map(|item| item.get("id").and_then(value_u64))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if ids.is_empty() {
-        return Ok(MusicPage::default());
-    }
-    let has_more = value
-        .pointer("/playlist/trackIds")
-        .and_then(Value::as_array)
-        .is_some_and(|items| items.len() as u64 > offset + limit as u64);
+fn wy_song_list_detail(
+    http: &HttpClient,
+    list: &OnlineSongList,
+    page: u32,
+    cache: &super::detail::DetailCache,
+) -> Result<MusicPage> {
+    let (ids, has_more) = cache.wy.page(
+        &list.id,
+        page,
+        || {
+            let id = list.id.strip_prefix("wy__").unwrap_or(list.id.as_str());
+            let url = format!("https://music.163.com/api/v6/playlist/detail?id={id}");
+            let mut value = http_get_json_with_headers(http, &url, WY_HEADERS)
+                .context("网易歌单详情请求失败")?;
+            if value.get("code").and_then(value_u32) != Some(200) {
+                bail!(
+                    "网易歌单详情失败: {}",
+                    value
+                        .get("msg")
+                        .and_then(Value::as_str)
+                        .unwrap_or("未知错误")
+                );
+            }
+            let rows = value
+                .pointer_mut("/playlist/trackIds")
+                .and_then(Value::as_array_mut)
+                .context("网易歌单缺少曲目 ID")?;
+            Ok(std::mem::take(rows))
+        },
+        |item| item.get("id").and_then(value_u64),
+    )?;
     Ok(MusicPage {
-        songs: wy_fetch_songs_by_ids(http, &ids)?,
+        songs: ordered_wy_tracks(&ids, wy_fetch_songs_by_ids(http, &ids)?),
         has_more,
     })
+}
+
+// The detail endpoint may reorder or collapse identical IDs. Playlist occurrences
+// are authoritative; unavailable IDs do not shift the next raw page boundary.
+fn ordered_wy_tracks(ids: &[u64], tracks: Vec<MusicInfo>) -> Vec<MusicInfo> {
+    let mut by_id = std::collections::HashMap::new();
+    for song in tracks {
+        if let Some(id) = song
+            .song_id
+            .as_deref()
+            .and_then(|id| id.parse::<u64>().ok())
+        {
+            by_id.insert(id, song);
+        }
+    }
+    ids.iter().filter_map(|id| by_id.get(id).cloned()).collect()
 }
 
 fn mg_song_lists(
@@ -1434,6 +1452,22 @@ fn mg_search_signature(time: &str, text: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wy_detail_preserves_repeated_ids_and_order_when_details_are_missing() {
+        let tracks = [1, 2].map(|id| MusicInfo {
+            song_id: Some(id.to_string()),
+            ..Default::default()
+        });
+        let ordered = ordered_wy_tracks(&[2, 9, 1, 2], tracks.into());
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|song| song.song_id.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            ["2", "1", "2"]
+        );
+    }
 
     #[test]
     fn feature_paging_counts_source_rows_even_when_some_songs_are_unavailable() {

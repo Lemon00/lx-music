@@ -1,12 +1,6 @@
 # LX Music (GTK4 + TUI) 长期功能调研与演进规划（1–3 年路线图）
 
-> 文档日期：2026-12-06  
-> 适用范围：`lx-music-core`、GTK4 桌面端（`lx-music`）、终端前端（`lx-music-tui`）  
-> 配套文档：[竞品分析与轻量模式设计](product-analysis-and-roadmap.md) · [前后端分离与 TUI 架构设计](design-backend-frontend-tui.md) · [轻量功能路线图（源码复核版）](../lightweight_feature_roadmap.md)
-
-> 2026-12-07 代码复核：[审核、修复与待验收清单](roadmap-code-review-2026-12-07.md)。下文“当前状态”保留规划编写时的基线；最新工作区实现与验证边界以该复核记录为准。
-
-> 2026-12-07 后续实现：[队列、播放记录与日常工具](productivity-features-2026-12-07.md)，覆盖队列调序/保存、最近播放/次数、命令面板、被动音源状态/手动换源、失效文件巡检/定位。四场景性能基准仍待完成，不据此标记 H1/H2 阶段验收通过。
+> 2026-12-06 的历史规划，不代表当前功能或验收结果。现行说明见[播放与数据工具](playback-tools.md)、[测试与回归](testing.md)。
 
 ---
 
@@ -123,7 +117,7 @@
 
 ### 域 8：极致性能与分级轻量体系（Performance & Lightweight Mode）
 
-详细降载清单与实测规范见 [product-analysis-and-roadmap.md §4](product-analysis-and-roadmap.md#4-资源消耗分析与轻量模式可行性及设计方案)，长期目标包括：
+长期目标包括：
 - **默认事件驱动**：彻底消除暂停/隐藏状态下的定时器唤醒（`taskbar.rs`、`desktop_lyric.rs`、`playbar`）。
 - **全场景虚拟化与分页**：歌单广场 `FlowBox` 迁移至虚拟化视图；探索本地大歌单分页与跨页连续播放语义。
 - **三级轻量体系**：`标准模式` → `桌面轻量模式（EffectiveSettings 运行时覆盖层，无损恢复原偏好）` → `托盘无窗驻留 / lx-music-tui --no-fx`。

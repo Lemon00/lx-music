@@ -42,6 +42,7 @@ pub struct JsSource {
     http: HttpClient,
     loaded: Mutex<Option<Loaded>>,
     status: Mutex<JsStatus>,
+    pub(super) events: crate::core::events::EventBus<JsStatus>,
     generation: AtomicU64,
 }
 
@@ -51,6 +52,7 @@ impl JsSource {
             http,
             loaded: Mutex::new(None),
             status: Mutex::new(JsStatus::default()),
+            events: Default::default(),
             generation: AtomicU64::new(0),
         }
     }
@@ -83,11 +85,35 @@ impl JsSource {
         self.status.lock().ready
     }
 
+    pub(super) fn notify(&self) {
+        self.events.emit(self.status());
+    }
+
+    pub(super) fn pending(&self, loading: bool) {
+        let mut status = self.status.lock();
+        if status.ready {
+            return;
+        }
+        *status = JsStatus {
+            loading,
+            message: if loading {
+                String::new()
+            } else {
+                "加载失败，请检查脚本和网络设置".into()
+            },
+            ..Default::default()
+        };
+        drop(status);
+        self.notify();
+    }
+
     pub fn unload(&self) {
         let mut loaded = self.loaded.lock();
         self.generation.fetch_add(1, Ordering::Relaxed);
         *loaded = None;
         *self.status.lock() = JsStatus::default();
+        drop(loaded);
+        self.notify();
     }
 
     /// A failed candidate must not replace either the running source or its file.
@@ -139,6 +165,8 @@ impl JsSource {
         self.generation.fetch_add(1, Ordering::Relaxed);
         *self.status.lock() = prepared.status;
         *loaded = Some(prepared.loaded);
+        drop(loaded);
+        self.notify();
     }
 
     /// Starts the script of `api`, replacing any previously loaded one.
@@ -146,9 +174,7 @@ impl JsSource {
         let Some(path) = api.script_path.as_deref() else {
             bail!("该自定义源不是 JS 脚本");
         };
-        let script = read_script(path)?;
-        // Reject invalid transport settings before replacing a working engine.
-        self.http.proxy_url()?;
+
         let (generation, previous_status) = {
             let _loaded = self.loaded.lock();
             let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
@@ -163,12 +189,13 @@ impl JsSource {
             };
             (generation, previous_status)
         };
-        let result = self.prepare(api, &script);
+        self.notify();
+        let result = read_script(path).and_then(|script| self.prepare(api, &script));
         let mut guard = self.loaded.lock();
         if self.generation.load(Ordering::Relaxed) != generation {
             bail!("音源加载已被取消或替换");
         }
-        match result {
+        let result = match result {
             Ok(prepared) => {
                 *self.status.lock() = prepared.status;
                 *guard = Some(prepared.loaded);
@@ -179,26 +206,29 @@ impl JsSource {
                     let mut previous_status = previous_status;
                     previous_status.loading = false;
                     *self.status.lock() = previous_status;
-                    return Err(e);
+                } else {
+                    *self.status.lock() = JsStatus {
+                        api_id: api.id.clone(),
+                        name: api.name.clone(),
+                        version: api.version.clone(),
+                        loading: false,
+                        ready: false,
+                        message: "加载失败，请检查脚本和网络设置".into(),
+                        sources: Vec::new(),
+                    };
                 }
-                *self.status.lock() = JsStatus {
-                    api_id: api.id.clone(),
-                    name: api.name.clone(),
-                    version: api.version.clone(),
-                    loading: false,
-                    ready: false,
-                    message: e.to_string(),
-                    sources: Vec::new(),
-                };
                 Err(e)
             }
-        }
+        };
+        drop(guard);
+        self.notify();
+        result
     }
 
     /// Loads `wanted` if it is a script that is not already running.
     pub fn ensure_active(&self, apis: &[UserApiInfo], wanted: &str) -> Result<()> {
         if wanted.is_empty() {
-            if self.active_api_id().is_some() {
+            if self.active_api_id().is_some() || self.status().loading {
                 self.unload();
             }
             return Ok(());

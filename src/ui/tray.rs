@@ -8,6 +8,19 @@ use crate::application::state::AppState;
 use gtk::ApplicationWindow;
 use std::sync::Arc;
 
+/// “收藏当前” is an add action, not a toggle. Repeating it must not remove a favorite.
+pub fn favorite_current(state: &AppState) {
+    if let Some(station) = state.player.current_radio() {
+        match state.radio.add_favorite(&station) {
+            Ok(true) => state.toast("已收藏当前电台"),
+            Ok(false) => state.toast("电台已在收藏中"),
+            Err(error) => state.toast(format!("收藏电台失败：{error}")),
+        }
+    } else if let Some(music) = state.player.current() {
+        state.add_to_list(crate::core::models::LIST_LOVE, &music);
+    }
+}
+
 pub struct TrayController {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     _tray: tray_icon::TrayIcon,
@@ -151,11 +164,7 @@ mod native {
             TrayAction::Play => state_ui.player.toggle(),
             TrayAction::Next => state_ui.player.next(),
             TrayAction::Prev => state_ui.player.prev(),
-            TrayAction::Love => {
-                if let Some(music) = state_ui.player.current() {
-                    state_ui.add_to_list(crate::core::models::LIST_LOVE, &music);
-                }
-            }
+            TrayAction::Love => favorite_current(&state_ui),
             TrayAction::Quit => {
                 if let Some(app) = window_ui.application() {
                     app.quit();

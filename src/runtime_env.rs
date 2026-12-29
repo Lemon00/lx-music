@@ -101,10 +101,10 @@ fn session_likely_software_gl() -> bool {
     if REMOTE.iter().any(|k| std::env::var_os(k).is_some()) {
         return true;
     }
-    match std::env::var("LIBGL_ALWAYS_SOFTWARE").as_deref() {
-        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES") => true,
-        _ => false,
-    }
+    matches!(
+        std::env::var("LIBGL_ALWAYS_SOFTWARE").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes" | "YES")
+    )
 }
 
 #[cfg(target_os = "linux")]

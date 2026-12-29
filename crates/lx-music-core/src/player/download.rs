@@ -66,6 +66,12 @@ impl DownloadWorker {
                         wake.unpark();
                     }
                 });
+                let wake = scheduler.clone();
+                let _source_subscription = sources.subscribe_js_status(move |status| {
+                    if !status.loading {
+                        wake.unpark();
+                    }
+                });
                 let (result_tx, result_rx) = mpsc::channel::<JobResult>();
                 let mut inflight = Transfers {
                     stop: flag.clone(),
@@ -137,7 +143,7 @@ impl DownloadWorker {
                         continue;
                     }
                     let mut started = 0usize;
-                    let tasks = match db.waiting_downloads(jobs) {
+                    let tasks = match db.waiting_downloads(jobs, sources.js_status().loading) {
                         Ok(tasks) => tasks,
                         Err(error) => {
                             eprintln!("读取下载任务失败: {error}");
@@ -265,6 +271,7 @@ impl Drop for DownloadWorker {
 enum JobOutcome {
     Done,
     SidecarWarning(String),
+    SourceLoading,
     Cancelled(String),
     Failed(String),
 }
@@ -279,6 +286,7 @@ struct JobResult {
 fn finalize_download(db: &Db, result: &JobResult) -> anyhow::Result<()> {
     let mut task = result.task.clone();
     match &result.outcome {
+        JobOutcome::SourceLoading => db.defer_download_for_source(&task.id),
         JobOutcome::Done => {
             task.status = DownloadStatus::Completed;
             task.status_text = "已完成".into();
@@ -356,7 +364,7 @@ fn run_one(
     }
     let url = match resolve_download_url(sources, task, &settings) {
         Ok(url) => url,
-        Err(error) => return JobOutcome::Failed(error),
+        Err(outcome) => return outcome,
     };
     if let Some(reason) = cancellation(db, task, runtime, stop) {
         return JobOutcome::Cancelled(reason);
@@ -478,34 +486,40 @@ fn resolve_download_url(
     sources: &SourceHub,
     task: &DownloadTask,
     settings: &Settings,
-) -> Result<String, String> {
+) -> Result<String, JobOutcome> {
     if task.music.file_path.is_some() || task.music.source == crate::core::models::Source::Local {
         return task
             .music
             .file_path
             .clone()
             .filter(|p| Path::new(p).is_file())
-            .ok_or_else(|| "本地文件不存在".to_string());
+            .ok_or_else(|| JobOutcome::Failed("本地文件不存在".into()));
     }
 
     match sources.music_url_quality(&task.music, task.quality) {
         Ok(url) if !url.is_empty() => return Ok(url),
         Ok(_) => {}
         Err(e) => {
+            // A reload can start between claiming a task and resolving its URL.
+            // It is transient even when alternate sources are enabled.
+            if e.downcast_ref() == Some(&crate::source::PlaybackBlock::Loading) {
+                return Err(JobOutcome::SourceLoading);
+            }
             if !settings.download_use_other_source {
-                return Err(e.to_string());
+                return Err(JobOutcome::Failed(e.to_string()));
             }
             eprintln!("download primary source failed, trying alternates: {e}");
         }
     }
 
     if !settings.download_use_other_source {
-        return Err("未获取到下载地址".into());
+        return Err(JobOutcome::Failed("未获取到下载地址".into()));
     }
 
-    let active = sources.active_api_id().map_err(|error| error.to_string())?;
+    let failed = |error: anyhow::Error| JobOutcome::Failed(error.to_string());
+    let active = sources.active_api_id().map_err(failed)?;
     let mut last_err = "未获取到下载地址".to_string();
-    for api in sources.user_apis().map_err(|error| error.to_string())? {
+    for api in sources.user_apis().map_err(failed)? {
         if api.id == active || !api.is_js() || !api.enabled {
             continue;
         }
@@ -518,7 +532,7 @@ fn resolve_download_url(
             Err(e) => last_err = format!("{}: {e}", api.name),
         }
     }
-    Err(last_err)
+    Err(JobOutcome::Failed(last_err))
 }
 
 /// Both enqueue and worker execution use this policy, including after restart.
@@ -776,6 +790,117 @@ mod tests {
             quality: Quality::Wav,
             save_path: fixture.dir.join("output.wav").to_str().unwrap().into(),
         }
+    }
+
+    #[test]
+    fn startup_downloads_wait_for_the_source_without_blocking_local_files() {
+        let fixture = TestDb::new();
+        let db = fixture.db();
+        let settings = Arc::new(RuntimeSettings::new(Settings {
+            download_enable: true,
+            download_max_num: 1,
+            download_embed_pic: false,
+            download_use_other_source: true,
+            ..Settings::default()
+        }));
+        let sources = sources(&fixture, settings.clone());
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let script = r#"/** @name download-fixture */
+const { EVENT_NAMES, on, send } = lx;
+on(EVENT_NAMES.request, () => Promise.resolve('http://SERVER/track.wav'));
+send(EVENT_NAMES.inited, { status: true, sources: { kw: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });
+"#.replace("SERVER", &server.server_addr().to_string());
+        let api = sources.import_user_api(&script, Some("source.js")).unwrap();
+        sources.activate_user_api("").unwrap();
+        db.try_set_kv("api_source", &api.id).unwrap();
+        sources.startup_pending(true);
+        let local = task(&fixture);
+        for id in ["recovered", "waiting", "pause", "remove"] {
+            let mut job = local.clone();
+            job.id = id.into();
+            job.music.source = crate::core::models::Source::Kw;
+            job.music.file_path = None;
+            if id != "recovered" {
+                job.status = DownloadStatus::Waiting;
+            }
+            job.save_path = fixture
+                .dir
+                .join(format!("{id}.wav"))
+                .to_str()
+                .unwrap()
+                .into();
+            db.save_download(&job).unwrap();
+        }
+        db.save_download(&local).unwrap();
+        let worker = DownloadWorker::spawn(db.clone(), sources.clone(), settings).unwrap();
+        let wait_done = |id| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while db.download_status(id) != Some(DownloadStatus::Completed) {
+                assert!(Instant::now() < deadline, "{:?}", db.download_by_id(id));
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_done(&local.id);
+        for id in ["recovered", "waiting", "pause", "remove"] {
+            assert_eq!(db.download_status(id), Some(DownloadStatus::Waiting));
+        }
+        assert!(db
+            .set_download_status("pause", DownloadStatus::Pause, "已暂停")
+            .unwrap());
+        assert!(db.remove_download("remove").unwrap());
+        sources.init_user_api().unwrap();
+        for id in ["recovered", "waiting"] {
+            let request = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            request
+                .respond(tiny_http::Response::from_data(crate::test_support::wav()))
+                .unwrap();
+            wait_done(id);
+        }
+        drop(worker);
+        assert_eq!(db.download_status("pause"), Some(DownloadStatus::Pause));
+        assert_eq!(db.download_status("remove"), None);
+    }
+
+    #[test]
+    fn source_loading_after_claim_defers_only_running_jobs() {
+        let fixture = TestDb::new();
+        let db = fixture.db();
+        let settings = Arc::new(RuntimeSettings::new(Settings::default()));
+        let sources = sources(&fixture, settings.clone());
+        let mut job = task(&fixture);
+        job.music.source = crate::core::models::Source::Kw;
+        job.music.file_path = None;
+        job.downloaded = 42;
+        db.save_download(&job).unwrap();
+        sources.startup_pending(true);
+        let outcome = run_one(&db, &sources, &mut job, &settings, &AtomicBool::new(false));
+        assert!(matches!(outcome, JobOutcome::SourceLoading));
+        let result = JobResult { task: job, outcome };
+        let id = &result.task.id;
+        finalize_download(&db, &result).unwrap();
+        let deferred = db.download_by_id(id).unwrap().unwrap();
+        assert_eq!(
+            (deferred.status, deferred.downloaded),
+            (DownloadStatus::Waiting, 42)
+        );
+        assert!(db.claim_download(id).unwrap());
+        assert!(db
+            .set_download_status(id, DownloadStatus::Pause, "已暂停")
+            .unwrap());
+        finalize_download(&db, &result).unwrap();
+        assert_eq!(db.download_status(id), Some(DownloadStatus::Pause));
+        assert!(db.remove_download(id).unwrap());
+        finalize_download(&db, &result).unwrap();
+        assert_eq!(db.download_status(id), None);
+        // When startup actually finishes without a source, report the error.
+        sources.init_user_api().unwrap();
+        assert!(matches!(
+            resolve_download_url(&sources, &result.task, &settings.snapshot()),
+            Err(JobOutcome::Failed(_))
+        ));
     }
 
     #[test]

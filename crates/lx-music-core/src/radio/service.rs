@@ -5,7 +5,7 @@ use super::models::{
     CustomStationInput, RadioCatalogEntry, RadioCategory, RadioEvent, RadioGroupSummary, RadioPage,
     RadioStation, ResolvedStream, SyncKind, SyncProgress, SyncReport,
 };
-use super::playlist::collect_candidates;
+use super::playlist::station_routes;
 use super::store::RadioStore;
 use crate::core::events::{EventBus, Subscription};
 use crate::core::runtime_settings::RuntimeSettings;
@@ -72,7 +72,7 @@ impl RadioService {
             user.restore(bytes)?;
             self.invalidate_pending_recent();
         }
-        self.emit_data_change(RadioEvent::FavoritesChanged);
+        self.notify_user_restored();
         Ok(())
     }
 
@@ -106,24 +106,7 @@ impl RadioService {
             None
         };
         let station = hydrated.as_ref().unwrap_or(station);
-        match self.api.client() {
-            Ok(client) => collect_candidates(station, &client),
-            Err(_) => {
-                let raw = station.primary_url();
-                if raw.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![ResolvedStream {
-                        url: raw.to_string(),
-                        kind: if super::playlist::looks_like_hls_url(raw) {
-                            super::models::StreamKind::Hls
-                        } else {
-                            super::models::StreamKind::Progressive
-                        },
-                    }]
-                }
-            }
-        }
+        station_routes(station)
     }
 
     pub fn counts(&self) -> anyhow::Result<(usize, usize, usize)> {
@@ -159,7 +142,14 @@ impl RadioService {
         cancelled: &dyn Fn() -> bool,
     ) -> anyhow::Result<RadioPage> {
         if online {
-            self.api.search_stations(query, page, limit, cancelled)
+            let page = self.api.search_stations(query, page, limit, cancelled)?;
+            // Warm the hearts on the worker. Unavailable local storage must
+            // not discard an online result; actual edits still propagate errors.
+            if !page.stations.is_empty() && !cancelled() {
+                let _ = self.store();
+            }
+            anyhow::ensure!(!cancelled(), "已取消搜索");
+            Ok(page)
         } else {
             self.store()?.search_local(query, page, limit)
         }
@@ -192,17 +182,17 @@ impl RadioService {
     }
 
     pub fn is_favorite(&self, uuid: &str) -> bool {
-        if self.db.get().is_none()
-            && !self.db_path.is_file()
-            && !self
-                .db_path
-                .with_file_name("radio")
-                .join("CURRENT")
-                .is_file()
-        {
-            return false;
+        // Painting a row must neither open a cold catalog nor wait for sync.
+        self.db.get().is_some_and(|store| store.is_favorite(uuid))
+    }
+
+    /// Returns whether the station was newly added. Never toggles an existing favorite.
+    pub fn add_favorite(&self, station: &RadioStation) -> anyhow::Result<bool> {
+        let added = self.store()?.add_favorite(station)?;
+        if added {
+            self.emit_data_change(RadioEvent::FavoritesChanged);
         }
-        self.store().map(|db| db.is_favorite(uuid)).unwrap_or(false)
+        Ok(added)
     }
 
     pub fn toggle_favorite(&self, station: &RadioStation) -> anyhow::Result<bool> {
@@ -272,6 +262,7 @@ impl RadioService {
             if guard.active {
                 return false;
             }
+            self.sync_cancel.store(false, Ordering::Release);
             *guard = SyncProgress {
                 active: true,
                 phase: "准备".into(),
@@ -284,7 +275,6 @@ impl RadioService {
                 },
             };
         }
-        self.sync_cancel.store(false, Ordering::Release);
         let gen = self.sync_gen.fetch_add(1, Ordering::Relaxed) + 1;
         self.events.emit(RadioEvent::SyncProgress);
         let service = Arc::clone(self);
@@ -330,10 +320,11 @@ impl RadioService {
         let is_cancelled =
             || cancel_flag.load(Ordering::Acquire) || self.sync_gen.load(Ordering::Relaxed) != gen;
 
+        anyhow::ensure!(!is_cancelled(), "已取消同步");
         match kind {
             SyncKind::Reclassify => {
                 let db = self.store()?;
-                db.reclassify_all()
+                db.reclassify_cancellable(&is_cancelled)
             }
             SyncKind::Domestic => {
                 let mut seen = HashSet::new();
@@ -389,24 +380,32 @@ impl RadioService {
         cancelled: &dyn Fn() -> bool,
     ) -> anyhow::Result<()> {
         let mut offset = 0usize;
-        let mut pages = 0usize;
-        let mut empty_streak = 0usize;
-        while !cancelled() && pages < MAX_SYNC_PAGES {
-            let batch = self
-                .api
-                .fetch_page_raw(country_code, offset, SYNC_PAGE_SIZE, cancelled)?;
+        let mut has_eligible = false;
+        for pages in 1..=MAX_SYNC_PAGES {
+            let fetch = || {
+                self.api
+                    .fetch_page_raw(country_code, offset, SYNC_PAGE_SIZE, cancelled)
+            };
+            let mut batch = fetch()?;
             if batch.is_empty() {
-                empty_streak += 1;
-                if empty_streak >= 2 {
-                    break;
-                }
-                offset += SYNC_PAGE_SIZE;
-                continue;
+                // Retry a transient empty response without skipping its offset.
+                batch = fetch()?;
             }
-            empty_streak = 0;
+            // `fetch_page_raw` deliberately preserves entries without a usable
+            // URL so this count remains the API page size. Filtering before this
+            // point makes offset advance by the filtered count and can rescan or
+            // truncate the remote catalog.
             let raw_len = batch.len();
-            let mut added = 0usize;
             for mut station in batch {
+                if station_routes(&station).is_empty()
+                    || super::import::excluded_region(&station.country_code)
+                    || super::import::is_arabic(&station.language)
+                    || super::import::is_arabic(&station.name)
+                {
+                    continue;
+                }
+                // A valid global response may overlap the domestic pass entirely.
+                has_eligible = true;
                 if country_code == Some("CN") && !station.is_domestic {
                     station.is_domestic = true;
                     station.province = super::classifier::resolve_domestic_province(
@@ -417,17 +416,10 @@ impl RadioService {
                     .to_string();
                 }
                 if seen.insert(station.uuid.clone()) {
-                    added += 1;
-                    if !super::import::excluded_region(&station.country_code)
-                        && !super::import::is_arabic(&station.language)
-                        && !super::import::is_arabic(&station.name)
-                    {
-                        out.push(station)?;
-                    }
+                    out.push(station)?;
                 }
             }
-            pages += 1;
-            offset += raw_len.max(1);
+            offset += raw_len;
             self.set_sync_progress(SyncProgress {
                 active: true,
                 phase: label.into(),
@@ -435,14 +427,15 @@ impl RadioService {
                 total: offset,
                 message: format!("{label} 第 {pages} 页 · 已采集 {} 台", out.len()),
             });
-            if added == 0 && pages > 1 {
-                break;
-            }
             if raw_len < SYNC_PAGE_SIZE {
-                break;
+                anyhow::ensure!(
+                    country_code.is_some() || has_eligible,
+                    "未拉取到可用的全球电台，保留现有数据"
+                );
+                return Ok(());
             }
         }
-        Ok(())
+        anyhow::bail!("{label}电台达到分页上限，无法确认目录完整，保留现有数据")
     }
 }
 
@@ -451,4 +444,209 @@ fn now_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestDb;
+    use std::time::Duration;
+    use tiny_http::{Response, Server};
+
+    const DOMESTIC: &str = r#"{"stationuuid":"cn","name":"CN","url":"http://127.0.0.1/cn"}"#;
+    const LAST: &str = r#"{"stationuuid":"last","name":"Last","url":"http://127.0.0.1/last"}"#;
+
+    fn full_sync(service: &RadioService, global: &[String]) -> anyhow::Result<SyncReport> {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        service
+            .api()
+            .use_test_mirror(server.server_addr().to_ip().unwrap());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while let Some(request) = server.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    let body = if request.url().contains("countrycode=CN") {
+                        format!("[{DOMESTIC}]")
+                    } else {
+                        let url =
+                            reqwest::Url::parse(&format!("http://localhost{}", request.url()))
+                                .unwrap();
+                        let (_, offset) =
+                            url.query_pairs().find(|(key, _)| key == "offset").unwrap();
+                        global
+                            .get(offset.parse::<usize>().unwrap() / SYNC_PAGE_SIZE)
+                            .cloned()
+                            .unwrap_or_else(|| "[]".into())
+                    };
+                    request.respond(Response::from_string(body)).unwrap();
+                }
+            });
+            let result = service.run_sync(SyncKind::Full, service.sync_gen.load(Ordering::Relaxed));
+            server.unblock();
+            result
+        })
+    }
+
+    #[test]
+    fn full_sync_reaches_tail_after_filtered_and_duplicate_full_pages() {
+        let fixture = TestDb::new();
+        let service = RadioService::new(
+            fixture.dir.join("radio.db"),
+            Arc::new(RuntimeSettings::new(Default::default())),
+        );
+        let page = |item| format!("[{}]", vec![item; SYNC_PAGE_SIZE].join(","));
+        full_sync(
+            &service,
+            &[
+                page(DOMESTIC),
+                page("{}"),
+                page(DOMESTIC),
+                format!("[{LAST}]"),
+            ],
+        )
+        .unwrap();
+        assert!(service.store().unwrap().station("last").unwrap().is_some());
+    }
+
+    #[test]
+    fn full_sync_rejects_empty_global_before_publishing_but_allows_overlap() {
+        let fixture = TestDb::new();
+        let path = fixture.dir.join("radio.db");
+        let service = RadioService::new(
+            path.clone(),
+            Arc::new(RuntimeSettings::new(Default::default())),
+        );
+        full_sync(&service, &[format!("[{LAST}]")]).unwrap();
+        let current = || std::fs::read(fixture.dir.join("radio/CURRENT")).unwrap();
+        let before = current();
+        for body in ["[]", "[{}]"] {
+            assert!(full_sync(&service, &[body.into()]).is_err());
+            assert_eq!(current(), before);
+        }
+        drop(service);
+        let reopened = RadioService::new(path, Arc::new(RuntimeSettings::new(Default::default())));
+        assert!(reopened.store().unwrap().station("last").unwrap().is_some());
+        full_sync(&reopened, &[format!("[{DOMESTIC}]")]).unwrap();
+    }
+
+    #[test]
+    fn online_search_hydrates_favorites_before_returning_a_cold_page() {
+        let fixture = TestDb::new();
+        let service = || {
+            RadioService::new(
+                fixture.dir.join("radio.db"),
+                Arc::new(RuntimeSettings::new(Default::default())),
+            )
+        };
+        let station = RadioStation {
+            uuid: "last".into(),
+            name: "Last".into(),
+            url: "http://127.0.0.1/last".into(),
+            ..Default::default()
+        };
+        assert!(service().add_favorite(&station).unwrap());
+        let cold = service();
+        let revision = cold.revision();
+        assert!(!cold.add_favorite(&station).unwrap());
+        assert!(cold.is_favorite(&station.uuid));
+        assert_eq!(cold.revision(), revision);
+        drop(cold);
+        let radio = service();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        radio
+            .api()
+            .use_test_mirror(server.server_addr().to_ip().unwrap());
+        let peer = std::thread::spawn(move || {
+            server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap()
+                .respond(Response::from_string(format!("[{LAST}]")))
+                .unwrap();
+        });
+        let page = radio.search("Last", true, 1, 10, &|| false).unwrap();
+        peer.join().unwrap();
+        assert_eq!(page.stations[0].uuid, station.uuid);
+        assert!(radio.is_favorite(&station.uuid));
+    }
+
+    #[test]
+    fn online_results_survive_an_unavailable_local_catalog() {
+        let fixture = TestDb::new();
+        std::fs::write(fixture.dir.join("radio"), b"occupied").unwrap();
+        let radio = RadioService::new(
+            fixture.dir.join("radio.db"),
+            Arc::new(RuntimeSettings::new(Default::default())),
+        );
+        let server = Server::http("127.0.0.1:0").unwrap();
+        radio
+            .api()
+            .use_test_mirror(server.server_addr().to_ip().unwrap());
+        let peer = std::thread::spawn(move || {
+            server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap()
+                .respond(Response::from_string(format!("[{LAST}]")))
+                .unwrap()
+        });
+        let page = radio.search("Last", true, 1, 10, &|| false).unwrap();
+        peer.join().unwrap();
+        assert_eq!(page.stations[0].uuid, "last");
+        assert!(radio.add_favorite(&page.stations[0]).is_err());
+    }
+
+    #[test]
+    fn favorite_reads_follow_store_commits_without_waiting_for_catalog_lock() {
+        let fixture = TestDb::new();
+        let radio = RadioService::new(
+            fixture.dir.join("radio.db"),
+            Arc::new(RuntimeSettings::new(Default::default())),
+        );
+        let station = RadioStation {
+            uuid: "test".into(),
+            name: "Test".into(),
+            url: "http://127.0.0.1/test".into(),
+            ..Default::default()
+        };
+        let store = radio.store().unwrap();
+        assert!(store.toggle_favorite(&station).unwrap());
+        {
+            let _guard = store.lock_user_backup();
+            assert!(radio.is_favorite(&station.uuid));
+        }
+        let backup = store.export_user_backup().unwrap();
+        assert!(!radio.toggle_favorite(&station).unwrap());
+        assert!(!radio.is_favorite(&station.uuid));
+        store.restore_user_backup(&backup).unwrap();
+        assert!(radio.is_favorite(&station.uuid));
+        assert!(store.restore_user_backup(b"invalid").is_err());
+        assert!(radio.is_favorite(&station.uuid));
+    }
+
+    #[test]
+    fn reclassification_cancelled_during_preparation_keeps_current() {
+        let fixture = TestDb::new();
+        let service = Arc::new(RadioService::new(
+            fixture.dir.join("radio.db"),
+            Arc::new(RuntimeSettings::new(Default::default())),
+        ));
+        service.store().unwrap();
+        let current = || std::fs::read(fixture.dir.join("radio/CURRENT")).unwrap();
+        let before = current();
+        let radio = Arc::downgrade(&service);
+        let _sub = service.subscribe(move |event| {
+            if matches!(event, RadioEvent::SyncProgress) {
+                let radio = radio.upgrade().unwrap();
+                if radio.sync_progress().phase == "准备" {
+                    radio.cancel_sync();
+                }
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(service.start_sync(SyncKind::Reclassify, move |result| tx.send(result).unwrap()));
+        let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(current(), before);
+        assert_eq!(service.sync_progress().phase, "已停止");
+    }
 }

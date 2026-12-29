@@ -9,10 +9,11 @@ use super::models::{
 use super::user::UserData;
 use crate::core::storage;
 use anyhow::{ensure, Context};
-use parking_lot::Mutex;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use parking_lot::{Mutex, RwLock};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 struct State {
     catalog: Catalog,
@@ -22,6 +23,9 @@ struct State {
 pub struct RadioStore {
     directory: PathBuf,
     state: Mutex<State>,
+    // Published under the writer lock, read independently by GTK/TUI. Share
+    // the immutable map so history writes never rebuild a second set of IDs.
+    favorites: RwLock<Arc<BTreeMap<String, u64>>>,
     _lock: File,
 }
 
@@ -133,6 +137,7 @@ impl RadioStore {
         }
         let store = Self {
             directory,
+            favorites: RwLock::new(user.favorites.clone()),
             state: Mutex::new(State {
                 catalog,
                 generation,
@@ -164,17 +169,24 @@ impl RadioStore {
         )?;
         let result = (|| -> anyhow::Result<()> {
             let bundle = Catalog::open(&bundle_path)?;
+            let mut overrides = classifications(&state, true, &|| false)?;
+            let ids = std::cell::RefCell::new(HashSet::new());
             let incoming = bundle.records().filter_map(|row| {
                 let result = (|| -> anyhow::Result<Option<Record>> {
                     let mut record = row?;
-                    if let Some(previous) = find_record(&state, &record.station.uuid)? {
-                        if previous.station.is_custom {
-                            return Ok(None);
-                        }
-                        if previous.user_curated {
-                            record.curated = previous.curated;
-                            record.user_curated = true;
-                        }
+                    let id = &record.station.uuid;
+                    ids.borrow_mut().insert(id.clone());
+                    if state
+                        .user
+                        .snapshots
+                        .get(id)
+                        .is_some_and(|r| r.station.is_custom)
+                    {
+                        return Ok(None);
+                    }
+                    if let Some(previous) = overrides.remove(id) {
+                        record.curated = previous.entries;
+                        record.user_curated = true;
                     }
                     Ok(Some(record))
                 })();
@@ -185,7 +197,7 @@ impl RadioStore {
                     let record = row?;
                     Ok(
                         if !record.station.uuid.starts_with("cradio:")
-                            && bundle.find(&record.station.uuid)?.is_none()
+                            && !ids.borrow().contains(&record.station.uuid)
                         {
                             Some(record)
                         } else {
@@ -202,8 +214,8 @@ impl RadioStore {
                 &self.directory.join(&generation),
                 incoming.chain(retained),
                 &meta,
-            )?;
-            self.publish(&mut state, generation, next)
+            );
+            self.publish(&mut state, generation, next, &|| false)
         })();
         let _ = std::fs::remove_file(bundle_path);
         result
@@ -432,8 +444,8 @@ impl RadioStore {
                 Ok(record)
             }),
             &state.catalog.meta,
-        )?;
-        self.publish(&mut state, generation, next)
+        );
+        self.publish(&mut state, generation, next, &|| false)
     }
 
     pub fn replace_synced(
@@ -487,6 +499,7 @@ impl RadioStore {
     ) -> anyhow::Result<SyncReport> {
         let mut state = self.state.lock();
         let ids = std::cell::RefCell::new(HashSet::<String>::new());
+        let mut classifications = classifications(&state, false, cancelled)?;
         let incoming = stations.filter_map(|row| {
             let result = (|| -> anyhow::Result<Option<Record>> {
                 ensure!(!cancelled(), "已取消同步");
@@ -503,28 +516,35 @@ impl RadioStore {
                 {
                     return Ok(None);
                 }
-                let previous = find_record(&state, &station.uuid)?;
+                let previous = classifications.remove(&station.uuid).unwrap_or_default();
                 station.is_custom = false;
-                let user_curated = previous.as_ref().is_some_and(|r| r.user_curated);
                 Ok(Some(Record {
                     station,
-                    curated: previous.map(|r| r.curated).unwrap_or_default(),
-                    user_curated,
+                    curated: previous.entries,
+                    user_curated: previous.manual,
                 }))
             })();
             result.transpose()
         });
-        let retained = state.catalog.records().filter_map(|r| match r {
-            _ if cancelled() => Some(Err(anyhow::anyhow!("已取消同步"))),
-            Ok(record)
-                if (merge || keep_bundle && record.station.uuid.starts_with("cradio:"))
-                    && !ids.borrow().contains(&record.station.uuid) =>
-            {
-                Some(Ok(record))
-            }
-            Err(error) => Some(Err(error)),
-            _ => None,
-        });
+        let retained = state
+            .catalog
+            .records()
+            .take(if merge || keep_bundle {
+                state.catalog.count as usize
+            } else {
+                0
+            })
+            .filter_map(|r| match r {
+                _ if cancelled() => Some(Err(anyhow::anyhow!("已取消同步"))),
+                Ok(record)
+                    if (merge || keep_bundle && record.station.uuid.starts_with("cradio:"))
+                        && !ids.borrow().contains(&record.station.uuid) =>
+                {
+                    Some(Ok(record))
+                }
+                Err(error) => Some(Err(error)),
+                _ => None,
+            });
         let generation = generation_name();
         let mut meta = state.catalog.meta.clone();
         meta.extend(versions());
@@ -541,50 +561,101 @@ impl RadioStore {
             &self.directory.join(&generation),
             incoming.chain(retained),
             &meta,
-        )?;
-        ensure!(!cancelled(), "已取消同步");
-        self.publish(&mut state, generation, next)?;
+        );
+        self.publish(&mut state, generation, next, cancelled)?;
         report(&state)
     }
 
     pub fn reclassify_all(&self) -> anyhow::Result<SyncReport> {
+        self.reclassify_cancellable(&|| false)
+    }
+
+    pub(crate) fn reclassify_cancellable(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> anyhow::Result<SyncReport> {
         let mut state = self.state.lock();
+        ensure!(!cancelled(), "已取消同步");
         let generation = generation_name();
         let mut meta = state.catalog.meta.clone();
         meta.extend(versions());
         let next = Catalog::write(
             &self.directory.join(&generation),
             state.catalog.records().map(|record| {
+                ensure!(!cancelled(), "已取消同步");
                 let mut record = record?;
                 reclassify(&mut record.station);
                 Ok(record)
             }),
             &meta,
-        )?;
-        self.publish(&mut state, generation, next)?;
+        );
+        self.publish(&mut state, generation, next, cancelled)?;
         report(&state)
     }
 
-    fn publish(&self, state: &mut State, generation: String, next: Catalog) -> anyhow::Result<()> {
-        // Persist disappearing references before CURRENT so either catalog survives an interrupted update.
-        let mut user = state.user.clone();
-        for id in user
+    // Catalog::write creates the final path before consuming its iterator.
+    // Handle both a failed build and a cancelled publication in one place.
+    fn publish(
+        &self,
+        state: &mut State,
+        generation: String,
+        next: anyhow::Result<Catalog>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> anyhow::Result<()> {
+        let result = next.and_then(|next| self.commit_catalog(state, &generation, next, cancelled));
+        // A directory sync may fail *after* the atomic rename. Only unlink a
+        // generation if CURRENT positively identifies a different one.
+        if result.is_err()
+            && std::fs::read(self.directory.join("CURRENT"))
+                .is_ok_and(|current| current != generation.as_bytes())
+        {
+            let _ = std::fs::remove_file(self.directory.join(generation));
+        }
+        result
+    }
+
+    fn commit_catalog(
+        &self,
+        state: &mut State,
+        generation: &str,
+        next: Catalog,
+        cancelled: &dyn Fn() -> bool,
+    ) -> anyhow::Result<()> {
+        ensure!(!cancelled(), "已取消同步");
+        let mut updated = None;
+        for id in state
+            .user
             .favorites
             .keys()
-            .chain(user.recent.keys())
-            .cloned()
+            .chain(state.user.recent.keys())
             .collect::<BTreeSet<_>>()
         {
-            if next.find(&id)?.is_none() {
-                let record = find_record(state, &id)?.context("用户引用的电台资料丢失")?;
-                user.snapshots.insert(id, record);
+            ensure!(!cancelled(), "已取消同步");
+            if next.find(id)?.is_none() {
+                if let Some(ordinal) = state.catalog.find(id)? {
+                    let user = updated.get_or_insert_with(|| state.user.clone());
+                    user.snapshots
+                        .insert(id.clone(), state.catalog.record(ordinal)?);
+                } else {
+                    ensure!(
+                        state.user.snapshots.contains_key(id),
+                        "用户引用的电台资料丢失"
+                    );
+                }
             }
         }
-        user.save(&self.directory.join("user.bin"))?;
+        // The first durable write starts the commit. Never report cancellation
+        // halfway between preserving disappearing references and switching CURRENT.
+        ensure!(!cancelled(), "已取消同步");
+        if let Some(user) = &updated {
+            user.save(&self.directory.join("user.bin"))?;
+        }
         storage::atomic_write(&self.directory.join("CURRENT"), generation.as_bytes())?;
-        let old = std::mem::replace(&mut state.generation, generation);
+        let old = std::mem::replace(&mut state.generation, generation.to_owned());
         state.catalog = next;
-        state.user = user;
+        if let Some(user) = updated {
+            state.user = user;
+        }
         let _ = std::fs::remove_file(self.directory.join(old));
         Ok(())
     }
@@ -592,24 +663,43 @@ impl RadioStore {
     fn save_user(&self, state: &mut State, mut user: UserData) -> anyhow::Result<()> {
         user.prune();
         user.save(&self.directory.join("user.bin"))?;
+        *self.favorites.write() = user.favorites.clone();
         state.user = user;
         Ok(())
     }
+
     pub fn is_favorite(&self, uuid: &str) -> bool {
-        self.state.lock().user.favorites.contains_key(uuid)
+        self.favorites.read().contains_key(uuid)
     }
     pub fn toggle_favorite(&self, station: &RadioStation) -> anyhow::Result<bool> {
         let mut state = self.state.lock();
-        let mut user = state.user.clone();
-        let favorite = user.favorites.remove(&station.uuid).is_none();
-        if favorite {
-            let time = user.tick();
-            user.favorites.insert(station.uuid.clone(), time);
-            snapshot_external(&state, &mut user, station)?;
+        if !state.user.favorites.contains_key(&station.uuid) {
+            self.insert_favorite(&mut state, station)?;
+            return Ok(true);
         }
+        let mut user = state.user.clone();
+        user.favorites_mut().remove(&station.uuid);
         self.save_user(&mut state, user)?;
-        Ok(favorite)
+        Ok(false)
     }
+
+    pub(crate) fn add_favorite(&self, station: &RadioStation) -> anyhow::Result<bool> {
+        let mut state = self.state.lock();
+        if state.user.favorites.contains_key(&station.uuid) {
+            return Ok(false);
+        }
+        self.insert_favorite(&mut state, station)?;
+        Ok(true)
+    }
+
+    fn insert_favorite(&self, state: &mut State, station: &RadioStation) -> anyhow::Result<()> {
+        let mut user = state.user.clone();
+        let time = user.tick();
+        user.favorites_mut().insert(station.uuid.clone(), time);
+        snapshot_external(state, &mut user, station)?;
+        self.save_user(state, user)
+    }
+
     pub fn record_recent(&self, station: &RadioStation) -> anyhow::Result<()> {
         self.record_recent_if(station, || true).map(drop)
     }
@@ -699,7 +789,7 @@ impl RadioStore {
         let mut state = self.state.lock();
         let mut user = state.user.clone();
         let time = user.tick();
-        user.favorites.insert(station.uuid.clone(), time);
+        user.favorites_mut().insert(station.uuid.clone(), time);
         user.snapshots.insert(
             station.uuid.clone(),
             Record {
@@ -722,7 +812,7 @@ impl RadioStore {
             return Ok(());
         }
         let mut user = state.user.clone();
-        user.favorites.remove(uuid);
+        user.favorites_mut().remove(uuid);
         if user.recent.contains_key(uuid) {
             user.snapshots.get_mut(uuid).unwrap().station.is_custom = false;
         } else {
@@ -757,6 +847,51 @@ fn customs(state: &State) -> impl Iterator<Item = &Record> {
         .values()
         .filter(|r| r.station.is_custom)
 }
+// Sync needs only existing classifications, not whole stations. Scan the old
+// generation once in storage order. Current records supersede saved snapshots,
+// including an explicitly cleared classification.
+#[derive(Default)]
+struct Classification {
+    entries: Vec<RadioCatalogEntry>,
+    manual: bool,
+}
+
+fn classifications(
+    state: &State,
+    manual_only: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> anyhow::Result<HashMap<String, Classification>> {
+    let mut result = HashMap::new();
+    let relevant = |r: &Record| r.user_curated || (!manual_only && !r.curated.is_empty());
+    for (id, snapshot) in &state.user.snapshots {
+        if relevant(snapshot) {
+            result.insert(
+                id.clone(),
+                Classification {
+                    entries: snapshot.curated.clone(),
+                    manual: snapshot.user_curated,
+                },
+            );
+        }
+    }
+    for row in state.catalog.records() {
+        ensure!(!cancelled(), "已取消同步");
+        let record = row?;
+        if relevant(&record) {
+            result.insert(
+                record.station.uuid,
+                Classification {
+                    entries: record.curated,
+                    manual: record.user_curated,
+                },
+            );
+        } else {
+            result.remove(&record.station.uuid);
+        }
+    }
+    Ok(result)
+}
+
 fn find_record(state: &State, id: &str) -> anyhow::Result<Option<Record>> {
     if let Some(ordinal) = state.catalog.find(id)? {
         return Ok(Some(state.catalog.record(ordinal)?));
@@ -930,10 +1065,7 @@ fn reclassify(station: &mut RadioStation) {
     };
 }
 fn report(state: &State) -> anyhow::Result<SyncReport> {
-    let mut domestic = 0usize;
-    for ordinal in 0..state.catalog.count {
-        domestic += usize::from(state.catalog.summary(ordinal)?.is_domestic);
-    }
+    let mut domestic = state.catalog.domestic_count()?;
     domestic += customs(state).filter(|r| r.station.is_domestic).count();
     let unique = state.catalog.count as usize + customs(state).count();
     Ok(SyncReport {

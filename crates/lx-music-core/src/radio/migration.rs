@@ -82,7 +82,7 @@ pub(crate) fn migrate(legacy: &Path, destination: &Path) -> anyhow::Result<(Cata
                 user.recent
                     .insert(station.uuid.clone(), (time, plays.max(0) as u64));
             } else {
-                user.favorites.insert(station.uuid.clone(), time);
+                user.favorites_mut().insert(station.uuid.clone(), time);
             }
             if catalog.find(&station.uuid)?.is_none() {
                 user.snapshots

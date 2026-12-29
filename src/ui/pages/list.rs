@@ -101,16 +101,16 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
     title_line.append(&count);
     head_meta.append(&title_line);
 
-    // Wrap the actions within the song pane when the divider moves or fonts grow.
-    let action_bar = gtk::FlowBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .min_children_per_line(1)
-        .max_children_per_line(5)
-        .column_spacing(6)
-        .row_spacing(4)
-        .halign(Align::Start)
-        .build();
-    action_bar.add_css_class("lx-playlist-actions");
+    let action_bar = gtk::FlowBox::new();
+    action_bar.add_css_class("lx-list-actions");
+    action_bar.set_selection_mode(gtk::SelectionMode::None);
+    // With a minimum of one, GTK 4.14 gives a start-aligned FlowBox
+    // only its widest button's width, even when the full row fits.
+    action_bar.set_min_children_per_line(2);
+    action_bar.set_max_children_per_line(6);
+    action_bar.set_column_spacing(8);
+    action_bar.set_row_spacing(6);
+    action_bar.set_halign(Align::Start);
     let state_l = state.clone();
     let (songs, song_store, visible_songs, visible_list_id) =
         virtual_music_view_styled(&state_l, RowStyle::PLAYLIST);
@@ -144,6 +144,24 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
         }
     });
     action_bar.append(&folder);
+    let update = Button::with_label("更新文件夹");
+    update.add_css_class("lx-pill-white");
+    let win = window.downgrade();
+    let state_update = state.clone();
+    update.connect_clicked(move |_| {
+        use crate::application::commands::folders;
+        if let Some(window) = win.upgrade() {
+            crate::ui::tools::show(
+                &window,
+                &state_update,
+                folders::view(folders::Request::Manage),
+            );
+        }
+    });
+    let update_cell = gtk::FlowBoxChild::new();
+    update_cell.set_child(Some(&update));
+    update_cell.set_visible(false);
+    action_bar.append(&update_cell);
 
     let filter_btn = Button::with_label("筛选");
     filter_btn.add_css_class("lx-pill-white");
@@ -404,6 +422,7 @@ pub(in crate::ui) fn build_list_page(state: &Arc<AppState>, window: &Application
             } else {
                 mark_active_list(&lists_c, &current_list_id);
             }
+            update_cell.set_visible(current_list_id == LIST_LOCAL);
             title_c.set_text(&current_name);
             play_all.set_sensitive(!musics.songs.is_empty());
             if musics.songs.is_empty() {

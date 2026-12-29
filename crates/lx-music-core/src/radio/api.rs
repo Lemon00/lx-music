@@ -1,15 +1,16 @@
-//! Radio Browser HTTP client with IPv4 forcing, mirror IP deduplication, and retries.
+//! Radio Browser HTTP client with expiring, proxy-scoped mirror selection and retries.
 
 use super::classifier::{is_domestic_station, resolve_domestic_province};
 use super::models::{RadioPage, RadioStation};
+use super::playlist::station_routes;
 use crate::core::runtime_settings::RuntimeSettings;
 use parking_lot::Mutex;
 use reqwest::blocking::{Client, ClientBuilder};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_MIRRORS: &[&str] = &[
     "https://de1.api.radio-browser.info",
@@ -107,11 +108,20 @@ impl From<RawStation> for RadioStation {
     }
 }
 
+const MIRROR_TTL: Duration = Duration::from_secs(5 * 60);
+
+struct Mirrors {
+    proxy: String,
+    resolved: Instant,
+    bases: Vec<String>,
+}
+
 pub struct RadioBrowserClient {
     settings: Arc<RuntimeSettings>,
     client_cache: Mutex<Option<(String, Client)>>,
-    mirrors: Mutex<Option<Vec<String>>>,
-    preferred_base: Mutex<Option<String>>,
+    mirrors: Mutex<Option<Mirrors>>,
+    #[cfg(any(test, feature = "test-support"))]
+    test_mirror: Mutex<Option<String>>,
     country_codes: Mutex<HashMap<String, String>>,
 }
 
@@ -121,17 +131,29 @@ impl RadioBrowserClient {
             settings,
             client_cache: Mutex::new(None),
             mirrors: Mutex::new(None),
-            preferred_base: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            test_mirror: Mutex::new(None),
             country_codes: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Pin integration fixtures to a loopback server without public DNS.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn use_test_mirror(&self, addr: std::net::SocketAddr) {
+        assert!(addr.ip().is_loopback());
+        *self.test_mirror.lock() = Some(format!("http://{addr}"));
     }
 
     pub fn client(&self) -> anyhow::Result<Client> {
         let proxy = crate::core::http::proxy_fingerprint(&self.settings.read())?;
 
+        self.client_for(&proxy)
+    }
+
+    fn client_for(&self, proxy: &str) -> anyhow::Result<Client> {
         let mut guard = self.client_cache.lock();
         if let Some((key, cached)) = guard.as_ref() {
-            if key == &proxy {
+            if key == proxy {
                 return Ok(cached.clone());
             }
         }
@@ -141,35 +163,42 @@ impl RadioBrowserClient {
             .user_agent(RADIO_UA)
             .pool_max_idle_per_host(4)
             .no_proxy();
-        if proxy.is_empty() {
-            builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        } else {
-            builder = builder.proxy(reqwest::Proxy::all(&proxy)?);
+        if !proxy.is_empty() {
+            builder = builder.proxy(reqwest::Proxy::all(proxy)?);
         }
         let client = builder.build()?;
-        *guard = Some((proxy, client.clone()));
+        *guard = Some((proxy.to_owned(), client.clone()));
         Ok(client)
     }
 
-    fn resolve_mirrors(&self) -> Vec<String> {
-        let mut guard = self.mirrors.lock();
-        if let Some(cached) = guard.as_ref() {
-            return cached.clone();
+    fn ordered_mirrors(
+        &self,
+        proxy: &str,
+        resolve: impl FnOnce(&[&str]) -> Vec<String>,
+    ) -> (Instant, Vec<String>) {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(base) = self.test_mirror.lock().clone() {
+            return (Instant::now(), vec![base]);
         }
-        let resolved = resolve_reachable_mirrors(DEFAULT_MIRRORS);
-        *guard = Some(resolved.clone());
-        resolved
-    }
-
-    fn ordered_mirrors(&self) -> Vec<String> {
-        let mut list = self.resolve_mirrors();
-        if let Some(best) = self.preferred_base.lock().clone() {
-            if let Some(pos) = list.iter().position(|item| item == &best) {
-                list.remove(pos);
-                list.insert(0, best);
+        if let Some(cached) = self.mirrors.lock().as_ref() {
+            if cached.proxy == proxy && cached.resolved.elapsed() < MIRROR_TTL {
+                return (cached.resolved, cached.bases.clone());
             }
         }
-        list
+        // Never perform a local DNS probe through a proxy, or hold the cache
+        // lock across a slow resolver call. The preferred order expires too.
+        let bases = if proxy.is_empty() {
+            resolve(DEFAULT_MIRRORS)
+        } else {
+            DEFAULT_MIRRORS.iter().map(|s| (*s).to_owned()).collect()
+        };
+        let resolved = Instant::now();
+        *self.mirrors.lock() = Some(Mirrors {
+            proxy: proxy.to_owned(),
+            resolved,
+            bases: bases.clone(),
+        });
+        (resolved, bases)
     }
 
     fn api_get_json<T: serde::de::DeserializeOwned>(
@@ -178,8 +207,10 @@ impl RadioBrowserClient {
         params: &[(&str, String)],
         cancelled: &dyn Fn() -> bool,
     ) -> anyhow::Result<T> {
-        let client = self.client()?;
-        let bases = self.ordered_mirrors();
+        anyhow::ensure!(!cancelled(), "请求已取消");
+        let proxy = crate::core::http::proxy_fingerprint(&self.settings.read())?;
+        let client = self.client_for(&proxy)?;
+        let (resolved, bases) = self.ordered_mirrors(&proxy, resolve_reachable_mirrors);
         let attempts = RETRY_BACKOFF_MS.len().max(bases.len());
         let mut last_err: Option<anyhow::Error> = None;
 
@@ -195,6 +226,7 @@ impl RadioBrowserClient {
             );
             match client
                 .get(&url)
+                .timeout(READ_TIMEOUT)
                 .header("Accept", "application/json")
                 .query(params)
                 .send()
@@ -205,9 +237,19 @@ impl RadioBrowserClient {
                     }
                     match resp.error_for_status() {
                         Ok(ok_resp) => {
-                            let bytes = read_bounded(ok_resp, 16 * 1024 * 1024)?;
+                            let bytes = read_bounded(ok_resp, 16 * 1024 * 1024, cancelled)?;
                             let parsed: T = serde_json::from_slice(&bytes)?;
-                            *self.preferred_base.lock() = Some(base.clone());
+                            anyhow::ensure!(!cancelled(), "请求已取消");
+                            if let Some(cache) = self
+                                .mirrors
+                                .lock()
+                                .as_mut()
+                                .filter(|c| c.resolved == resolved && c.proxy == proxy)
+                            {
+                                if let Some(pos) = cache.bases.iter().position(|s| s == base) {
+                                    cache.bases[..=pos].rotate_right(1);
+                                }
+                            }
                             return Ok(parsed);
                         }
                         Err(err) => {
@@ -225,6 +267,15 @@ impl RadioBrowserClient {
                 );
                 sleep_cancellable(wait, cancelled)?;
             }
+        }
+        // Do not pin the process to a stale DNS result forever. A later request
+        // gets a fresh mirror resolution after the complete attempt set failed.
+        let mut cache = self.mirrors.lock();
+        if cache
+            .as_ref()
+            .is_some_and(|c| c.resolved == resolved && c.proxy == proxy)
+        {
+            *cache = None;
         }
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("radio-browser 请求失败")))
     }
@@ -297,7 +348,7 @@ impl RadioBrowserClient {
             .into_iter()
             .take(limit as usize)
             .map(RadioStation::from)
-            .filter(|s| !s.primary_url().is_empty())
+            .filter(|s| !station_routes(s).is_empty())
             .collect();
         let total = offset as usize + stations.len() + usize::from(has_more);
         Ok(RadioPage {
@@ -326,11 +377,7 @@ impl RadioBrowserClient {
             params.push(("countrycode", code.to_string()));
         }
         let raw: Vec<RawStation> = self.api_get_json("json/stations/search", &params, cancelled)?;
-        Ok(raw
-            .into_iter()
-            .map(RadioStation::from)
-            .filter(|s| !s.primary_url().is_empty())
-            .collect())
+        Ok(raw.into_iter().map(RadioStation::from).collect())
     }
 }
 
@@ -355,14 +402,8 @@ pub fn resolve_reachable_mirrors(candidates: &[&str]) -> Vec<String> {
             format!("{host}:443")
         };
         if let Ok(addrs) = addr_str.to_socket_addrs() {
-            if let Some(v4) = addrs
-                .filter_map(|a| match a {
-                    SocketAddr::V4(v4) => Some(*v4.ip()),
-                    SocketAddr::V6(_) => None,
-                })
-                .next()
-            {
-                if seen_ips.insert(v4) {
+            if let Some(ip) = addrs.map(|addr| addr.ip()).find(|ip| !ip.is_unspecified()) {
+                if seen_ips.insert(ip) {
                     out.push(base.trim_end_matches('/').to_string());
                 }
             }
@@ -378,12 +419,26 @@ pub fn resolve_reachable_mirrors(candidates: &[&str]) -> Vec<String> {
     }
 }
 
-fn read_bounded(resp: reqwest::blocking::Response, limit: usize) -> anyhow::Result<Vec<u8>> {
+fn read_bounded(
+    mut resp: reqwest::blocking::Response,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> anyhow::Result<Vec<u8>> {
     use std::io::Read;
     let mut buf = Vec::new();
-    resp.take((limit + 1) as u64).read_to_end(&mut buf)?;
-    anyhow::ensure!(buf.len() <= limit, "radio-browser 响应超过大小限制");
-    Ok(buf)
+    let mut chunk = [0; 16 * 1024];
+    loop {
+        // A blocking read cannot be interrupted by a generation change. Check
+        // again on return, before retaining bytes, parsing or promoting a mirror.
+        let read = resp.read(&mut chunk);
+        anyhow::ensure!(!cancelled(), "请求已取消");
+        let n = read?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        anyhow::ensure!(buf.len() + n <= limit, "radio-browser 响应超过大小限制");
+        buf.extend_from_slice(&chunk[..n]);
+    }
 }
 
 fn sleep_cancellable(duration: Duration, cancelled: &dyn Fn() -> bool) -> anyhow::Result<()> {
@@ -400,6 +455,71 @@ fn sleep_cancellable(duration: Duration, cancelled: &dyn Fn() -> bool) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_search_stops_during_body_before_parsing_or_retrying() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let api = RadioBrowserClient::new(Arc::new(RuntimeSettings::new(Default::default())));
+        api.ordered_mirrors("", |_| vec![format!("http://{}", server.server_addr())]);
+        let cancelled = AtomicBool::new(false);
+        let request_seen = AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            let search = scope.spawn(|| {
+                api.search_stations("fixture", 1, 50, &|| {
+                    let current = cancelled.load(Ordering::Acquire);
+                    if request_seen.load(Ordering::Acquire) {
+                        let _ = tx.send(());
+                    }
+                    current
+                })
+            });
+            let req = server
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            request_seen.store(true, Ordering::Release);
+            let mut response = req.into_writer();
+            response
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[")
+                .unwrap();
+            response.flush().unwrap();
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            cancelled.store(true, Ordering::Release);
+            let _ = response.write_all(b"]").and_then(|_| response.flush());
+            drop(response);
+            search.join().unwrap()
+        });
+        assert_eq!(result.unwrap_err().to_string(), "请求已取消");
+    }
+
+    #[test]
+    fn audit_proxy_switch_discards_direct_mirrors_without_local_dns() {
+        let settings = Arc::new(RuntimeSettings::new(
+            crate::core::settings::Settings::default(),
+        ));
+        let api = RadioBrowserClient::new(settings.clone());
+        let (_, old) = api.ordered_mirrors("", |_| vec!["https://old.invalid".into()]);
+        assert_eq!(api.ordered_mirrors("", |_| panic!("cache miss")).1, old);
+        api.mirrors.lock().as_mut().unwrap().resolved -= MIRROR_TTL;
+        let (_, new) = api.ordered_mirrors("", |_| vec!["https://new.invalid".into()]);
+        assert_ne!(old, new);
+        settings.update(|s| {
+            s.proxy_enable = true;
+            s.proxy_host = "127.0.0.1".into();
+            s.proxy_port = "9".into();
+        });
+        api.client().unwrap();
+        let proxy = crate::core::http::proxy_fingerprint(&settings.read()).unwrap();
+        assert_eq!(
+            api.ordered_mirrors(&proxy, |_| panic!("local DNS through proxy"))
+                .1,
+            DEFAULT_MIRRORS
+        );
+        assert_eq!(api.ordered_mirrors("", |_| old.clone()).1, old);
+    }
 
     #[test]
     fn converts_raw_station_and_resolves_domestic_province() {

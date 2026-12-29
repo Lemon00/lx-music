@@ -63,7 +63,17 @@ impl HealthMonitor {
                 entry.status.failures = entry.status.failures.saturating_add(1);
                 entry.status.consecutive_failures =
                     entry.status.consecutive_failures.saturating_add(1);
-                entry.status.error = Some(safe_error(&error.to_string()));
+                entry.status.error = Some(
+                    if error
+                        .chain()
+                        .any(|cause| cause.is::<std::io::Error>() || cause.is::<reqwest::Error>())
+                    {
+                        "网络或文件读取失败"
+                    } else {
+                        "播放地址解析失败"
+                    }
+                    .into(),
+                );
                 if entry.status.consecutive_failures >= 3 {
                     entry.blocked_until = now.checked_add(Duration::from_secs(30));
                 }
@@ -76,6 +86,21 @@ impl HealthMonitor {
         }
         entries.push_front(entry);
         entries.truncate(64);
+    }
+    pub fn cooldown_until(&self, api: &str) -> Option<Instant> {
+        let now = Instant::now();
+        self.entries
+            .lock()
+            .iter()
+            .filter(|entry| {
+                entry
+                    .status
+                    .key
+                    .rsplit_once(" / ")
+                    .is_some_and(|(id, _)| id == api)
+            })
+            .filter_map(|entry| entry.blocked_until.filter(|until| *until > now))
+            .max()
     }
     pub fn reset(&self) {
         for entry in self.entries.lock().iter_mut() {
@@ -98,21 +123,6 @@ impl HealthMonitor {
             })
             .collect()
     }
-}
-fn safe_error(text: &str) -> String {
-    text.split_whitespace()
-        .map(|part| {
-            if part.contains("://") {
-                "[地址已隐藏]"
-            } else {
-                part
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(256)
-        .collect()
 }
 #[cfg(test)]
 mod tests {

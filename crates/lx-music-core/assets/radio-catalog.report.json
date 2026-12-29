@@ -1,18 +1,52 @@
 {
-  "bytes": 360443,
+  "bytes": 359638,
   "report": {
-    "chinese_names": 999,
+    "chinese_names": 992,
     "duplicates": 0,
     "excluded_arabic": 3,
     "excluded_region": 5,
     "missing_names": 0,
-    "rejected": [],
+    "rejected": [
+      [
+        7,
+        "仅有临时会话线路"
+      ],
+      [
+        13,
+        "仅有临时会话线路"
+      ],
+      [
+        287,
+        "仅有临时会话线路"
+      ],
+      [
+        2689,
+        "仅有临时会话线路"
+      ],
+      [
+        2963,
+        "仅有临时会话线路"
+      ],
+      [
+        7621,
+        "仅有临时会话线路"
+      ],
+      [
+        7622,
+        "仅有临时会话线路"
+      ],
+      [
+        7623,
+        "仅有临时会话线路"
+      ]
+    ],
     "rows": 4670,
+    "temporary_urls": 8,
     "unknown_country": 3094,
-    "unknown_language": 4662,
-    "unmatched": 0,
+    "unknown_language": 4654,
+    "unmatched": 8,
     "unsupported_urls": 0
   },
-  "revision": "7d7a8012736fe1122251aa6c8d30fa395b73d79c73e5055e87cececf26c0f7cd",
-  "stations": 4662
+  "revision": "3bb1304aa750d2cf6b592acdb0e9dac873bdf3c3ebc5078988d6aefd1e484188",
+  "stations": 4654
 }

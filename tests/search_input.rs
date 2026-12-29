@@ -15,6 +15,11 @@ use lx_music_gtk::{
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[path = "../src/ui/native_window.rs"]
+mod native_window;
+
 struct TestDirectory(PathBuf);
 
 impl Drop for TestDirectory {
@@ -114,19 +119,19 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
         return;
     }
     let filter = ui::local_audio_filter();
+    let info = gio::FileInfo::new();
     for name in [
-        "demo.FLAC",
-        "demo.fLaC",
-        "wave.WAV",
-        "long.WaVe",
+        "song.MP3",
+        "song.FlAc",
+        "song.WAV",
+        "song.wave",
+        "song.WaVe",
         "book.M4B",
     ] {
-        let info = gio::FileInfo::new();
         info.set_display_name(name);
-        assert!(filter.match_(&info), "audio filter excluded {name}");
+        assert!(filter.match_(&info), "{name}");
     }
-    let info = gio::FileInfo::new();
-    info.set_display_name("demo.flac.txt");
+    info.set_display_name("song.wav.txt");
     assert!(!filter.match_(&info));
     let directory = TestDirectory(
         std::env::temp_dir().join(format!("lx-search-input-{}", uuid::Uuid::new_v4())),
@@ -183,7 +188,39 @@ fn toolbar_suggestions_preserve_input_and_dismissal() {
             .unwrap()
             .has_css_class("active")
     );
-    assert_compact_library(&fixture.window, &state);
+    let update = button_with_label(&fixture.window, "更新文件夹").unwrap();
+    assert!(update.is_mapped());
+    assert_local_actions_fit(&fixture.window, &state);
+    update.emit_clicked();
+    settle();
+    let panel = gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Window>().ok())
+        .find(|w| w.title().as_deref() == Some("命令与曲库工具"))
+        .unwrap();
+    let folder = find_widget::<gtk::Entry>(&panel, "lx-folder-input").unwrap();
+    assert!(folder.is_mapped());
+    let root = directory.0.join("empty");
+    std::fs::create_dir(&root).unwrap();
+    folder.set_text(root.to_str().unwrap());
+    folder.emit_activate();
+    let results = find_widget::<gtk::ListBox>(&panel, "lx-command-results").unwrap();
+    wait_until(
+        || {
+            results.row_at_index(0).is_some_and(|row| {
+                find_widget::<gtk::Label>(&row, "lx-command-row-title")
+                    .is_some_and(|label| label.text().contains("记住此目录"))
+            })
+        },
+        "folder preview did not load",
+    );
+    results.emit_by_name::<()>("row-activated", &[&results.row_at_index(0).unwrap()]);
+    assert!(find_widget::<gtk::Box>(&panel, "lx-command-confirmation")
+        .unwrap()
+        .is_visible());
+    panel.close();
+    settle();
+    assert!(state.db.music_folders().unwrap().is_empty());
     assert_library_split_resize(&fixture.window, &state);
     let entry = find_widget::<gtk::Entry>(&fixture.window, "lx-search-field").unwrap();
     let popover = find_widget::<gtk::Popover>(&entry, "lx-suggest-pop").unwrap();
@@ -498,50 +535,84 @@ fn assert_song_columns(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
     settle();
 }
 
-#[cfg(target_os = "windows")]
-#[allow(dead_code)]
-#[path = "../src/ui/native_window.rs"]
-mod native_window;
-
-fn assert_compact_library(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
-    let original = state.settings_snapshot();
-    state.update_settings(|s| s.font_size = 32);
-    window.set_default_size(820, 540);
-    settle();
-    #[cfg(target_os = "windows")]
-    native_window::resize_client(window, 820, 540);
-    settle();
-    assert!(
-        window.width() <= 840,
-        "test needs a narrow window, got {}",
-        window.width()
-    );
-    let split = find_widget::<gtk::Paned>(window, "lx-library-split").unwrap();
-    let pane = split.end_child().unwrap();
-    let batch = button_with_label(&pane, "批量").unwrap();
-    let count = find_widget::<gtk::Label>(&pane, "lx-page-count").unwrap();
-    let folder = find_widget::<gtk::Button>(&pane, "lx-import-folder").unwrap();
-    capture_dialog(window.upcast_ref(), "compact-library");
-    for widget in [
-        batch.upcast::<gtk::Widget>(),
-        count.upcast(),
-        folder.upcast(),
-    ] {
-        let bounds = widget.compute_bounds(&pane).unwrap();
-        assert!(
-            widget.is_mapped()
-                && bounds.x() >= 0.0
-                && bounds.x() + bounds.width() <= pane.width() as f32 + 1.0,
-            "{} outside {}px library pane: {bounds:?}",
-            widget.widget_name(),
-            pane.width()
+fn assert_local_actions_fit(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
+    let resize = |width, height| {
+        window.set_default_size(width, height);
+        #[cfg(target_os = "windows")]
+        native_window::resize_client(window, width, height);
+        wait_until(
+            || window.width() == width && window.height() == height,
+            "window did not resize for the playlist actions",
         );
+        settle();
+    };
+    let original = state.settings.snapshot();
+    let stack = find_widget::<gtk::Stack>(window, "lx-content").unwrap();
+    let page = stack.visible_child().unwrap();
+    let split = find_widget::<gtk::Paned>(&page, "lx-library-split").unwrap();
+    let pane = split.end_child().unwrap();
+    let initial_position = split.position();
+    for (width, height, font_size, narrow_pane) in [
+        (820, 540, 32, false),
+        (820, 540, 32, true),
+        (820, 540, 20, false),
+        (1280, 760, 20, false),
+    ] {
+        state.update_settings(|s| s.font_size = font_size);
+        resize(width, height);
+        split.set_position(if narrow_pane {
+            split.property::<i32>("max-position")
+        } else {
+            initial_position
+        });
+        settle();
+        if narrow_pane {
+            capture_dialog(window.upcast_ref(), "narrow-library");
+        } else if width == 820 && font_size == 32 {
+            capture_dialog(window.upcast_ref(), "compact-library");
+        }
+        let first_y = button_with_label(&page, "播放全部")
+            .unwrap()
+            .compute_bounds(&pane)
+            .unwrap()
+            .y();
+        for name in [
+            "播放全部",
+            "导入歌曲",
+            "导入文件夹",
+            "更新文件夹",
+            "筛选",
+            "批量",
+        ] {
+            let button = button_with_label(&page, name).unwrap();
+            let rect = button.compute_bounds(&pane).unwrap();
+            let screen = button.compute_bounds(window).unwrap();
+            if width == 1280 {
+                assert_eq!(
+                    rect.y(),
+                    first_y,
+                    "{name} should share a row with 播放全部 at {width}px, font {font_size}, pane {}px",
+                    pane.width()
+                );
+            }
+            assert!(
+                button.is_mapped()
+                    && rect.width() >= button.measure(gtk::Orientation::Horizontal, -1).0 as f32
+                    && rect.height() > 0.0
+                    && rect.x() >= 0.0
+                    && rect.y() >= 0.0
+                    && rect.x() + rect.width() <= pane.width() as f32
+                    && rect.y() + rect.height() <= pane.height() as f32
+                    && screen.x() + screen.width() <= window.width() as f32
+                    && screen.y() + screen.height() <= window.height() as f32,
+                "{name} at {width} font {font_size}: {screen:?} in window, {rect:?} in pane {}x{}",
+                pane.width(),
+                pane.height()
+            );
+        }
     }
     state.update_settings(|s| s.font_size = original.font_size);
-    window.set_default_size(original.window_width, original.window_height);
-    #[cfg(target_os = "windows")]
-    native_window::resize_client(window, original.window_width, original.window_height);
-    settle();
+    resize(original.window_width, original.window_height);
 }
 
 fn assert_library_split_resize(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
@@ -897,16 +968,16 @@ fn capture_widget(window: &gtk::Widget, name: &str) {
     std::fs::create_dir_all(&directory).unwrap();
     // A stylesheet change can invalidate the cached widget node before the
     // next frame. Request a draw and wait for GTK, rather than capture timing.
+    let paintable = gtk::WidgetPaintable::new(Some(window));
     let node = (0..10)
         .find_map(|_| {
             window.queue_draw();
             settle();
-            let paintable = gtk::WidgetPaintable::new(Some(window));
             let snapshot = gtk::Snapshot::new();
             paintable.snapshot(&snapshot, window.width() as f64, window.height() as f64);
             snapshot.to_node()
         })
-        .expect("dialog should have a painted frame");
+        .unwrap_or_else(|| panic!("{name} should have a painted frame"));
     let renderer = gtk::gsk::CairoRenderer::new();
     renderer
         .realize(Option::<&gtk::gdk::Surface>::None)
@@ -954,19 +1025,20 @@ fn assert_detail_updates_after_lyric_edits(window: &gtk::ApplicationWindow, stat
         },
     );
     state.goto_page(Page::PlayDetail);
-    settle();
-    let before = find_widget::<gtk::Button>(window, "lx-detail-lyric-btn").unwrap();
+    let lyric_button = || find_widget::<gtk::Button>(window, "lx-detail-lyric-btn");
+    wait_until(|| lyric_button().is_some(), "lyric line did not appear");
+    let before = lyric_button().unwrap();
     assert!(before.has_css_class("active"));
     state
         .player
         .adjust_lyric_offset("detail-fixture", Some(1200))
         .unwrap();
-    settle();
-    let after = find_widget::<gtk::Button>(window, "lx-detail-lyric-btn").unwrap();
-    assert_ne!(
-        before, after,
-        "seek handlers must be rebuilt with adjusted timestamps"
+    // LyricChanged reaches GTK through the player event worker and an idle callback.
+    wait_until(
+        || lyric_button().is_some_and(|button| button != before),
+        "seek handlers must be rebuilt with adjusted timestamps",
     );
+    let after = lyric_button().unwrap();
     assert!(
         !after.has_css_class("active"),
         "the shifted line has not started yet"

@@ -1,7 +1,6 @@
 # 阶段 1 工作区修改校验报告（2026-12-10）
 
-> 校验范围：当前工作区全部 28 个已修改文件、12 个新增源码/文档/工作流文件及未跟踪杂项文件（覆盖播放诊断、电台线路偏好与状态、音频输出设备切换、本地 ReplayGain、智能歌单、统一备份与恢复、天青色主题与界面调整、`.github/workflows/tests.yml`）。
-> 校验原则：**只检不改**，本轮仅输出校验结论与后续修复清单，未改动任何源码、测试或配置文件。
+> 历史记录，仅描述 2026-12-10 的工作区，不是当前待办。现行验证步骤见[测试与回归](testing.md)，界面验收见[UI 实现说明](ui-implementation.md)。
 
 ## 总体结论
 
@@ -19,8 +18,8 @@
 | 宿主 Shim 离线回归 | `node scripts/test-bootstrap.mjs` | **通过** | 全部检查通过（退出码 0） |
 | 数据库迁移回归 | `python scripts/test-db-migration.py` | **通过** | 2/2 用例通过（退出码 0） |
 | CSS 主题占位符校验 | 静态比对 `src/ui/theme.rs` 与 `src/ui/theme/interface.css` 中的 `@TOKEN@` | **通过** | 所有 CSS 占位符与替换键 100% 匹配，无漏替换或冗余替换 |
-| Rust 代码格式检查 | `cargo fmt --all -- --check` | **未通过** | 6 个文件格式不合规（见 P2-8） |
-| Markdown 断链扫描 | 扫描 `README.md` 与 `docs/*.md` 相对路径链接 | **未通过** | 检出 8 处断链（见 P2-10） |
+| Rust 代码格式检查 | `cargo fmt --all -- --check` | **未通过** | 6 个文件格式不合规 |
+| Markdown 断链扫描 | 扫描 `README.md` 与 `docs/*.md` 相对路径链接 | **未通过** | 检出 8 处断链 |
 | Core / TUI / GTK 测试运行 | `cargo test --locked -p lx-music-core -p lx-music-tui --all-targets` / `-Stage theme` | **运行受限** | 编译成功，但当前非交互终端执行测试 exe 均报 `0xc0000142 (STATUS_DLL_INIT_FAILED)`，非代码编译问题，待本地正常终端或 CI 补跑 |
 | `cargo clippy` 静态检查 | `cargo clippy --offline --locked --workspace --all-targets` | **未运行** | 本机 `stable-x86_64-pc-windows-gnu` 未安装 `cargo-clippy.exe` |
 | 四场景性能与实机设备验收 | `bench-lightweight.ps1` / `profile-playback.py` / 声卡热插拔 | **待完成** | 需结合本轮修改在本地实机环境补齐 |
@@ -92,72 +91,8 @@
 
 ---
 
-## 四、P2 问题（仓库卫生、CI 门禁与文档断链 — 阶段 1 发版前必须收口）
+## 四、当时的工程检查（P2）
 
-### 7. 未跟踪杂项与无关脚本风险
+当时还发现了四类工程问题：未跟踪的本机工具混入交付范围、格式与换行不一致、CI 覆盖不足、文档断链。以上是历史检查结果，不等同于当前功能缺陷。工作流和回归命令分别以 [tests.yml](../.github/workflows/tests.yml) 和[测试与回归](testing.md)为准。
 
-- **检出内容**：
-  - `loop_atomcode_login.py`（3,639 字节）：本地自动化辅助脚本，与本项目无关，**严禁误提交**。
-  - `.atomcode/`、`.security/`：本地工具目录，当前未在 `.gitignore` 中配置忽略。
-  - `docs/ui-preview/LX-Music-new.html`（220,814 字节）：未跟踪的新版界面原型，需明确是替换 `docs/ui-preview/index.html`、作为新参考归档，还是清理出工作区。
-
-### 8. 代码格式未通过 `rustfmt` 与 CRLF 换行警告
-
-- **`cargo fmt --all -- --check` 失败文件（共 6 个）**：
-  - `build.rs`
-  - `crates/lx-music-core/src/application/backup.rs`
-  - `crates/lx-music-core/src/core/db/smart.rs`
-  - `crates/lx-music-core/src/core/db.rs`
-  - `crates/lx-music-core/src/player/control_tests.rs`
-  - `crates/lx-music-tui/src/widgets.rs`
-- **CRLF/LF 混用警告（4 个文件）**：`crates/lx-music-core/src/radio/user.rs`、`src/ui/components/queue_drawer.rs`、`src/ui/theme.rs`、`src/ui/theme/interface.css`。建议新增 `.gitattributes` 统一源码与脚本的换行符策略。
-
-### 9. CI 门禁覆盖不足与禁用工作流残留
-
-- **位置**：`.github/workflows/tests.yml`、`.github/workflows/ci.yml.disabled`
-- **问题描述**：
-  - 新增的 `tests.yml` 仅执行 `lx-music-core` 与 `lx-music-tui` 测试，尚未纳入 `cargo fmt --check`、`cargo clippy`、`node scripts/test-bootstrap.mjs`、`python3 scripts/test-db-migration.py`，也未恢复 Linux `xvfb-run` 下的 GTK 编译与界面集成测试。
-  - 仓库仍残留 `.github/workflows/ci.yml.disabled`（内含旧产物名 `lx-music-gtk-linux-x64.tar.gz`），建议合并所需检查步骤到 `tests.yml` 后清理该禁用文件。
-
-### 10. 文档断链（8 处）与旧路线图基线滞后
-
-- **断链清单**：
-  - `README.md`（3 处）：`lightweight_feature_roadmap.md`、`docs/linux-performance-2026-11-27.md`、`docs/productivity-features-2026-12-07.md`（正文亦引用了同批不存在的日期归档文档）。
-  - `docs/long-term-feature-roadmap.md`（5 处）：`product-analysis-and-roadmap.md`（出现 2 处）、`../lightweight_feature_roadmap.md`、`roadmap-code-review-2026-12-07.md`、`productivity-features-2026-12-07.md`。
-- **同步建议**：清理或更正指向已删除/未创建文档的链接，并按当前实际已落地的模块（`M3U`、内嵌封面、手动歌词、命令面板、ReplayGain、输出设备、智能歌单、统一备份）同步更新路线图中的“当前状态”。
-
----
-
-## 五、建议的修复顺序、提交拆分与验收清单
-
-### 建议修复顺序
-1. **先修 P0（1, 2）**：恢复音频线程暂停零唤醒语义并补齐 `idx_music_id` 索引。
-2. **再修 P1（3–5）与确认（6）**：消除 `restore_backup` 双写盘与锁窗口竞态、补齐校验边界、修正 `stream.rs` 取消阶段上报与 `features.rs` 细节，并通过视觉截图确认主题与字号缩放效果。
-3. **最后收口 P2（7–10）**：清理 `loop_atomcode_login.py` 等杂项、完善 `.gitignore` 与 `.gitattributes`、运行 `cargo fmt`、补全 `.github/workflows/tests.yml` 门禁并修复 8 处文档断链。
-
-### 建议分拆提交（Commit Plan）
-1. `feat(player): add playback diagnostics, route selection, device switching and ReplayGain`（含 `audio.rs`、`devices.rs`、`diagnostics.rs`、`replaygain.rs`、`stream.rs`、`control_tests.rs`、`test_support.rs` 等）
-2. `feat(core): add smart playlists and unified backup/restore`（含 `db/smart.rs`、`db/backup.rs`、`application/backup.rs`、`commands/features.rs`、`radio/*` 等）
-3. `feat(ui,theme): introduce tianqing palette and wire playback/backup tools`（含 `build.rs`、`settings.rs`、`src/ui/*`、`crates/lx-music-tui/src/theme.rs`、`tests/*`）
-4. `chore(ci,docs): enable workspace checks, format files and fix doc links`（含 `.github/workflows/tests.yml`、`.gitignore`/`.gitattributes`、`docs/*`、`README.md`）
-
-### 阶段 1 发版前本地必跑验收命令
-```powershell
-# 1. 格式与静态检查
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets
-
-# 2. 核心、TUI 与脚本回归
-cargo test --locked -p lx-music-core -p lx-music-tui --all-targets
-node scripts/test-bootstrap.mjs
-python scripts/test-db-migration.py
-
-# 3. GTK4 主题、界面截图与构建验证（需正常桌面会话 + MSYS2 GTK4）
-pwsh ./scripts/verify-interface.ps1 -Stage theme
-pwsh ./scripts/verify-interface.ps1 -Stage ui
-pwsh ./scripts/verify-interface.ps1 -Stage build
-
-# 4. 四场景性能基线与实机设备测试
-pwsh ./scripts/bench-lightweight.ps1
-# 以及 Linux/Windows 实机验证：空闲 / 暂停 / 播放 / 最小化托盘 + 声卡/蓝牙热切换与拔插
-```
+发布前的实机项目包括空闲、暂停、播放、最小化到托盘四种场景，以及声卡和蓝牙设备切换。合成数据与虚拟显示测试不覆盖这些项目。

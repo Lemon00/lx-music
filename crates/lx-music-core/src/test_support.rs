@@ -1,5 +1,5 @@
 //! Isolated storage for unit tests; never reads the user's configuration paths.
-use crate::core::db::Db;
+use crate::core::{db::Db, paths::portable_path};
 use std::{path::PathBuf, sync::Arc};
 
 pub struct TestDb {
@@ -12,6 +12,9 @@ impl TestDb {
         let dir = std::env::temp_dir().join(format!("lx-architecture-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = Arc::new(Db::open(dir.join("test.sqlite")).unwrap());
+        // TEMP may use a short name or a junction. Match the canonical parent
+        // used by imports, but keep literal dot components in test paths.
+        let dir = portable_path(db.path().parent().unwrap());
         Self { db: Some(db), dir }
     }
 

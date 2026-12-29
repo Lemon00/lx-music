@@ -249,6 +249,28 @@ impl Default for LyricSnapshot {
     }
 }
 
+fn radio_line(station: &str, live_title: Option<&str>) -> String {
+    match live_title.map(str::trim).filter(|title| !title.is_empty()) {
+        Some(title) => format!("{station} · {title}"),
+        None => station.to_owned(),
+    }
+}
+
+#[test]
+fn desktop_radio_line_redraws_on_icy_changes_and_clears_blank_titles() {
+    let snapshot = |title| LyricSnapshot {
+        line: radio_line("本机电台", title),
+        ..Default::default()
+    };
+    let station = snapshot(None);
+    let track = snapshot(Some("  凌晨两点  "));
+    assert_eq!(station.line, "本机电台");
+    assert_eq!(track.line, "本机电台 · 凌晨两点");
+    assert_eq!(station.draw_key(), snapshot(Some("  ")).draw_key());
+    assert_ne!(track.draw_key(), snapshot(Some("下一曲")).draw_key());
+    assert_ne!(station.draw_key(), track.draw_key());
+}
+
 fn build_snapshot_locked(
     state: &Arc<AppState>,
     settings: &crate::core::settings::Settings,
@@ -257,7 +279,13 @@ fn build_snapshot_locked(
     let lines = state.player.lyric_lines(settings.is_play_lxlrc);
     let pos = state.player.position_ms();
     let idx = current_line(&lines, pos);
-    let (mut line, progress) = if let Some(l) = lines.get(idx).filter(|line| line.time_ms <= pos) {
+    let (mut line, progress) = if let Some(crate::player::ActiveMedia::Radio {
+        station,
+        live_title,
+    }) = state.player.active_media()
+    {
+        (radio_line(&station.name, live_title.as_deref()), 0.0)
+    } else if let Some(l) = lines.get(idx).filter(|line| line.time_ms <= pos) {
         let p = if l.words.is_empty() {
             let start = l.time_ms;
             let end = lines

@@ -189,7 +189,11 @@ impl MusicInfo {
         if self.source != Source::Local {
             return None;
         }
-        self.meta.as_ref()?.get("lxLocalFingerprint")?.as_str()
+        self.meta
+            .as_ref()?
+            .get("lxLocalFingerprint")?
+            .as_str()
+            .filter(|value| !value.is_empty())
     }
 
     pub fn local(
@@ -509,6 +513,7 @@ impl UserApiInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingTab {
     Basic,
+    Source,
     Play,
     PlayDetail,
     DesktopLyric,
@@ -531,6 +536,7 @@ impl SettingTab {
     pub fn all() -> &'static [(SettingTab, &'static str)] {
         &[
             (Self::Basic, "基本设置"),
+            (Self::Source, "音源设置"),
             (Self::Play, "播放设置"),
             (Self::PlayDetail, "播放详情页"),
             (Self::DesktopLyric, "桌面歌词"),

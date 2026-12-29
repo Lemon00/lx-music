@@ -34,6 +34,7 @@ pub struct NavigationState {
     pub radio_group: Mutex<String>,
     pub radio_query: Mutex<String>,
     pub radio_online: AtomicBool,
+    pub radio_all_local: AtomicBool,
     pub radio_page: AtomicU32,
 }
 
@@ -62,6 +63,7 @@ impl NavigationState {
             radio_group: Mutex::new(String::new()),
             radio_query: Mutex::new(String::new()),
             radio_online: AtomicBool::new(false),
+            radio_all_local: AtomicBool::new(false),
             radio_page: AtomicU32::new(1),
         }
     }

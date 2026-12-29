@@ -139,16 +139,10 @@ fn clearing_terminal_search_discards_visible_and_pending_results() {
 }
 
 fn with_app(test: impl FnOnce(&mut App, &Receiver<AsyncMsg>)) {
-    let dir = std::env::temp_dir().join(format!(
-        "lx-tui-search-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let db = Arc::new(Db::open(dir.join("test.sqlite")).unwrap());
+    // Concurrent tests can see the same Windows clock tick. Reserve a fresh
+    // directory for each database before opening any SQLite connections.
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Db::open(dir.path().join("test.sqlite")).unwrap());
     let songs: Vec<_> = (0..201)
         .map(|i| MusicInfo {
             id: format!("song-{i:03}"),
@@ -178,7 +172,7 @@ fn with_app(test: impl FnOnce(&mut App, &Receiver<AsyncMsg>)) {
         settings,
         sources,
         player,
-        SettingsFile::new(dir.join("config.json")),
+        SettingsFile::new(dir.path().join("config.json")),
     );
     let (tx, rx) = crossbeam_channel::unbounded();
     let mut app = App::new(state.clone(), tx, true);
@@ -193,12 +187,6 @@ fn with_app(test: impl FnOnce(&mut App, &Receiver<AsyncMsg>)) {
     test(&mut app, &rx);
     finish_load(&mut app, &rx);
     state.player.shutdown();
-    drop(app);
-    drop(rx);
-    drop(state);
-    // A discarded stale request can still be releasing its Arc<Db>. The tests
-    // only own this newly created fixture; Windows may defer its deletion.
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn finish_load(app: &mut App, rx: &Receiver<AsyncMsg>) {
@@ -752,6 +740,93 @@ fn closing_and_reopening_the_same_songlist_discards_late_results() {
 }
 
 #[test]
+fn empty_intermediate_pages_can_be_crossed_manually_without_auto_fetching() {
+    with_app(|app, _| {
+        app.tab = Tab::SongList;
+        let songs = app.playlist_songs.clone();
+        let empty = || {
+            Ok(MusicPage {
+                songs: vec![],
+                has_more: true,
+            })
+        };
+        app.open_songlist_detail(offline_songlist());
+        songlist_result(app, empty());
+        assert!(!app.songlist_loading && app.songlist_has_more);
+        key(app, KeyCode::PageDown);
+        assert_eq!(app.songlist_requested_page, 2);
+        songlist_result(app, Ok(MusicPage::default()));
+        assert!(!app.songlist_has_more);
+
+        app.open_songlist_detail(offline_songlist());
+        songlist_result(
+            app,
+            Ok(MusicPage {
+                songs: songs[..100].to_vec(),
+                has_more: true,
+            }),
+        );
+        app.songlist_detail_idx = 59;
+        key(app, KeyCode::Char('c'));
+        songlist_result(app, empty());
+        assert_eq!(
+            (app.loaded_pages.count(), app.songlist_detail_idx),
+            (100, 59)
+        );
+        assert!(!app.songlist_loading);
+        key(app, KeyCode::PageDown);
+        songlist_result(app, empty());
+        assert!(!app.songlist_loading && app.songlist_has_more);
+        key(app, KeyCode::PageDown);
+        assert!(app.songlist_loading);
+        assert_eq!(app.songlist_requested_page, 3);
+        songlist_result(app, Err(anyhow::anyhow!("timeout")));
+        key(app, KeyCode::Char('r'));
+        assert_eq!(app.songlist_requested_page, 3);
+        songlist_result(
+            app,
+            Ok(MusicPage {
+                songs: songs[100..105].to_vec(),
+                has_more: false,
+            }),
+        );
+        assert_eq!((app.songlist_page, app.loaded_pages.count()), (3, 5));
+        assert!(!app.songlist_has_more);
+        key(app, KeyCode::PageUp);
+        songlist_result(app, empty());
+        key(app, KeyCode::PageUp);
+        assert_eq!(app.songlist_requested_page, 1);
+    });
+}
+
+#[test]
+fn terminal_empty_append_closes_continuation_without_changing_selection() {
+    with_app(|app, _| {
+        app.tab = Tab::SongList;
+        app.open_songlist_detail(offline_songlist());
+        songlist_result(
+            app,
+            Ok(MusicPage {
+                songs: app.playlist_songs[..100].to_vec(),
+                has_more: true,
+            }),
+        );
+        app.songlist_detail_idx = 73;
+        key(app, KeyCode::Char('c'));
+        songlist_result(app, Ok(MusicPage::default()));
+        assert_eq!(
+            (app.songlist_detail_idx, app.loaded_pages.count()),
+            (73, 100)
+        );
+        assert_eq!(app.loaded_pages.next(), None);
+        assert!(!app.songlist_has_more && !app.appending);
+        key(app, KeyCode::Char('c'));
+        key(app, KeyCode::PageDown);
+        assert!(!app.songlist_loading);
+    });
+}
+
+#[test]
 fn songlist_pagination_retries_and_keeps_the_last_good_selection() {
     with_app(|app, _| {
         app.tab = Tab::SongList;
@@ -762,6 +837,11 @@ fn songlist_pagination_retries_and_keeps_the_last_good_selection() {
             has_more: true,
         };
         songlist_result(app, Ok(first_page()));
+        let old_cache = app.detail_cache.clone();
+        key(app, KeyCode::Char('r'));
+        assert!(!Arc::ptr_eq(&old_cache, &app.detail_cache));
+        songlist_result(app, Ok(first_page()));
+        let cache = app.detail_cache.clone();
         key(app, KeyCode::Down);
         key(app, KeyCode::PageDown);
         let requested = app.songlist_gen.load(Ordering::Relaxed);
@@ -774,6 +854,7 @@ fn songlist_pagination_retries_and_keeps_the_last_good_selection() {
         assert_eq!((app.songlist_page, app.songlist_detail_idx), (1, 1));
         assert!(!app.songlist_loading && app.songlist_has_more);
         key(app, KeyCode::Char('r'));
+        assert!(Arc::ptr_eq(&cache, &app.detail_cache));
         assert_eq!(app.songlist_requested_page, 2);
         assert!(app.songlist_loading);
         songlist_result(
@@ -1017,5 +1098,262 @@ fn lightweight_mode_disables_fx_and_slows_lyric_redraw_without_mutating_settings
         app.on_async(AsyncMsg::SettingsChanged);
         assert!(!app.fx.fx_enabled);
         assert_eq!(app.playing_redraw_ms(), 1000);
+    });
+}
+
+#[test]
+fn append_retry_keeps_page_selection_and_plays_only_explicitly_loaded_rows() {
+    with_app(|app, _| {
+        app.tab = Tab::SongList;
+        app.open_songlist_detail(offline_songlist());
+        let songs = app.playlist_songs.clone();
+        songlist_result(
+            app,
+            Ok(MusicPage {
+                songs: songs[..100].to_vec(),
+                has_more: true,
+            }),
+        );
+        app.songlist_detail_idx = 98;
+        key(app, KeyCode::Char('c'));
+        let stale = app.songlist_gen.load(Ordering::Relaxed);
+        key(app, KeyCode::Char('c'));
+        assert_eq!(stale, app.songlist_gen.load(Ordering::Relaxed));
+        songlist_result(app, Err(anyhow::anyhow!("offline")));
+        assert_eq!(app.loaded_pages.count(), 100);
+        key(app, KeyCode::Char('r'));
+        songlist_result(
+            app,
+            Ok(MusicPage {
+                songs: songs[100..200].to_vec(),
+                has_more: true,
+            }),
+        );
+        app.on_async(AsyncMsg::SongListDetailDone {
+            gen: stale,
+            result: Ok(MusicPage::default()),
+        });
+        key(app, KeyCode::Char('c'));
+        assert_eq!(app.songlist_requested_page, 3);
+        songlist_result(
+            app,
+            Ok(MusicPage {
+                songs: songs[200..].to_vec(),
+                has_more: false,
+            }),
+        );
+        assert_eq!(app.songlist_detail_idx, 98);
+        assert_eq!(app.loaded_pages.count(), 201);
+        assert!(app.state.player.queue().is_empty());
+        key(app, KeyCode::Enter);
+        assert_eq!(app.state.player.queue_len(), 100);
+        key(app, KeyCode::Char('g'));
+        assert_eq!(app.state.player.queue_len(), 201);
+        assert_eq!(app.state.player.queue()[100].id, "song-100");
+        key(app, KeyCode::Esc);
+        assert_eq!(app.loaded_pages.count(), 0);
+    });
+}
+
+#[test]
+fn folder_shortcuts_cancel_and_confirm_before_remembering() {
+    with_app(|app, rx| {
+        let dir = app.state.db.path().parent().unwrap().join("empty music");
+        std::fs::create_dir(&dir).unwrap();
+        for commit in [false, true] {
+            app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+            key(app, KeyCode::F(7));
+            finish_tools(app, rx);
+            for ch in dir.to_str().unwrap().chars() {
+                key(app, KeyCode::Char(ch));
+            }
+            key(app, KeyCode::Enter);
+            finish_tools(app, rx);
+            assert!(app.tools.as_ref().unwrap().page.title.contains("新增 0"));
+            key(app, KeyCode::Enter);
+            assert!(app.tools.as_ref().unwrap().confirmation.is_some());
+            assert!(app.state.db.music_folders().unwrap().is_empty());
+            if commit {
+                key(app, KeyCode::Enter);
+                finish_tools(app, rx);
+                assert_eq!(
+                    app.state.db.music_folders().unwrap(),
+                    [dir.canonicalize().unwrap()]
+                );
+                key(app, KeyCode::F(8));
+                finish_tools(app, rx);
+                assert!(app.tools.as_ref().unwrap().page.title.contains("旧根目录"));
+                key(app, KeyCode::Enter);
+                finish_tools(app, rx);
+                assert!(app.tools.as_ref().unwrap().page.title.contains("新目录"));
+            }
+            key(app, KeyCode::Esc);
+        }
+    });
+}
+
+#[test]
+fn source_event_refreshes_tui_guidance_without_starting_a_search() {
+    with_app(|app, _| {
+        use lx_music_core::source::PlaybackBlock;
+        assert_eq!(app.playback_hint, Some(PlaybackBlock::Missing));
+        app.state
+            .sources
+            .set_endpoint("https://example.invalid/api")
+            .unwrap();
+        app.on_async(AsyncMsg::SourceChanged);
+        assert_eq!(app.playback_hint, Some(PlaybackBlock::HttpOnly));
+        assert!(!app.search_loading && !app.songlist_loading);
+    });
+}
+
+#[test]
+fn radio_group_navigation_previews_until_confirmation() {
+    with_app(|app, _| {
+        app.tab = Tab::Radio;
+        app.radio.focus_right = false;
+        app.radio.groups = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| lx_music_core::radio::RadioGroupSummary {
+                name: name.into(),
+                count: 1,
+            })
+            .collect();
+        let before = app.radio_gen.load(Ordering::Relaxed);
+        for c in ['j', 'j', 'k'] {
+            app.handle_radio_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(app.radio_gen.load(Ordering::Relaxed), before);
+        assert_eq!(app.radio.active_group(), "a");
+        app.handle_radio_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.radio.active_group(), "b");
+        assert!(app.radio.focus_right);
+        assert_eq!(app.radio_gen.load(Ordering::Relaxed), before + 1);
+    });
+}
+
+#[test]
+fn radio_custom_fields_are_editable_optional_and_cancel_safe() {
+    with_app(|app, _| {
+        app.tab = Tab::Radio;
+        for (name, country, tags, icon) in [
+            (
+                "Custom One",
+                "Canada",
+                "talk,news",
+                "http://127.0.0.1:9/icon",
+            ),
+            ("Custom Two", "", "", ""),
+        ] {
+            app.handle_radio_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+            for value in [name, "http://127.0.0.1:9/stream", country, tags, icon] {
+                assert_ne!(app.input_mode, InputMode::Normal);
+                app.input_buf = value.into();
+                key(app, KeyCode::Enter);
+            }
+            assert_eq!(app.input_mode, InputMode::Normal);
+            let result = app
+                .state
+                .radio
+                .search(name, false, 1, 10, &|| false)
+                .unwrap();
+            let station = app
+                .state
+                .radio
+                .store()
+                .unwrap()
+                .station(&result.stations[0].uuid)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                station.country,
+                if country.is_empty() {
+                    "自定义"
+                } else {
+                    country
+                }
+            );
+            assert_eq!(
+                (station.tags.as_str(), station.favicon.as_str()),
+                (tags, icon)
+            );
+            assert!(app.state.radio.is_favorite(&station.uuid));
+        }
+        app.handle_radio_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        for value in ["Cancelled Fixture", "http://127.0.0.1:9/stream"] {
+            app.input_buf = value.into();
+            key(app, KeyCode::Enter);
+        }
+        key(app, KeyCode::Esc);
+        assert!(app
+            .state
+            .radio
+            .search("Cancelled Fixture", false, 1, 10, &|| false)
+            .unwrap()
+            .stations
+            .is_empty());
+    });
+}
+
+#[test]
+fn radio_preview_tracks_group_identity_across_refresh_and_late_replies() {
+    with_app(|app, _| {
+        app.tab = Tab::Radio;
+        app.radio.focus_right = false;
+        let groups = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| RadioGroupSummary {
+                    name: name.to_string(),
+                    count: 1,
+                })
+                .collect::<Vec<_>>()
+        };
+        app.radio.groups = groups(&["a", "b", "c"]);
+        let reply = |gen, group: &str, names: &[&str]| AsyncMsg::RadioLoaded {
+            gen,
+            cat: RadioCategory::Domestic,
+            group: group.to_string(),
+            online: false,
+            groups: groups(names),
+            result: Ok(RadioPage {
+                stations: vec![lx_music_core::radio::RadioStation {
+                    uuid: group.to_string(),
+                    ..Default::default()
+                }],
+                total: 1,
+                has_more: false,
+            }),
+        };
+        app.refresh_radio();
+        let first = app.radio_gen.load(Ordering::Relaxed);
+        for c in ['j', 'j', 'k'] {
+            key(app, KeyCode::Char(c));
+        }
+        assert_eq!(app.radio_gen.load(Ordering::Relaxed), first);
+        assert_eq!(app.radio.preview_group, Some(1));
+        app.on_async(reply(first, "a", &["c", "a", "b"]));
+        assert_eq!(app.radio.active_group(), "a");
+        assert_eq!(app.radio.preview_group, Some(2));
+        app.refresh_radio(); // A library change also must not commit or discard the preview.
+        assert_eq!(app.radio.preview_group, Some(2));
+        key(app, KeyCode::Enter);
+        let committed = app.radio_gen.load(Ordering::Relaxed);
+        assert_eq!(committed, first + 2);
+        assert!(app.radio.loading && app.radio.stations.is_empty());
+        app.on_async(reply(committed - 1, "a", &["a"]));
+        assert!(app.radio.loading && app.radio.stations.is_empty());
+        app.on_async(reply(committed, "b", &["b", "c"]));
+        app.on_async(reply(first, "a", &["a"]));
+        assert_eq!(app.radio.active_group(), "b");
+        assert_eq!(app.radio.stations[0].uuid, "b");
+        key(app, KeyCode::Char('h'));
+        key(app, KeyCode::Char('j'));
+        app.refresh_radio();
+        app.on_async(reply(committed + 1, "b", &["b", "another"]));
+        assert_eq!(
+            app.radio.preview_group, None,
+            "removed group must not select its replacement"
+        );
     });
 }

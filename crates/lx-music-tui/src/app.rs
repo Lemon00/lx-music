@@ -76,6 +76,9 @@ pub enum InputMode {
     RadioSearch,
     RadioAddName,
     RadioAddUrl,
+    RadioAddCountry,
+    RadioAddTags,
+    RadioAddIcon,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +92,7 @@ pub enum Popup {
 }
 
 pub enum AsyncMsg {
+    SourceChanged,
     LibraryLoaded {
         generation: u64,
         revision: u64,
@@ -179,6 +183,8 @@ const QUALITIES: &[Quality] = &[Quality::Q128k, Quality::Q320k, Quality::Flac, Q
 
 pub struct App {
     pub state: Arc<AppState>,
+    pub playback_hint: Option<lx_music_core::source::PlaybackBlock>,
+    cooldown_deadline: Option<Instant>,
     pub async_tx: Sender<AsyncMsg>,
     pub should_quit: bool,
     pub tab: Tab,
@@ -248,7 +254,10 @@ pub struct App {
     pub songlists: Vec<OnlineSongList>,
     pub songlist_idx: usize,
     pub active_songlist: Option<OnlineSongList>,
-    pub songlist_detail_songs: Vec<MusicInfo>,
+    pub songlist_detail_songs: Arc<[MusicInfo]>,
+    pub loaded_pages: lx_music_core::source::detail::LoadedPages,
+    detail_cache: Arc<lx_music_core::source::detail::DetailCache>,
+    appending: bool,
     pub songlist_detail_idx: usize,
     pub songlist_page: u32,
     pub songlist_requested_page: u32,
@@ -289,6 +298,8 @@ impl App {
         state.player.set_visualization_enabled(fx_on);
         let tool_jobs = state.tool_jobs.clone();
         let mut app = Self {
+            playback_hint: state.sources.playback_hint(),
+            cooldown_deadline: state.sources.playback_cooldown_until(),
             state,
             async_tx,
             should_quit: false,
@@ -349,7 +360,10 @@ impl App {
             songlists: Vec::new(),
             songlist_idx: 0,
             active_songlist: None,
-            songlist_detail_songs: Vec::new(),
+            songlist_detail_songs: Arc::from([]),
+            loaded_pages: Default::default(),
+            detail_cache: Default::default(),
+            appending: false,
             songlist_detail_idx: 0,
             songlist_page: 1,
             songlist_requested_page: 1,
@@ -460,6 +474,12 @@ impl App {
     }
 
     pub fn on_tick(&mut self) {
+        if self
+            .cooldown_deadline
+            .is_some_and(|deadline| deadline <= Instant::now())
+        {
+            self.on_async(AsyncMsg::SourceChanged);
+        }
         if self.tab == Tab::Downloads && Instant::now() >= self.next_download_poll {
             self.next_download_poll = Instant::now() + Duration::from_secs(2);
             self.state.poll_visible_downloads();
@@ -469,9 +489,8 @@ impl App {
         let playing = self.state.player.is_playing();
         if self.fx.fx_enabled {
             self.state.player.tick_spectrum();
-            let raw = self.state.player.spectrum();
-            for i in 0..16 {
-                self.spectrum[i] = self.spectrum[i] * 0.45 + raw[i] * 0.55;
+            for (i, sample) in self.state.player.spectrum().into_iter().enumerate() {
+                self.spectrum[i] = self.spectrum[i] * 0.45 + sample * 0.55;
                 if self.spectrum[i] >= self.spectrum_peaks[i] {
                     self.spectrum_peaks[i] = self.spectrum[i];
                 } else {
@@ -527,6 +546,7 @@ impl App {
         frame
             .into_iter()
             .chain(toast)
+            .chain(self.cooldown_deadline)
             .chain((self.tab == Tab::Downloads).then_some(self.next_download_poll))
             .min()
             .map(|at| at.saturating_duration_since(now))
@@ -558,6 +578,12 @@ impl App {
             }
         }
         match ev {
+            PlayerEvent::PlaybackBlocked(block) => {
+                self.show_toast(format!("{block} · Ctrl+K → F4"))
+            }
+            PlayerEvent::RelinkRequired => {
+                self.show_toast("本地文件内容已变化，请重新定位 · Ctrl+K → F5")
+            }
             PlayerEvent::LoadFailed => {
                 self.show_toast("播放加载失败，请检查音源或网络");
             }
@@ -718,18 +744,56 @@ impl App {
                     return;
                 }
                 self.songlist_loading = false;
-                match result {
-                    Ok(page) if page.songs.is_empty() && !self.songlist_detail_songs.is_empty() => {
-                        if self.songlist_requested_page > self.songlist_page {
-                            self.songlist_has_more = false;
-                        }
-                        self.songlist_requested_page = self.songlist_page;
-                        self.show_toast("该页没有可用歌曲，已保留当前页");
+                // Empty filtered pages still have a real page number. Only an
+                // explicitly terminal page closes forward navigation. Keep the
+                // visible selection when probing beyond the last playable page.
+                if result
+                    .as_ref()
+                    .is_ok_and(|p| p.songs.is_empty() && !p.has_more)
+                    && self.songlist_requested_page > self.songlist_page
+                {
+                    self.loaded_pages.finish_at(self.songlist_requested_page);
+                    if self.songlist_requested_page == self.songlist_page + 1 {
+                        self.songlist_has_more = false;
                     }
+                    self.appending = false;
+                    self.songlist_requested_page = self.songlist_page;
+                    self.show_toast("已到末页，已保留当前页");
+                    return;
+                }
+                if self.appending {
+                    if result.as_ref().is_ok_and(|p| p.songs.is_empty()) {
+                        self.detail_cache = Default::default();
+                        self.show_toast("该页没有可用歌曲，已保留歌曲；r 重试或 PageDown 手动翻页");
+                        return;
+                    }
+                    match result.and_then(|page| {
+                        self.loaded_pages
+                            .append(self.songlist_requested_page, page)
+                            .inspect_err(|_| self.detail_cache = Default::default())
+                    }) {
+                        Ok(()) => {
+                            self.appending = false;
+                            self.songlist_requested_page = self.songlist_page;
+                            self.show_toast(format!(
+                                "已加载 {} 首 · g 播放已加载",
+                                self.loaded_pages.count()
+                            ));
+                        }
+                        Err(_) => self.show_toast("追加失败或页面重复，已保留歌曲；r 重试"),
+                    }
+                    return;
+                }
+                match result {
                     Ok(page) => {
                         self.songlist_page = self.songlist_requested_page;
                         self.songlist_has_more = page.has_more && self.songlist_page < 100_000;
-                        self.songlist_detail_songs = page.songs;
+                        self.songlist_detail_songs = page.songs.into();
+                        self.loaded_pages = lx_music_core::source::detail::LoadedPages::start(
+                            self.songlist_page,
+                            self.songlist_detail_songs.clone(),
+                            self.songlist_has_more,
+                        );
                         self.songlist_detail_idx = 0;
                     }
                     Err(e) => self.show_toast(format!("获取歌单详情失败: {e}")),
@@ -755,6 +819,10 @@ impl App {
                 if !latest.is_empty() {
                     self.show_toast(latest);
                 }
+            }
+            AsyncMsg::SourceChanged => {
+                self.playback_hint = self.state.sources.playback_hint();
+                self.cooldown_deadline = self.state.sources.playback_cooldown_until();
             }
             AsyncMsg::LibraryChanged => self.refresh_library(),
             AsyncMsg::SettingsChanged => {
@@ -1195,6 +1263,7 @@ impl App {
     fn handle_input_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
+                self.radio.draft = Default::default();
                 self.input_mode = InputMode::Normal;
             }
             KeyCode::Enter => {
@@ -1253,17 +1322,34 @@ impl App {
                         self.radio.station_idx = 0;
                         self.refresh_radio();
                     }
+                    InputMode::RadioAddName | InputMode::RadioAddUrl if text.is_empty() => {
+                        self.input_mode = mode;
+                        self.show_toast("电台名称和流媒体地址不能为空");
+                    }
                     InputMode::RadioAddName => {
-                        if !text.is_empty() {
-                            self.radio.add_name = text;
-                            self.input_buf.clear();
-                            self.input_mode = InputMode::RadioAddUrl;
-                        }
+                        self.radio.draft.name = text;
+                        self.input_buf.clear();
+                        self.input_mode = InputMode::RadioAddUrl;
                     }
                     InputMode::RadioAddUrl => {
-                        if !text.is_empty() {
-                            self.submit_custom_radio(text);
-                        }
+                        self.radio.draft.url = text;
+                        self.input_buf.clear();
+                        self.input_mode = InputMode::RadioAddCountry;
+                    }
+                    InputMode::RadioAddCountry => {
+                        self.radio.draft.country = text;
+                        self.input_buf.clear();
+                        self.input_mode = InputMode::RadioAddTags;
+                    }
+                    InputMode::RadioAddTags => {
+                        self.radio.draft.tags = text;
+                        self.input_buf.clear();
+                        self.input_mode = InputMode::RadioAddIcon;
+                    }
+                    InputMode::RadioAddIcon => {
+                        self.radio.draft.favicon = text;
+                        self.input_buf.clear();
+                        self.submit_custom_radio();
                     }
                     InputMode::Normal => {}
                 }
@@ -1664,13 +1750,30 @@ impl App {
                 KeyCode::Esc | KeyCode::Backspace => {
                     self.cancel_songlist_load();
                     self.active_songlist = None;
-                    self.songlist_detail_songs.clear();
+                    self.songlist_detail_songs = Arc::from([]);
+                    self.loaded_pages = Default::default();
+                    self.detail_cache = Default::default();
+                    self.appending = false;
                     self.songlist_detail_idx = 0;
                     if self.songlist_from_search {
                         self.switch_tab(Tab::Search);
                     }
                 }
                 _ if self.songlist_loading => {}
+                KeyCode::Char('c') => {
+                    if let Some(next) = self.loaded_pages.next() {
+                        self.request_detail(next, true);
+                    } else {
+                        self.show_toast("已到末页或 5 页 / 500 首上限");
+                    }
+                }
+                KeyCode::Char('g') if self.loaded_pages.count() > 0 => {
+                    self.state.player.play_list(
+                        "online_loaded",
+                        self.loaded_pages.songs(),
+                        self.songlist_detail_idx,
+                    );
+                }
                 KeyCode::Char(']') | KeyCode::PageDown if self.songlist_has_more => {
                     self.fetch_songlist_page(self.songlist_page + 1);
                 }
@@ -1678,7 +1781,12 @@ impl App {
                     self.fetch_songlist_page(self.songlist_page - 1);
                 }
                 KeyCode::Char('r') => {
-                    self.fetch_songlist_page(self.songlist_requested_page);
+                    // Refresh the visible page, but keep the playlist snapshot
+                    // when retrying a failed network request for another page.
+                    if !self.appending && self.songlist_requested_page == self.songlist_page {
+                        self.detail_cache = Default::default();
+                    }
+                    self.request_detail(self.songlist_requested_page, self.appending);
                 }
                 KeyCode::Down | KeyCode::Char('j') if len > 0 => {
                     self.songlist_detail_idx = (self.songlist_detail_idx + 1) % len;
@@ -1688,7 +1796,7 @@ impl App {
                 }
                 KeyCode::Enter => {
                     if !self.songlist_detail_songs.is_empty() {
-                        let songs: Arc<[MusicInfo]> = self.songlist_detail_songs.clone().into();
+                        let songs = self.songlist_detail_songs.clone();
                         self.state.player.play_list(
                             "online_songlist",
                             songs,
@@ -1737,7 +1845,10 @@ impl App {
     fn open_songlist_detail(&mut self, list: OnlineSongList) {
         self.songlist_from_search = self.tab == Tab::Search;
         self.active_songlist = Some(list);
-        self.songlist_detail_songs.clear();
+        self.songlist_detail_songs = Arc::from([]);
+        self.loaded_pages = Default::default();
+        self.detail_cache = Default::default();
+        self.appending = false;
         self.songlist_detail_idx = 0;
         self.songlist_page = 1;
         self.songlist_has_more = false;
@@ -1750,9 +1861,14 @@ impl App {
     }
 
     fn fetch_songlist_page(&mut self, page: u32) {
+        self.request_detail(page, false);
+    }
+    fn request_detail(&mut self, page: u32, append: bool) {
         let Some(list) = self.active_songlist.clone() else {
             return;
         };
+        self.appending = append;
+        let cache = self.detail_cache.clone();
         self.songlist_requested_page = page;
         let generation = self.songlist_gen.clone();
         let gen = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -1763,7 +1879,7 @@ impl App {
             if generation.load(Ordering::Relaxed) != gen {
                 return;
             }
-            let result = sources.song_list_detail_page(&list, page);
+            let result = sources.detail_page(&list, page, &cache);
             if generation.load(Ordering::Relaxed) == gen {
                 let _ = tx.send(AsyncMsg::SongListDetailDone { gen, result });
             }
@@ -1935,7 +2051,7 @@ impl App {
                             if !worker::spawn_work(move || {
                                 let msg = match sources.activate_user_api(&id) {
                                     Ok(()) => format!("已切换音源: {name}"),
-                                    Err(e) => format!("切换音源失败: {e}"),
+                                    Err(_) => "切换音源失败，请检查脚本和网络设置".into(),
                                 };
                                 let _ = tx.send(AsyncMsg::Toast(msg));
                             }) {

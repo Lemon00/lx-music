@@ -70,6 +70,10 @@ fn main() -> anyhow::Result<()> {
         })?;
 
     let player_rx = state.player.subscribe();
+    let source_tx = async_tx.clone();
+    let _source_sub = state.sources.subscribe_js_status(move |_| {
+        let _ = source_tx.send(AsyncMsg::SourceChanged);
+    });
     let mut app = App::new(state.clone(), async_tx.clone(), no_fx);
 
     let app_tx = async_tx.clone();

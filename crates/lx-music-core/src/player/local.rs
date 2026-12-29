@@ -5,13 +5,9 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// Audio file suffixes offered by both the file picker and recursive import.
-pub const LOCAL_AUDIO_EXTENSIONS: &[&str] = &[
-    "mp3", "mp2", "mp1", "flac", "wav", "wave", "ogg", "m4a", "m4b", "m4r", "aac", "opus", "wma",
-];
-
-fn local_content_fingerprint(path: &Path) -> anyhow::Result<String> {
+pub(crate) fn local_content_fingerprint(path: &Path) -> anyhow::Result<String> {
     const SAMPLE: u64 = 16 * 1024;
+    anyhow::ensure!(path.is_file(), "不是普通音频文件");
     let mut file = std::fs::File::open(path)?;
     let length = file.metadata()?.len();
     let mut hasher = Sha256::new();
@@ -29,6 +25,22 @@ fn local_content_fingerprint(path: &Path) -> anyhow::Result<String> {
         }
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// A path alone is not a recording identity. In particular, a queue snapshot
+/// can outlive both its local-list row and a replacement at the same path.
+pub(crate) fn recording_matches(
+    db: &crate::core::db::Db,
+    music: &MusicInfo,
+    path: &str,
+) -> anyhow::Result<bool> {
+    if let Some(expected) = music.local_fingerprint() {
+        return Ok(local_content_fingerprint(Path::new(path))? == expected);
+    }
+    // Legacy local rows have no sample to compare. Do not trust the path if a
+    // different song now owns it, but keep unclaimed legacy files playable.
+    Ok(music.source != crate::core::models::Source::Local
+        || db.legacy_recording_matches(path, &music.id)?)
 }
 
 pub(super) fn quality_label(file: &TaggedFile) -> String {
@@ -99,7 +111,11 @@ pub fn import_local_file(path: &Path) -> anyhow::Result<MusicInfo> {
         path_text.into(),
         duration_ms,
     );
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
     music.meta = Some(serde_json::json!({
+        "album_artist": tag.and_then(|t| t.get_string(&lofty::prelude::ItemKey::AlbumArtist)),
+        "disc_number": tag.and_then(|t| t.disk()),
+        "track_number": tag.and_then(|t| t.track()),
         "lxLocalFingerprint": fingerprint,
         "lxLocalQuality": quality_label(&tagged),
     }));
@@ -110,6 +126,18 @@ pub fn import_local_dir(dir: &Path) -> Vec<MusicInfo> {
     import_local_dir_report(dir).0
 }
 
+pub const LOCAL_AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "mp2", "mp1", "flac", "wav", "wave", "ogg", "m4a", "m4b", "m4r", "aac", "opus", "wma",
+];
+
+pub(crate) fn audio_path(path: &Path) -> bool {
+    path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+        LOCAL_AUDIO_EXTENSIONS
+            .iter()
+            .any(|ext| s.eq_ignore_ascii_case(ext))
+    })
+}
+
 pub fn import_local_dir_report(dir: &Path) -> (Vec<MusicInfo>, usize) {
     let mut songs = Vec::new();
     let mut skipped = 0;
@@ -118,17 +146,7 @@ pub fn import_local_dir_report(dir: &Path) -> (Vec<MusicInfo>, usize) {
             skipped += 1;
             continue;
         };
-        if entry.file_type().is_file()
-            && entry
-                .path()
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|ext| {
-                    LOCAL_AUDIO_EXTENSIONS
-                        .iter()
-                        .any(|suffix| ext.eq_ignore_ascii_case(suffix))
-                })
-        {
+        if entry.file_type().is_file() && audio_path(entry.path()) {
             match import_local_file(entry.path()) {
                 Ok(track) => songs.push(track),
                 Err(_) => skipped += 1,
@@ -144,17 +162,55 @@ mod tests {
     use crate::test_support::TestDb;
 
     #[test]
+    fn tagged_wav_persists_album_artist_disc_and_track_in_metadata_and_index() {
+        use lofty::{
+            config::WriteOptions,
+            prelude::{Accessor, TagExt},
+            tag::{ItemKey, Tag, TagType},
+        };
+        let fixture = TestDb::new();
+        let file = fixture.dir.join("tagged.wav");
+        std::fs::write(&file, crate::test_support::wav()).unwrap();
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.insert_text(ItemKey::AlbumArtist, "ensemble".into());
+        tag.set_disk(2);
+        tag.set_track(12);
+        tag.save_to_path(&file, WriteOptions::default()).unwrap();
+        let song = import_local_file(&file).unwrap();
+        let values = song.meta.as_ref().unwrap();
+        assert_eq!(values["album_artist"], "ensemble");
+        assert_eq!(values["disc_number"], 2);
+        assert_eq!(values["track_number"], 12);
+        let db = fixture.db();
+        db.add_musics(crate::core::models::LIST_LOCAL, &[song], false)
+            .unwrap();
+        let reader = rusqlite::Connection::open(db.path()).unwrap();
+        let count:usize=reader.query_row("SELECT count(*) FROM local_file_index WHERE album_artist='ensemble' AND disc_number=2 AND track_number=12",[],|row|row.get(0)).unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
     fn nested_folder_import_counts_unreadable_audio_and_keeps_file_quality() {
         let fixture = TestDb::new();
         let nested = fixture.dir.join("album/disc");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(fixture.dir.join("one.wav"), crate::test_support::wav()).unwrap();
         std::fs::write(nested.join("two.WAV"), crate::test_support::wav()).unwrap();
-        std::fs::write(nested.join("three.WaVe"), crate::test_support::wav()).unwrap();
+        std::fs::write(nested.join("three.wave"), crate::test_support::wav()).unwrap();
+        std::fs::write(nested.join("four.WaVe"), crate::test_support::wav()).unwrap();
         std::fs::write(nested.join("broken.mp3"), b"bad").unwrap();
         std::fs::write(nested.join("notes.txt"), b"ignore").unwrap();
         let (songs, skipped) = import_local_dir_report(&fixture.dir);
-        assert_eq!((songs.len(), skipped), (3, 1));
+        assert_eq!((songs.len(), skipped), (4, 1));
+        let preview = fixture
+            .db()
+            .scan_folder(
+                &fixture.dir,
+                false,
+                &crate::application::relink::Cancellation::default(),
+            )
+            .unwrap();
+        assert_eq!((preview.counts.added, preview.counts.failed), (4, 1));
         assert!(songs
             .iter()
             .all(|track| track.meta.as_ref().unwrap()["lxLocalQuality"] == "WAV · 16 bit · 8 kHz"));
@@ -168,9 +224,11 @@ mod tests {
         bytes.extend([128, 0, 0, 34, 16, 0, 16, 0, 0, 0, 0, 0, 0, 0]);
         bytes.extend(((44100u64 << 44) | (1 << 41) | (23 << 36) | 44100).to_be_bytes());
         bytes.extend([0; 16]);
-        let path = fixture.dir.join("test.flac");
+        let path = fixture.dir.join("test.FLAC");
         std::fs::write(&path, bytes).unwrap();
-        let track = import_local_file(&path).unwrap();
+        let (mut tracks, skipped) = import_local_dir_report(&fixture.dir);
+        assert_eq!((tracks.len(), skipped), (1, 0));
+        let track = tracks.remove(0);
         let expected = "FLAC · 24 bit · 44.1 kHz";
         assert_eq!(track.meta.unwrap()["lxLocalQuality"], expected);
         let (_, quality) = super::super::replaygain::read_playback_info(

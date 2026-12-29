@@ -1,10 +1,11 @@
 //! Small process-wide thread pools for background IO and UI-critical fetches.
 //!
-//! - [`spawn_work`]: cover downloads and other non-urgent IO (4-wide pool).
+//! - [`spawn_work`]: other non-urgent IO (4-wide pool).
 //! - [`spawn_urgent`]: page/search/lyric loads on a dedicated 8-wide fetch pool
 //!   so a burst of covers cannot stall navigation, while still capping OS threads.
+//! - [`spawn_cover`]: cover and favicon downloads on a small isolated pool.
 
-use crate::core::mem::{FETCH_POOL_SIZE, WORKER_POOL_SIZE, WORKER_STACK};
+use crate::core::mem::{COVER_POOL_SIZE, FETCH_POOL_SIZE, WORKER_POOL_SIZE, WORKER_STACK};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::sync::OnceLock;
 
@@ -12,6 +13,7 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 
 static TX: OnceLock<Sender<Job>> = OnceLock::new();
 static FETCH_TX: OnceLock<Sender<Job>> = OnceLock::new();
+static COVER_TX: OnceLock<Sender<Job>> = OnceLock::new();
 
 fn sender() -> &'static Sender<Job> {
     TX.get_or_init(|| create_pool("lx-pool", WORKER_POOL_SIZE))
@@ -19,6 +21,10 @@ fn sender() -> &'static Sender<Job> {
 
 fn fetch_sender() -> &'static Sender<Job> {
     FETCH_TX.get_or_init(|| create_pool("lx-fetch", FETCH_POOL_SIZE))
+}
+
+fn cover_sender() -> &'static Sender<Job> {
+    COVER_TX.get_or_init(|| create_pool("lx-cover", COVER_POOL_SIZE))
 }
 
 fn create_pool(name: &str, size: usize) -> Sender<Job> {
@@ -65,6 +71,15 @@ where
     F: FnOnce() + Send + 'static,
 {
     submit(fetch_sender(), Box::new(f))
+}
+
+/// Run a cover or favicon download on the isolated image pool.
+#[must_use = "handle rejection, or explicitly discard for best-effort work"]
+pub fn spawn_cover<F>(f: F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    submit(cover_sender(), Box::new(f))
 }
 
 /// Occupy both pools and fill their queues in an isolated test process.

@@ -25,6 +25,11 @@ pub const WORKER_POOL_SIZE: usize = 4;
 /// Caps short-lived OS threads that used to spawn unbounded.
 pub const FETCH_POOL_SIZE: usize = 8;
 
+/// Small isolated pool for cover and favicon downloads.  Keeping image reads
+/// out of the general background pool prevents a page full of slow icons from
+/// delaying unrelated background work.
+pub const COVER_POOL_SIZE: usize = 2;
+
 /// This UI uses bounded IO pools, not CPU-parallel heap workloads. Avoid glibc
 /// retaining a separate allocation arena for every short-lived/network thread.
 /// Run before starting workers, while preserving explicit allocator tuning.

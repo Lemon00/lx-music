@@ -1,6 +1,6 @@
 //! Playlist exchange plugins (M3U / M3U8 import & export).
 
-use crate::core::models::MusicInfo;
+use crate::core::{models::MusicInfo, paths::portable_path};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -175,20 +175,6 @@ fn resolve_m3u_entry(entry: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
     } else {
         Some(path)
     }
-}
-
-fn portable_path(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let text = path.to_string_lossy();
-        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{unc}"));
-        }
-        if let Some(drive) = text.strip_prefix(r"\\?\") {
-            return PathBuf::from(drive);
-        }
-    }
-    path.to_path_buf()
 }
 
 fn export_path(path: &Path) -> anyhow::Result<PathBuf> {

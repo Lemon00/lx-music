@@ -148,6 +148,8 @@ async fn run(
                 | PlayerEvent::Stop
                 | PlayerEvent::TrackChange(_)
                 | PlayerEvent::TrackEnded
+                | PlayerEvent::PlaybackBlocked(_)
+                | PlayerEvent::RelinkRequired
                 | PlayerEvent::LoadFailed
                 | PlayerEvent::Volume(_)
                 | PlayerEvent::QueueChange

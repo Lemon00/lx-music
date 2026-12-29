@@ -65,7 +65,7 @@ impl TaskbarProgress {
             Rc::new(move || -> (bool, u64) {
                 let policy = state.policy();
                 let playing = state.player.is_playing();
-                let kind = if !policy.taskbar_progress {
+                let kind = if !policy.taskbar_progress || state.player.is_live() {
                     ProgressKind::None
                 } else if playing {
                     let dur = state.player.duration_ms().max(1);
@@ -86,7 +86,10 @@ impl TaskbarProgress {
                         guard.last_sent = Some(key);
                     }
                 }
-                (policy.taskbar_progress && playing, policy.ui_tick_ms)
+                (
+                    matches!(kind, ProgressKind::Playing { .. }),
+                    policy.ui_tick_ms,
+                )
             })
         };
 

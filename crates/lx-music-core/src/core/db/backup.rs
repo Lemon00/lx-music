@@ -312,7 +312,8 @@ impl Db {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         snapshot(Self::export_data_on(&tx)?)?;
         tx.execute("DELETE FROM kv WHERE k=?1", [PLAYBACK_SESSION_KEY])?;
-        tx.execute_batch("DELETE FROM my_list_music_info_order; DELETE FROM my_list_music_info; DELETE FROM my_list;
+        tx.execute_batch("DELETE FROM local_file_index; UPDATE folder_epoch SET revision=revision+1;
+            DELETE FROM my_list_music_info_order; DELETE FROM my_list_music_info; DELETE FROM my_list;
             DELETE FROM dislike; DELETE FROM lyric_offset; DELETE FROM listening_history;
             DELETE FROM kv WHERE k GLOB 'manual_lyric:*' OR k GLOB 'radio_route:*' OR k='smart_playlist_rules';
             UPDATE kv SET v=CAST(v AS INTEGER)+1 WHERE k='listening_history_epoch';")?;

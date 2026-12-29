@@ -136,11 +136,6 @@ impl PlaylistFeature {
 
     pub fn adapt_to_height(&self, height: f64) {
         let compact = height > 0.0 && height < 360.0;
-        if compact {
-            self.widget.add_css_class("lx-hero-compact");
-        } else {
-            self.widget.remove_css_class("lx-hero-compact");
-        }
         self.source.set_visible(!compact);
         self.sub.set_visible(!compact);
         self.art.set_content_height(if compact { 48 } else { 100 });

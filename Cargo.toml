@@ -58,6 +58,7 @@ windows = { version = "0.58", features = [
 winres = "0.1"
 
 [dev-dependencies]
+lx-music-core = { path = "crates/lx-music-core", features = ["test-support"] }
 serde_json = "1"
 tiny_http = "0.12"
 reqwest = { version = "0.12", default-features = false }

@@ -1,13 +1,6 @@
 # 架构设计文档：网络电台（Shortwave 能力整合）
 
-> 2026-12-08：现行五分类与分组规则见 [电台数据接入与更新](radio-data-pipeline.md#正式格式)。
-
-> 2026-12-08：电台存储已替换为二进制目录，本文 SQLite 部分为历史设计；现行数据接入、迁移及更新规则见 [电台数据接入与更新](radio-data-pipeline.md)。
-
-> 文档日期：2026-12-07（同日完成首轮代码对照审核修订，见 [附录 A](#附录-a审核修订记录)）\
-> 适用范围：`lx-music-core`、GTK4 桌面端（`lx-music`）、终端前端（`lx-music-tui`）\
-> 参考原型：`D:\tmp\shortwave`（PyQt5 + Radio Browser 网络电台播放器）\
-> 配套文档：[前后端分离与 TUI 架构设计](design-backend-frontend-tui.md) · [长期功能调研与演进规划](long-term-feature-roadmap.md)
+> 2026-12-07 的初版设计。SQLite 方案已由[二进制目录](design-radio-storage-binary.md)取代。使用说明见[网络电台](playback-tools.md#网络电台)。
 
 ---
 

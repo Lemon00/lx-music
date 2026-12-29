@@ -685,6 +685,8 @@ fn paused_radio_route_and_device_changes_preserve_pause_and_reject_stale_updates
     with_deadlock_timeout(|| {
         let f = Fixture::new();
         let generation = f.connect(f.start_radio());
+        assert!(f._db.db().get_kv("radio_route:one").is_none());
+        f.player.update_radio_route(generation, 0, 1, "播放稳定");
         f.player.pause();
         f.wait_workers();
         let routes = f.player.radio_routes();
@@ -885,5 +887,101 @@ fn review_repeated_output_changes_revoke_pending_track_acknowledgements() {
             .events
             .try_iter()
             .any(|event| matches!(event, PlayerEvent::Play | PlayerEvent::LoadFailed)));
+    });
+}
+
+#[test]
+fn radio_short_end_neither_promotes_nor_resurrects_a_route() {
+    with_deadlock_timeout(|| {
+        let f = Fixture::new();
+        let pending = f.decode(f.start_radio());
+        let generation = pending.generation;
+        f.player.advance_playback(Some(generation));
+        let _ = pending.reply.send(Ok(()));
+        f.wait_workers();
+        assert!(!f.player.is_playing());
+        assert!(!f.player.is_loading());
+        assert!(!f.player.is_buffering());
+        assert_eq!(f.player.status(), "电台播放结束");
+        assert_eq!(f.player.radio_routes().phase, "播放结束");
+        assert!(f._db.db().get_kv("radio_route:one").is_none());
+    });
+}
+
+#[test]
+fn radio_late_events_cannot_replace_a_new_station_or_restart_ended_buffering() {
+    with_deadlock_timeout(|| {
+        let f = Fixture::new();
+        let first = f.connect(f.start_radio());
+        let old = f.player.radio_callbacks(first);
+        (old.on_meta)("Old title".into());
+        assert_eq!(f.player.now_playing_snapshot().subtitle, "Old title");
+        f.player.next();
+        let second = f.connect(f.next_resolution("two"));
+        let current = f.player.radio_callbacks(second);
+        (current.on_meta)("New title".into());
+        f.drain();
+        (old.on_meta)("Late title".into());
+        (old.on_buffering)(true);
+        (old.on_fatal)("old failure".into());
+        assert_eq!(f.player.now_playing_snapshot().subtitle, "New title");
+        assert!(f.player.is_playing() && !f.player.is_buffering());
+        assert!(f.events.try_recv().is_err());
+        f.player.advance_playback(Some(second));
+        f.drain();
+        (current.on_buffering)(true);
+        (current.on_meta)("After end".into());
+        assert!(!f.player.is_buffering());
+        assert_eq!(f.player.now_playing_snapshot().subtitle, "New title");
+        assert!(f.events.try_recv().is_err());
+    });
+}
+
+#[test]
+fn failed_icy_candidate_does_not_label_its_fallback() {
+    with_deadlock_timeout(|| {
+        let f = Fixture::new();
+        let resolution = f.start_radio();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        resolution
+            .reply
+            .send(
+                ["bad", "good.wav"]
+                    .into_iter()
+                    .map(|name| ResolvedStream {
+                        url: format!("{base}/{name}"),
+                        kind: StreamKind::Progressive,
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        let request = server.recv_timeout(WAIT).unwrap().unwrap();
+        assert_eq!(request.url(), "/bad");
+        let mut body = b"no audio\x02StreamTitle='Wrong';".to_vec();
+        body.resize(8 + 1 + 32, 0);
+        body.extend(b"invalid!");
+        request
+            .respond(
+                tiny_http::Response::from_data(body)
+                    .with_header(tiny_http::Header::from_bytes("icy-metaint", "8").unwrap()),
+            )
+            .unwrap();
+        let next = server.recv_timeout(WAIT).unwrap().unwrap();
+        assert_eq!(next.url(), "/good.wav");
+        next.respond(tiny_http::Response::from_data(crate::test_support::wav()))
+            .unwrap();
+        loop {
+            if let AudioCmd::PlayLive { reply, .. } = f.commands.recv_timeout(WAIT).unwrap() {
+                reply.send(Ok(())).unwrap();
+                break;
+            }
+        }
+        f.wait_workers();
+        assert_eq!(f.player.radio_routes().active, Some(1));
+        assert_eq!(
+            f.player.now_playing_snapshot().subtitle,
+            station("one").subtitle()
+        );
     });
 }

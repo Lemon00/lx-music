@@ -59,6 +59,7 @@ pub fn build(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
             "外观",
             &[
                 SettingTab::Basic,
+                SettingTab::Source,
                 SettingTab::PlayDetail,
                 SettingTab::DesktopLyric,
             ],
@@ -156,7 +157,7 @@ pub fn build(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
     content.set_halign(Align::Fill);
     content.set_valign(Align::Start);
     content.set_size_request(420, -1);
-    fill_settings(&content, state, window);
+    let source_panel = RefCell::new(fill_settings(&content, state, window));
 
     let state_c = state.clone();
     let content_c = content.clone();
@@ -197,7 +198,14 @@ pub fn build(state: &Arc<AppState>, window: &ApplicationWindow) -> GtkBox {
                 btn.remove_css_class("active");
             }
         }
-        fill_settings(&content_c, &state_c, &win);
+        let mut panel = source_panel.borrow_mut();
+        if let (SettingTab::Source, Some(existing)) = (current_tab, panel.as_mut()) {
+            // Activating/removing a script also bumps the settings epoch.
+            // Refresh the registry, not the two editable fields.
+            existing.refresh(&state_c);
+        } else {
+            *panel = fill_settings(&content_c, &state_c, &win);
+        }
         *last_setting_c.borrow_mut() = current;
     });
 
@@ -232,7 +240,11 @@ fn tab_title(tab: SettingTab) -> &'static str {
         .unwrap_or("设置")
 }
 
-fn fill_settings(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) {
+fn fill_settings(
+    box_: &GtkBox,
+    state: &Arc<AppState>,
+    window: &ApplicationWindow,
+) -> Option<SourcePanel> {
     while let Some(c) = box_.first_child() {
         box_.remove(&c);
     }
@@ -245,6 +257,7 @@ fn fill_settings(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindo
 
     match tab {
         SettingTab::Basic => fill_basic(box_, state, window),
+        SettingTab::Source => return Some(fill_sources(box_, state, window)),
         SettingTab::Play => fill_play(box_, state, window),
         SettingTab::PlayDetail => {
             let card = setting_card(box_, "详情页");
@@ -362,6 +375,7 @@ fn fill_settings(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindo
             );
         }
     }
+    None
 }
 
 fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) {
@@ -568,88 +582,18 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
         &lw_card,
         "开启后将临时关闭动效、频谱、任务栏进度并降低进度刷新频率，不修改原有设置；关闭后自动恢复。透明主窗口仍需重启生效。",
     );
+}
 
-    let source = setting_card(box_, "音源");
-    setting_hint(
-        &source,
-        "JS 脚本（与桌面版 userApi 相同）：负责播放链接解析，同一时间启用一个。",
-    );
-    setting_hint(
-        &source,
-        "发现（搜索/歌单/排行榜）：内置五平台直连，不依赖 JS 脚本。",
-    );
-    setting_hint(
-        &source,
-        "HTTP 端点（可选）：扩展歌单搜索、歌词、封面等 REST 接口。",
-    );
-    let api = Entry::new();
-    api.set_placeholder_text(Some("HTTP 地址，例如 http://127.0.0.1:8787"));
-    api.set_hexpand(true);
-    api.set_halign(Align::Fill);
-    api.set_text(&state.settings.read().custom_source_endpoint);
-    let save = Button::with_label("保存");
-    style_capsule(&save, true);
-    let save_endpoint = Rc::new({
-        let state_s = state.clone();
-        let api_c = api.downgrade();
-        move || {
-            let Some(api_c) = api_c.upgrade() else {
-                return;
-            };
-            match state_s.set_custom_source(&api_c.text()) {
-                Ok(v) => {
-                    api_c.set_text(&v);
-                    if v.is_empty() {
-                        state_s.toast("已清空自定义源");
-                    } else {
-                        state_s.toast(format!("已保存自定义源: {v}"));
-                    }
-                }
-                Err(e) => state_s.toast(format!("保存失败: {e}")),
-            }
-        }
-    });
-    let save_click = save_endpoint.clone();
-    save.connect_clicked(move |_| save_click());
-    let save_act = save_endpoint.clone();
-    api.connect_activate(move |_| save_act());
-    let clear = Button::with_label("清除");
-    style_capsule(&clear, false);
-    let state_clr = state.clone();
-    let api_clr = api.clone();
-    clear.connect_clicked(move |_| match state_clr.set_custom_source("") {
-        Ok(_) => {
-            api_clr.set_text("");
-            state_clr.toast("已清空 HTTP 源");
-        }
-        Err(e) => state_clr.toast(format!("清除失败: {e}")),
-    });
-    let api_row = setting_row(&source, "HTTP 地址");
-    api_row.controls.append(&api);
-    api_row.controls.append(&save);
-    api_row.controls.append(&clear);
-
-    let status = if state.sources.http_configured() {
-        format!("HTTP 扩展已配置 · {}", state.sources.endpoint())
-    } else if !state.settings.read().custom_source_endpoint.is_empty() {
-        format!(
-            "已写入设置 · {}",
-            state.settings.read().custom_source_endpoint
-        )
-    } else {
-        "HTTP 扩展未配置".into()
-    };
-    setting_hint(&source, &status);
-
-    let js_status = state.sources.js_status();
-    let js_playback = if state.sources.playback_ready() {
-        "可播放"
+fn refresh_js_status(label: &Label, sources: &crate::source::SourceHub) {
+    let js_status = sources.js_status();
+    let js_playback = if js_status.ready {
+        "可请求解析，实际可用性取决于曲目"
     } else if js_status.loading {
         "加载中"
     } else {
         "未启用"
     };
-    let js_line = if js_status.loading {
+    let mut js_line = if js_status.loading {
         format!("JS 音源：正在加载 {}（{js_playback}）", js_status.name)
     } else if js_status.ready {
         format!(
@@ -674,17 +618,127 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     } else {
         format!("JS 音源未启用（{js_playback}）")
     };
-    setting_hint(&source, &js_line);
     for line in &js_status.sources {
-        setting_hint(&source, line);
+        js_line.push('\n');
+        js_line.push_str(line);
     }
-    if !js_status.ready {
-        for line in state.sources.js_logs().iter().rev().take(3) {
-            setting_hint(&source, &format!("脚本日志: {line}"));
-        }
-    }
+    label.set_text(&js_line);
+}
 
+struct SourcePanel {
+    endpoint: Entry,
+    saved_endpoint: String,
+    http_status: Label,
+    registry: GtkBox,
+}
+
+impl SourcePanel {
+    fn refresh(&mut self, state: &Arc<AppState>) {
+        let saved = state.settings.read().custom_source_endpoint.clone();
+        if self.saved_endpoint != saved && self.endpoint.text() == self.saved_endpoint {
+            self.endpoint.set_text(&saved);
+        }
+        self.saved_endpoint = saved;
+        self.http_status
+            .set_text(if state.sources.http_configured() {
+                "HTTP 扩展已配置"
+            } else {
+                "HTTP 扩展未配置"
+            });
+        while let Some(row) = self.registry.first_child() {
+            self.registry.remove(&row);
+        }
+        fill_source_rows(&self.registry, state);
+    }
+}
+
+fn fill_sources(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) -> SourcePanel {
+    let source = setting_card(box_, "音源");
+    setting_hint(
+        &source,
+        "JS 脚本（与桌面版 userApi 相同）：负责播放链接解析，同一时间启用一个。",
+    );
+    setting_hint(
+        &source,
+        "发现（搜索/歌单/排行榜）：内置五平台直连，不依赖 JS 脚本。",
+    );
+    setting_hint(
+        &source,
+        "HTTP 端点（可选）：扩展歌单搜索、歌词、封面等 REST 接口。",
+    );
+    let api = Entry::new();
+    api.set_placeholder_text(Some("HTTP 地址，例如 http://127.0.0.1:8787"));
+    api.set_hexpand(true);
+    api.set_halign(Align::Fill);
+    let saved_endpoint = state.settings.read().custom_source_endpoint.clone();
+    api.set_text(&saved_endpoint);
+    let save = Button::with_label("保存");
+    style_capsule(&save, true);
+    let save_endpoint = Rc::new({
+        let state_s = state.clone();
+        let api_c = api.downgrade();
+        move || {
+            let Some(api_c) = api_c.upgrade() else {
+                return;
+            };
+            match state_s.set_custom_source(&api_c.text()) {
+                Ok(v) => {
+                    api_c.set_text(&v);
+                    if v.is_empty() {
+                        state_s.toast("已清空自定义源");
+                    } else {
+                        state_s.toast("已保存 HTTP 音源");
+                    }
+                }
+                Err(_) => state_s.toast("保存音源失败，请检查地址和配置"),
+            }
+        }
+    });
+    let save_click = save_endpoint.clone();
+    save.connect_clicked(move |_| save_click());
+    let save_act = save_endpoint.clone();
+    api.connect_activate(move |_| save_act());
+    let clear = Button::with_label("清除");
+    style_capsule(&clear, false);
+    let state_clr = state.clone();
+    let api_clr = api.clone();
+    clear.connect_clicked(move |_| match state_clr.set_custom_source("") {
+        Ok(_) => {
+            api_clr.set_text("");
+            state_clr.toast("已清空 HTTP 源");
+        }
+        Err(e) => state_clr.toast(format!("清除失败: {e}")),
+    });
+    let api_row = setting_row(&source, "HTTP 地址");
+    api_row.controls.append(&api);
+    api_row.controls.append(&save);
+    api_row.controls.append(&clear);
+
+    let http_status = hint_label("");
+    source.append(&http_status);
+
+    // Subscribe before the initial read: startup can finish while this tab
+    // is being built. Never replace the form (or its focused entry) on events.
+    let status = hint_label("");
+    status.set_widget_name("lx-js-status");
+    let weak: glib::SendWeakRef<Label> = status.downgrade().into();
+    let sources = Arc::downgrade(&state.sources);
+    let subscription = state.sources.subscribe_js_status(move |_| {
+        let weak = weak.clone();
+        let sources = sources.clone();
+        glib::idle_add_once(move || {
+            if let (Some(label), Some(sources)) = (weak.upgrade(), sources.upgrade()) {
+                refresh_js_status(&label, &sources);
+            }
+        });
+    });
+    status.connect_destroy(move |_| {
+        let _keep_alive = &subscription;
+    });
+    refresh_js_status(&status, &state.sources);
+    source.append(&status);
     let source_json = Entry::new();
+    source_json.set_widget_name("lx-source-import");
     source_json.set_hexpand(true);
     source_json.set_halign(Align::Fill);
     source_json.set_placeholder_text(Some("粘贴 HTTP 地址或 user_api JSON"));
@@ -712,9 +766,22 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
     import_row.controls.append(&import_api);
     import_row.controls.append(&import_file);
 
+    let registry = GtkBox::new(Orientation::Vertical, 0);
+    source.append(&registry);
+    let mut panel = SourcePanel {
+        endpoint: api,
+        saved_endpoint,
+        http_status,
+        registry,
+    };
+    panel.refresh(state);
+    panel
+}
+
+fn fill_source_rows(source: &GtkBox, state: &Arc<AppState>) {
     let active_api = state.sources.active_api_id();
     if let Err(error) = &active_api {
-        setting_hint(&source, &format!("读取当前音源失败: {error}"));
+        setting_hint(source, &format!("读取当前音源失败: {error}"));
     }
     let apis = state.sources.user_apis().unwrap_or_else(|error| {
         state.toast(format!("读取音源索引失败: {error}"));
@@ -731,7 +798,7 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
         let target = if info.is_js() {
             info.description.clone()
         } else {
-            info.endpoint.clone()
+            crate::player::diagnostics::endpoint_label(&info.endpoint)
         };
         let selected = if info.is_js() {
             active_api.as_ref().is_ok_and(|id| &info.id == id)
@@ -774,8 +841,8 @@ fn fill_basic(box_: &GtkBox, state: &Arc<AppState>, window: &ApplicationWindow) 
                 crate::ui::activate_user_api_async(&state_u, api_id.clone());
             } else {
                 match state_u.set_custom_source(&endpoint) {
-                    Ok(v) => state_u.toast(format!("已切换自定义源: {v}")),
-                    Err(e) => state_u.toast(format!("切换失败: {e}")),
+                    Ok(_) => state_u.toast("已切换 HTTP 音源"),
+                    Err(_) => state_u.toast("音源切换失败，请检查配置"),
                 }
             }
         });
@@ -1646,13 +1713,17 @@ fn setting_card(parent: &GtkBox, title: &str) -> GtkBox {
 }
 
 fn setting_hint(parent: &GtkBox, text: &str) {
+    parent.append(&hint_label(text));
+}
+
+fn hint_label(text: &str) -> Label {
     let label = Label::new(Some(text));
     label.add_css_class("lx-setting-hint");
     label.set_wrap(true);
     label.set_wrap_mode(pango::WrapMode::WordChar);
     label.set_xalign(0.0);
     label.set_halign(Align::Start);
-    parent.append(&label);
+    label
 }
 
 fn setting_actions(parent: &GtkBox) -> GtkBox {

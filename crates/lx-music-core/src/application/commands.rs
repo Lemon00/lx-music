@@ -1,5 +1,6 @@
 //! Commands and bounded tool results shared by both frontends.
 pub mod features;
+pub mod folders;
 use super::{
     relink::{self, Cancellation, MissingFile},
     state::AppState,
@@ -19,15 +20,18 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub enum ToolRequest {
+    Folders(folders::Request),
     Feature(features::Request),
     Palette(String),
     History(HistoryOrder, u32),
     Health,
     Candidates(Box<MusicInfo>, u64),
+    QuickFiles,
     Files(Option<PathBuf>),
 }
 #[derive(Clone, Debug)]
 pub enum Command {
+    Folder(folders::Action),
     Feature(features::Action),
     Toggle,
     Next,
@@ -53,7 +57,13 @@ impl Command {
     pub fn needs_confirmation(&self) -> bool {
         matches!(
             self,
-            Self::ClearHistory | Self::Relink(_) | Self::Feature(features::Action::Restore(_))
+            Self::Folder(
+                folders::Action::Commit(_)
+                    | folders::Action::Forget(_)
+                    | folders::Action::Migrate(..)
+            ) | Self::ClearHistory
+                | Self::Relink(_)
+                | Self::Feature(features::Action::Restore(_))
         )
     }
 }
@@ -82,6 +92,7 @@ pub fn query(
     cancel.check()?;
     let mut page = ToolPage::default();
     match request {
+        ToolRequest::Folders(request) => return folders::query(state, request, cancel),
         ToolRequest::Feature(request) => return features::query(state, request, cancel),
         ToolRequest::Palette(text) => {
             anyhow::ensure!(text.chars().count() <= 256, "关键词过长");
@@ -103,6 +114,18 @@ pub fn query(
                 ),
                 ("音源健康状态", Command::View(ToolRequest::Health)),
                 ("重试当前歌曲", Command::Retry),
+                (
+                    "更新文件夹 / 记住此目录",
+                    Command::View(folders::view(folders::Request::Manage)),
+                ),
+                (
+                    "换盘迁移 / 目录映射",
+                    Command::View(folders::view(folders::Request::OldRoot)),
+                ),
+                (
+                    "快速查缺 · 仅检查本地文件路径",
+                    Command::View(ToolRequest::QuickFiles),
+                ),
                 (
                     "失效文件巡检 / 重新定位",
                     Command::View(ToolRequest::Files(None)),
@@ -236,6 +259,16 @@ pub fn query(
                     command: None,
                 })
                 .collect();
+            page.rows.insert(
+                0,
+                ToolRow {
+                    label: state.sources.playback_hint().map_or_else(
+                        || "JS 音源已就绪，实际可用性取决于曲目".into(),
+                        |hint| format!("{hint} · GTK 设置 → 音源设置"),
+                    ),
+                    command: None,
+                },
+            );
             page.rows.push(ToolRow {
                 label: "解除冷却并重试当前歌曲".into(),
                 command: Some(Command::Retry),
@@ -280,22 +313,41 @@ pub fn query(
                 })
                 .collect();
         }
-        ToolRequest::Files(folder) => {
-            let preview = relink::preview(&state.db, folder.as_deref(), cancel)?;
+        ToolRequest::QuickFiles | ToolRequest::Files(_) => {
+            let (mode, preview) = if let ToolRequest::Files(folder) = request {
+                (
+                    "深度巡检",
+                    relink::preview(&state.db, folder.as_deref(), cancel)?,
+                )
+            } else {
+                page.rows.push(ToolRow {
+                    label: "深度巡检 / 重新定位 · 核对文件指纹，查找同路径替换".into(),
+                    command: Some(Command::View(ToolRequest::Files(None))),
+                });
+                (
+                    "快速查缺（未核对内容）",
+                    relink::quick_check(&state.db, cancel)?,
+                )
+            };
             page.title = format!(
-                "已检查 {} 首，待定位 {} 首{}",
+                "{mode} · 已检查 {} 首，待定位 {} 首{}",
                 preview.checked,
                 preview.entries.len(),
                 if preview.truncated {
-                    "（已达扫描上限）"
+                    "（已达扫描或候选上限，请缩小搜索目录）"
                 } else {
                     ""
                 }
             );
+            page.rows.push(ToolRow {
+                label: "换盘迁移：按旧根目录映射到新目录".into(),
+                command: Some(Command::View(folders::view(folders::Request::OldRoot))),
+            });
             let mut batch = Vec::new();
             for row in preview.entries {
                 let status = match row.state {
                     relink::FileState::Missing => "文件缺失",
+                    relink::FileState::Replaced => "文件内容已变化，请重新定位",
                     relink::FileState::Unavailable => "路径不可访问或磁盘离线，未判定删除",
                 };
                 page.rows.push(ToolRow {
@@ -336,6 +388,7 @@ pub fn execute(
 ) -> anyhow::Result<CommandOutcome> {
     cancel.check()?;
     match command {
+        Command::Folder(action) => return folders::execute(state, action, cancel),
         Command::Feature(command) => return features::execute(state, command, cancel),
         Command::Toggle => state.player.toggle(),
         Command::Next => state.player.next(),

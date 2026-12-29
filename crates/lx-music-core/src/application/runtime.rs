@@ -19,6 +19,7 @@ impl AppRuntime {
     pub fn start(state: Arc<AppState>) -> Self {
         let settings = state.settings.snapshot();
         state.apply_effective_fx();
+        state.sources.startup_pending(true);
         state.start_download_worker_if_needed();
 
         let mut host = PluginHost::new();
@@ -58,10 +59,8 @@ impl AppRuntime {
             let Some(state) = weak.upgrade() else {
                 return;
             };
-            if let Err(error) = state.sources.init_user_api() {
-                if !cancelled.load(Ordering::Acquire) {
-                    state.toast(format!("音源初始化失败: {error}"));
-                }
+            if state.sources.init_user_api().is_err() && !cancelled.load(Ordering::Acquire) {
+                state.toast("音源初始化失败，请检查脚本和网络设置");
             }
             if !cancelled.load(Ordering::Acquire) {
                 match state.player.restore_session(settings.startup_auto_play) {
@@ -94,6 +93,7 @@ impl AppRuntime {
                 }
             }
         }) {
+            state.sources.startup_pending(false);
             state.toast("后台任务繁忙，音源初始化和播放进度恢复未执行，请稍后重试");
         }
         runtime

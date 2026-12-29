@@ -186,7 +186,6 @@ paned.lx-library-split > separator:hover {
   background: @INSET@;
   border-radius: 4px;
 }
-.lx-playlist-actions > flowboxchild { padding: 0; background: transparent; }
 .lx-playlist-hero-art { min-width: 56px; min-height: 56px; border-radius: 12px; }
 
 .lx-table-surface {
@@ -323,7 +322,7 @@ button.lx-tab:checked:hover, button.lx-tab.active:hover {
   background: @SURFACESOFT@;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
 }
-.lx-tile-footer { min-height: 0; padding: 7px 2px 3px; }
+.lx-tile-footer { padding: 7px 2px 3px; }
 .lx-tile-title { font-size: 12px; font-weight: 600; }
 .lx-tile-sub { font-size: 10.5px; color: @MUTED@; }
 .lx-tile-cover-wrap {
@@ -358,8 +357,6 @@ button.lx-tab:checked:hover, button.lx-tab.active:hover {
 
 .lx-discovery-hero { border-radius: 14px; border: 1px solid @BORDER@; }
 .lx-hero-copy { padding: 10px 18px; }
-.lx-hero-compact .lx-hero-copy { padding: 4px 14px; }
-.lx-hero-compact .lx-hero-title { font-size: 18px; }
 .lx-hero-kicker { color: @ACCENTINK@; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; }
 .lx-hero-title { color: @FONT@; font-size: 24px; font-weight: 750; letter-spacing: -0.4px; }
 .lx-hero-sub { color: @MUTED@; font-size: 11px; }
@@ -552,6 +549,7 @@ progressbar.lx-download-progress progress { min-width: 0; min-height: 5px; margi
 .lx-status.error { color: @DANGERFG@; background: @DANGERBG@; }
 .lx-status.paused { color: @WARNINGFG@; background: @WARNINGBG@; }
 .lx-status.running { color: @INFOFG@; background: @INFOBG@; }
+.lx-list-actions > flowboxchild,
 .lx-radio-tabs > flowboxchild { padding: 0; background: transparent; }
 .lx-radio-tabs button { padding: 4px 10px; min-height: 24px; border-radius: 7px; }
 .lx-radio-row { min-height: 60px; border-radius: 8px; border-bottom: none; margin: 1px 0; }
@@ -560,7 +558,6 @@ progressbar.lx-download-progress progress { min-width: 0; min-height: 5px; margi
 
 window.lx-compact .lx-page { padding: 14px 14px; }
 window.lx-compact .lx-list-page { padding: 12px 8px 8px; }
-window.lx-compact .lx-playlist-actions button { padding: 0 6px; }
 window.lx-compact .lx-setting-panel { padding: 0 6px; }
 window.lx-compact .lx-page-title { font-size: 20px; }
 window.lx-compact .lx-play-detail { padding: 14px; }

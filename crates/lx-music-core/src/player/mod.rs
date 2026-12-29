@@ -7,7 +7,7 @@ pub mod diagnostics;
 pub mod download;
 mod history;
 mod later;
-mod local;
+pub(crate) mod local;
 pub mod queue;
 mod replaygain;
 pub mod resource;
@@ -57,6 +57,10 @@ pub enum PlayerEvent {
     /// Audio sink reported the track finished on its own.
     TrackEnded,
     LoadFailed,
+    /// A global block stops here rather than consuming the track retry budget.
+    PlaybackBlocked(crate::source::PlaybackBlock),
+    /// The local path now contains another recording. Wait for user action.
+    RelinkRequired,
     Volume(f32),
     /// The order or identity of queue entries changed.
     QueueChange,
@@ -100,6 +104,9 @@ pub struct Player {
     output_config: Mutex<(String, diagnostics::ReplayGainMode)>,
     diagnostics: Mutex<VecDeque<diagnostics::Diagnostic>>,
     radio_routes: Mutex<diagnostics::RadioRoutes>,
+    /// One-shot in-memory route selected from a playlist child. Its parent URL
+    /// is persisted, while this concrete child is only used for the reload.
+    radio_route_override: Mutex<Option<(ResolvedStream, String)>>,
     audio: Mutex<Option<StdSender<AudioCmd>>>,
     audio_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     closed: AtomicBool,
@@ -190,6 +197,32 @@ impl Player {
         Self::with_resources(db, settings, resources)
     }
 
+    /// Integration harness: use the production resolver, decoder and control
+    /// path, but let the caller acknowledge and pull the source without CPAL.
+    #[cfg(feature = "test-support")]
+    pub fn with_test_sink(
+        db: Arc<Db>,
+        sources: Arc<SourceHub>,
+        settings: Arc<RuntimeSettings>,
+    ) -> (Arc<Self>, impl Fn() -> stream::LiveAudioSource) {
+        let resources = Arc::new(SourceResources {
+            db: db.clone(),
+            sources,
+        });
+        let player = Self::unstarted(db, resources, settings);
+        let (tx, rx) = mpsc::channel();
+        *player.audio.lock() = Some(tx);
+        (player, move || loop {
+            if let AudioCmd::PlayLive { source, reply, .. } = rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("missing live source")
+            {
+                reply.send(Ok(())).unwrap();
+                return source;
+            }
+        })
+    }
+
     pub fn with_resources(
         db: Arc<Db>,
         settings: Arc<RuntimeSettings>,
@@ -251,6 +284,7 @@ impl Player {
             output_config: Mutex::new(output_config),
             diagnostics: Mutex::new(VecDeque::new()),
             radio_routes: Mutex::new(diagnostics::RadioRoutes::default()),
+            radio_route_override: Mutex::new(None),
             audio: Mutex::new(None),
             audio_thread: Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -1333,10 +1367,79 @@ impl Player {
         true
     }
 
+    // Under control: a natural end keeps its generation for the route UI,
+    // but may still have delayed metadata or buffering notifications.
+    fn accepts_live_event(&self, generation: u64) -> bool {
+        self.load_gen.load(Ordering::Relaxed) == generation
+            && (self.is_loading() || self.is_loaded())
+    }
+
+    fn radio_callbacks(self: &Arc<Self>, my_gen: u64) -> stream::LiveCallbacks {
+        stream::LiveCallbacks {
+            on_route: {
+                let weak = Arc::downgrade(self);
+                Arc::new(move |index, attempt, phase| {
+                    if let Some(p) = weak.upgrade() {
+                        p.update_radio_route(my_gen, index, attempt, phase);
+                    }
+                })
+            },
+            on_candidate: {
+                let weak = Arc::downgrade(self);
+                Arc::new(move |parent, candidate| {
+                    weak.upgrade()
+                        .map(|p| p.add_radio_route(my_gen, parent, candidate))
+                        .unwrap_or(parent)
+                })
+            },
+            on_meta: {
+                let weak = Arc::downgrade(self);
+                Arc::new(move |title| {
+                    if let Some(p) = weak.upgrade() {
+                        let _control = p.control.lock();
+                        if p.accepts_live_event(my_gen) {
+                            *p.radio_live_title.lock() = Some(title.clone());
+                            p.emit(PlayerEvent::LiveMeta(title));
+                        }
+                    }
+                })
+            },
+            on_buffering: {
+                let weak = Arc::downgrade(self);
+                Arc::new(move |buf| {
+                    if let Some(p) = weak.upgrade() {
+                        // Serialize delayed events with stop and station changes.
+                        let _control = p.control.lock();
+                        if p.accepts_live_event(my_gen) {
+                            p.buffering.store(buf, Ordering::Relaxed);
+                            p.emit(PlayerEvent::Buffering(buf));
+                        }
+                    }
+                })
+            },
+            on_fatal: {
+                let weak = Arc::downgrade(self);
+                Arc::new(move |err| {
+                    if let Some(p) = weak.upgrade() {
+                        p.report_load_error(my_gen, err);
+                    }
+                })
+            },
+        }
+    }
+
     fn load_radio_locked(self: &Arc<Self>, station: RadioStation) {
         self.external_gen.fetch_add(1, Ordering::Relaxed);
         if self.closed.load(Ordering::Acquire) {
             return;
+        }
+        let same_station = self
+            .active_radio
+            .lock()
+            .as_ref()
+            .is_some_and(|active| active.uuid == station.uuid);
+        if !same_station {
+            *self.radio_route_override.lock() = None;
         }
         self.save_session_locked();
         self.halt_audio_locked();
@@ -1394,10 +1497,6 @@ impl Player {
             if player.load_gen.load(Ordering::Relaxed) != my_gen {
                 return;
             }
-            if candidates.is_empty() {
-                player.report_load_error(my_gen, "电台没有可用的流媒体地址".into());
-                return;
-            }
 
             let preferred = match player.db.read_kv(&format!("radio_route:{}", station.uuid)) {
                 Ok(preferred) => preferred,
@@ -1407,7 +1506,7 @@ impl Player {
                 }
             };
             {
-                let _control = player.control.lock();
+                let control = player.control.lock();
                 if player.load_gen.load(Ordering::Relaxed) != my_gen {
                     return;
                 }
@@ -1417,53 +1516,31 @@ impl Player {
                 {
                     candidates.swap(0, index);
                 }
+                let override_route = player.radio_route_override.lock().take();
+                if let Some((route, _)) = &override_route {
+                    candidates.retain(|candidate| candidate.url != route.url);
+                    candidates.insert(0, route.clone());
+                }
+                if candidates.is_empty() {
+                    // report_load_error takes control again and rechecks the generation.
+                    drop(control);
+                    player.report_load_error(my_gen, "电台没有可用的流媒体地址".into());
+                    return;
+                }
                 let mut routes = player.radio_routes.lock();
-                routes.preferred = preferred
-                    .and_then(|url| candidates.iter().position(|candidate| candidate.url == url));
+                routes.preferred = preferred.as_ref().and_then(|url| {
+                    candidates
+                        .iter()
+                        .position(|candidate| &candidate.url == url)
+                });
                 routes.candidates = candidates.clone();
+                routes.persist_urls = vec![None; candidates.len()];
+                if let Some((_, parent)) = override_route {
+                    routes.persist_urls[0] = Some(parent);
+                }
             }
 
-            let callbacks = stream::LiveCallbacks {
-                on_route: {
-                    let weak = Arc::downgrade(&player);
-                    Arc::new(move |index, attempt, phase| {
-                        if let Some(p) = weak.upgrade() {
-                            p.update_radio_route(my_gen, index, attempt, phase);
-                        }
-                    })
-                },
-                on_meta: {
-                    let weak = Arc::downgrade(&player);
-                    Arc::new(move |title| {
-                        if let Some(p) = weak.upgrade() {
-                            if p.load_gen.load(Ordering::Relaxed) == my_gen {
-                                *p.radio_live_title.lock() = Some(title.clone());
-                                p.emit(PlayerEvent::LiveMeta(title));
-                            }
-                        }
-                    })
-                },
-                on_buffering: {
-                    let weak = Arc::downgrade(&player);
-                    Arc::new(move |buf| {
-                        if let Some(p) = weak.upgrade() {
-                            if p.load_gen.load(Ordering::Relaxed) == my_gen {
-                                p.buffering.store(buf, Ordering::Relaxed);
-                                p.emit(PlayerEvent::Buffering(buf));
-                            }
-                        }
-                    })
-                },
-                on_fatal: {
-                    let weak = Arc::downgrade(&player);
-                    Arc::new(move |err| {
-                        if let Some(p) = weak.upgrade() {
-                            p.report_load_error(my_gen, err);
-                        }
-                    })
-                },
-            };
-
+            let callbacks = player.radio_callbacks(my_gen);
             let proxy = match crate::core::http::proxy_fingerprint(&player.settings.read()) {
                 Ok(p) => (!p.is_empty()).then_some(p),
                 Err(e) => {
@@ -1506,7 +1583,9 @@ impl Player {
                 .recv_timeout(Duration::from_secs(10))
                 .unwrap_or_else(|_| Err("音频线程未响应".into()));
             let control = player.control.lock();
-            if player.load_gen.load(Ordering::Relaxed) != my_gen {
+            if player.load_gen.load(Ordering::Relaxed) != my_gen
+                || !player.loading.load(Ordering::Relaxed)
+            {
                 return;
             }
             match outcome {
@@ -1532,9 +1611,10 @@ impl Player {
                         if playing { "直播中" } else { "已暂停" },
                         station.name
                     ));
+                    drop(control);
                     if playing {
                         // The hook only schedules work, capturing the restore epoch
-                        // while this acknowledgement still owns player control.
+                        // after this acknowledgement is complete.
                         if let Some(cb) = player.on_radio_played.lock().clone() {
                             cb(&station);
                         }
@@ -1673,7 +1753,7 @@ impl Player {
             }
             let quality = player.settings.read().play_quality;
             let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                player.resources.playable(&music_r, quality, &|| {
+                player.resources.resolve(&music_r, quality, &|| {
                     player.load_gen.load(Ordering::Relaxed) != my_gen
                 })
             }))
@@ -1681,7 +1761,7 @@ impl Player {
             let path = match resolved {
                 Ok(path) => path,
                 Err(e) => {
-                    player.report_load_error(my_gen, e);
+                    player.report_failure(my_gen, e);
                     return;
                 }
             };
@@ -1868,6 +1948,11 @@ impl Player {
     /// Publish a real error state for URL, cache, device, file and decoder
     /// failures alike. The audio loop advances policy without a GTK callback.
     fn report_load_error(&self, my_gen: u64, reason: String) {
+        self.report_failure(my_gen, resource::PlaybackFailure::Track(reason));
+    }
+
+    fn report_failure(&self, my_gen: u64, failure: resource::PlaybackFailure) {
+        let reason = failure.to_string();
         let _control = self.control.lock();
         if self.load_gen.load(Ordering::Relaxed) != my_gen {
             return;
@@ -1885,14 +1970,27 @@ impl Player {
         self.loaded.store(false, Ordering::Relaxed);
         self.loading.store(false, Ordering::Relaxed);
         self.playing.store(false, Ordering::Relaxed);
+        if self.buffering.swap(false, Ordering::Relaxed) {
+            self.emit(PlayerEvent::Buffering(false));
+        }
         *self.started_at.lock() = None;
         *self.active_audio_path.lock() = None;
-        self.consecutive_errors.fetch_add(1, Ordering::Relaxed);
+        if !matches!(failure, resource::PlaybackFailure::Track(_)) {
+            self.desired_playing.store(false, Ordering::Relaxed);
+            self.consecutive_errors.store(0, Ordering::Relaxed);
+            *self.load_error.lock() = None;
+        } else {
+            self.consecutive_errors.fetch_add(1, Ordering::Relaxed);
+            *self.load_error.lock() = Some((error_generation, reason.clone()));
+        }
         self.diagnose_failure(&reason);
         self.set_status(format!("播放失败: {reason}"));
         self.emit(PlayerEvent::Stop);
-        *self.load_error.lock() = Some((error_generation, reason));
-        self.emit(PlayerEvent::LoadFailed);
+        self.emit(match failure {
+            resource::PlaybackFailure::Blocked(block) => PlayerEvent::PlaybackBlocked(block),
+            resource::PlaybackFailure::RelinkRequired => PlayerEvent::RelinkRequired,
+            resource::PlaybackFailure::Track(_) => PlayerEvent::LoadFailed,
+        });
         self.send_audio(AudioCmd::ControlWake);
     }
 
@@ -1972,7 +2070,17 @@ impl Player {
                 self.desired_playing.store(false, Ordering::Relaxed);
                 self.loading.store(false, Ordering::Relaxed);
                 self.buffering.store(false, Ordering::Relaxed);
-                self.set_status("电台流已断开");
+                let mut routes = self.radio_routes.lock();
+                let complete = matches!(routes.phase.as_str(), "已连接" | "播放稳定");
+                if complete {
+                    routes.phase = "播放结束".into();
+                }
+                drop(routes);
+                self.set_status(if complete {
+                    "电台播放结束"
+                } else {
+                    "电台流已断开"
+                });
                 self.emit(PlayerEvent::Stop);
                 return;
             }
@@ -2661,6 +2769,69 @@ mod tests {
         player.resume();
         assert!(!player.is_playing());
         player.shutdown();
+    }
+
+    #[test]
+    fn online_queue_with_no_script_stays_on_selected_song_through_the_real_resolver() {
+        let fixture = TestDb::new();
+        let settings = Arc::new(RuntimeSettings::new(Settings::default()));
+        settings.update(|s| s.auto_skip_on_error = true);
+        let sources = Arc::new(SourceHub::with_registry(
+            fixture.db(),
+            settings.clone(),
+            crate::source::registry::UserApiRegistry::new(
+                fixture.dir.join("apis.json"),
+                fixture.dir.join("scripts"),
+            ),
+        ));
+        let player = Player::unstarted(
+            fixture.db(),
+            Arc::new(SourceResources {
+                db: fixture.db(),
+                sources,
+            }),
+            settings,
+        );
+        let rx = player.subscribe();
+        let songs: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|id| MusicInfo {
+                source: crate::core::models::Source::Kw,
+                ..named_song(id)
+            })
+            .collect();
+        player.play_list(LIST_TEMP, songs.into(), 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match rx.recv_deadline(deadline).unwrap() {
+                PlayerEvent::PlaybackBlocked(block) => {
+                    assert_eq!(block, crate::source::PlaybackBlock::Missing);
+                    break;
+                }
+                PlayerEvent::LoadFailed => panic!("global error treated as a track error"),
+                _ => {}
+            }
+        }
+        player.advance_playback(None);
+        assert_eq!(player.current().unwrap().id, "b");
+        assert_eq!(player.index(), 1);
+    }
+
+    #[test]
+    fn global_source_block_does_not_consume_queue_or_retry_budget() {
+        use crate::source::PlaybackBlock::*;
+        let db = TestDb::new();
+        let player = player(&db);
+        player.settings.update(|s| s.auto_skip_on_error = true);
+        for reason in [Missing, HttpOnly, Loading, Failed, Cooldown] {
+            let generation = seed(&player);
+            player.report_failure(generation, reason.into());
+            player.advance_playback(None);
+            assert_eq!(player.current().unwrap().id, "first");
+            assert!(!player.desired_playing.load(Ordering::Relaxed));
+            assert_eq!(player.consecutive_errors.load(Ordering::Relaxed), 0);
+            assert!(player.status().contains(&reason.to_string()));
+        }
     }
 
     #[test]

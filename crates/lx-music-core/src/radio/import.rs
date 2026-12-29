@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const BUNDLE_REVISION: &str = include_str!("../../assets/radio-catalog.version");
-pub const POLICY_VERSION: &str = "exclude-africa-middle-east-arabic-v3";
+pub const POLICY_VERSION: &str = "exclude-africa-middle-east-arabic-session-v4";
 
 #[derive(Deserialize)]
 struct SourceRow {
@@ -48,9 +48,16 @@ pub struct ImportReport {
     pub excluded_region: usize,
     pub excluded_arabic: usize,
     pub unsupported_urls: usize,
+    pub temporary_urls: usize,
     pub missing_names: usize,
     pub unknown_country: usize,
     pub unknown_language: usize,
+}
+
+fn temporary_route(url: &reqwest::Url) -> bool {
+    url.query_pairs().any(|(name, _)| {
+        name.eq_ignore_ascii_case("wsSession") || name.eq_ignore_ascii_case("wsIPSercert")
+    })
 }
 
 pub fn parse_export(json: &str, labels: &str) -> anyhow::Result<(Vec<Record>, ImportReport)> {
@@ -101,6 +108,9 @@ pub fn parse_export(json: &str, labels: &str) -> anyhow::Result<(Vec<Record>, Im
             .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
         {
             Some("缺少有效的 HTTP(S) 地址")
+        } else if reqwest::Url::parse(url).is_ok_and(|u| temporary_route(&u)) {
+            report.temporary_urls += 1;
+            Some("仅有临时会话线路")
         } else if row.root == "China" && group != "Internet" && !code.is_empty() && code != "CN" {
             Some("国内省份与匹配国家冲突")
         } else if rb_name.contains("停播") || rb_name.to_lowercase().contains("off air") {
@@ -393,24 +403,35 @@ fn parse_full(json: &str, labels: &str) -> anyhow::Result<(Vec<Record>, ImportRe
             continue;
         }
         let mut urls = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut temporary = false;
         for raw in std::iter::once(&row.primary_url).chain(&row.urls) {
             let raw = raw.trim();
-            if raw.is_empty() || urls.iter().any(|url| url == raw) {
+            if raw.is_empty() || !seen.insert(raw) {
                 continue;
             }
-            if reqwest::Url::parse(raw)
-                .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
-            {
-                urls.push(raw.to_string());
-            } else {
-                report.unsupported_urls += 1;
+            match reqwest::Url::parse(raw) {
+                Ok(url) if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() => {
+                    if temporary_route(&url) {
+                        temporary = true;
+                        report.temporary_urls += 1;
+                    } else {
+                        urls.push(raw.to_string());
+                    }
+                }
+                _ => report.unsupported_urls += 1,
             }
         }
         // Explicit media/playlist links precede known station landing pages.
         urls.sort_by_key(|url| is_landing_page(url));
         if urls.is_empty() {
             report.unmatched += 1;
-            report.rejected.push((row.id, "无 HTTP(S) 播放线路".into()));
+            let reason = if temporary {
+                "仅有临时会话线路"
+            } else {
+                "无 HTTP(S) 播放线路"
+            };
+            report.rejected.push((row.id, reason.into()));
             continue;
         }
         ensure!(urls.len() <= 33, "电台 {} 的备用线路超过 32 条", row.id);
@@ -1056,5 +1077,23 @@ mod tests {
         row["countrycode"] = "CN".into();
         row["entries"] = serde_json::json!([]);
         assert!(parse(&row)[0].curated.is_empty());
+    }
+
+    #[test]
+    fn catalog_does_not_ship_session_routes_or_strip_their_parameters() {
+        let json = r#"[
+        {"id":1,"name":"mixed","primary_url":"https://example.test/live?wsSession=example","urls":["https://example.test/stable"]},
+        {"id":2,"name":"temporary","urls":["https://example.test/live?WSIPSERCERT=example"]},
+        {"id":3,"name":"ordinary","urls":["https://example.test/live?channel=wssession"]}
+    ]"#;
+        let (records, report) = parse_export(json, "{}").unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].station.url, "https://example.test/stable");
+        assert!(records[0].station.alternate_urls.is_empty());
+        assert_eq!(records[1].station.uuid, "cradio:3");
+        assert_eq!(report.rejected[0].0, 2);
+        assert!(!serde_json::to_string(&report)
+            .unwrap()
+            .contains("example.test"));
     }
 }

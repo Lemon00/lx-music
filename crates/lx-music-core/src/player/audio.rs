@@ -570,15 +570,12 @@ pub(super) fn spawn_audio_thread(
                             next.set_volume(volume);
                             next.set_speed(1.0);
                             next.pause();
-                            if fx.needs_chain() {
-                                next.append(apply_fx(source, fx.clone(), spectrum.clone()));
-                            } else {
-                                next.append(SpectrumSource::new(
-                                    source,
-                                    fx.clone(),
-                                    spectrum.clone(),
-                                ));
-                            }
+                            // Live sources are not seekable, so keep the FX chain
+                            // attached even when it starts bypassed. EqSource and
+                            // ReverbSource read SharedFx while streaming, allowing
+                            // the user to enable/disable effects without rebuilding
+                            // or reconnecting the live sink.
+                            next.append(wrap_live_source(source, fx.clone(), spectrum.clone()));
                             let _control = control.lock();
                             if load_gen.load(Ordering::Relaxed) != generation {
                                 next.stop();
@@ -683,6 +680,17 @@ pub(super) fn spawn_audio_thread(
     Ok((tx, thread))
 }
 
+fn wrap_live_source<S>(
+    source: S,
+    fx: Arc<SharedFx>,
+    spectrum: Arc<Mutex<[f32; 16]>>,
+) -> impl Source<Item = f32>
+where
+    S: Source<Item = f32>,
+{
+    apply_fx(source, fx, spectrum)
+}
+
 fn seek_sink(
     sink: Option<&Sink>,
     sink_generation: Option<u64>,
@@ -698,6 +706,35 @@ fn seek_sink(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_fx_chain_can_enable_eq_after_source_starts() {
+        let fx = Arc::new(SharedFx::default());
+        let raw: Vec<f32> = (0..4096)
+            .map(|index| ((index as f32) * 0.07).sin() * 0.5)
+            .collect();
+        let mut source = wrap_live_source(
+            rodio::buffer::SamplesBuffer::new(1, 8000, raw.clone()),
+            fx.clone(),
+            Arc::new(Mutex::new([0.0; 16])),
+        );
+
+        for expected in raw.iter().take(512) {
+            assert!((source.next().unwrap() - expected).abs() < 1e-6);
+        }
+
+        // The source started with effects bypassed. Enabling EQ must affect the
+        // already-running wrapper instead of requiring a new live sink.
+        fx.eq_enable.store(true, Ordering::Relaxed);
+        *fx.bands.lock() = [6.0; 10];
+        fx.band_gen.fetch_add(1, Ordering::Release);
+        let changed = raw
+            .iter()
+            .skip(512)
+            .take(512)
+            .any(|expected| (source.next().unwrap() - expected).abs() > 1e-4);
+        assert!(changed, "enabling EQ must affect an existing live FX chain");
+    }
 
     #[test]
     fn seek_rejects_previous_or_empty_sink_without_touching_audio() {

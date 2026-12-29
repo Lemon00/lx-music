@@ -1,6 +1,6 @@
 use super::*;
 use lx_music_core::application::{
-    commands::{self, Command, CommandOutcome, ToolPage, ToolRequest},
+    commands::{self, folders, Command, CommandOutcome, ToolPage, ToolRequest},
     relink::Cancellation,
 };
 use lx_music_core::core::{db::HistoryOrder, models::Page};
@@ -39,7 +39,8 @@ impl App {
             request: request.clone(),
             page: ToolPage::default(),
             selected: 0,
-            folder_input: false,
+            folder_input: folders::input_prompt(&request).is_some()
+                && matches!(request, ToolRequest::Folders(_)),
             loading: true,
             confirmation: None,
             message: String::new(),
@@ -53,6 +54,10 @@ impl App {
         self.tool_generation = self.tool_generation.wrapping_add(1);
         let generation = self.tool_generation;
         if let Some(view) = self.tools.as_mut() {
+            if matches!(request, ToolRequest::Folders(_)) {
+                view.folder_input = folders::input_prompt(&request).is_some();
+                view.input.clear();
+            }
             view.request = request.clone();
             view.page = ToolPage::default();
             view.selected = 0;
@@ -163,7 +168,14 @@ impl App {
             KeyCode::F(3) => self.open_tools(ToolRequest::History(HistoryOrder::MostPlayed, 1)),
             KeyCode::F(4) => self.open_tools(ToolRequest::Health),
             KeyCode::F(5) => self.open_tools(ToolRequest::Files(None)),
+            KeyCode::F(7) => self.open_tools(folders::view(folders::Request::Manage)),
+            KeyCode::F(8) => self.open_tools(folders::view(folders::Request::OldRoot)),
             KeyCode::F(6) => {
+                self.tool_jobs.cancel();
+                self.tool_generation = self.tool_generation.wrapping_add(1);
+                view.page = ToolPage::default();
+                view.loading = false;
+                view.request = ToolRequest::Files(None);
                 view.confirmation = None;
                 view.folder_input = true;
                 view.input.clear();
@@ -199,10 +211,17 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                if view.folder_input {
+                if view.folder_input
+                    && (!view.input.trim().is_empty()
+                        || matches!(view.request, ToolRequest::Files(_)))
+                {
+                    if view.input.trim().is_empty() {
+                        return;
+                    }
                     let folder = std::path::PathBuf::from(view.input.trim());
                     view.folder_input = false;
-                    self.load_tools(ToolRequest::Files(Some(folder)));
+                    let next = folders::with_path(&view.request, folder);
+                    self.load_tools(next);
                     return;
                 }
                 if view.loading {
@@ -229,6 +248,7 @@ impl App {
             KeyCode::Char(c)
                 if view.folder_input || matches!(view.request, ToolRequest::Palette(_)) =>
             {
+                view.confirmation = None;
                 let max = if view.folder_input { 4096 } else { 256 };
                 if view.input.chars().count() < max {
                     view.input.push(c);

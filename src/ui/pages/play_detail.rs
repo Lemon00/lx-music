@@ -103,6 +103,39 @@ fn blur_cover_pixbuf(pixbuf: &gtk::gdk_pixbuf::Pixbuf) -> Option<gtk::gdk_pixbuf
     ))
 }
 
+fn load_detail_cover(
+    generation: &Arc<AtomicU64>,
+    detail: u64,
+    ui: u64,
+    fetch: impl FnOnce() -> Option<Vec<u8>> + Send + 'static,
+) -> bool {
+    let current = generation.clone();
+    let id = current.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::core::worker::spawn_cover(move || {
+        if DETAIL_GENERATION.load(Ordering::Relaxed) != detail
+            || current.load(Ordering::Relaxed) != id
+        {
+            return;
+        }
+        let bytes = fetch();
+        if current.load(Ordering::Relaxed) != id {
+            return;
+        }
+        glib::idle_add_once(move || {
+            if UI_GENERATION.load(Ordering::Relaxed) != ui
+                || DETAIL_GENERATION.load(Ordering::Relaxed) != detail
+            {
+                return;
+            }
+            DETAIL_COVER_APPLY.with(|slot| {
+                if let Some(apply) = slot.borrow().clone() {
+                    apply(id, bytes);
+                }
+            });
+        });
+    })
+}
+
 pub(in crate::ui) fn sync_if_visible() {
     PLAY_DETAIL_SYNC.with(|slot| {
         if let Some(cb) = slot.borrow().clone() {
@@ -549,10 +582,10 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
             if last_background_style.replace(Some(background_style)) != Some(background_style) {
                 ambient_bg.queue_draw();
             }
-            let playing = state.player.is_playing();
-            let radio = state.player.current_radio();
+            let snapshot = state.player.now_playing_snapshot();
+            let playing = snapshot.is_playing;
+            let radio = snapshot.station;
             offset_btn.set_sensitive(radio.is_none());
-            desk_btn.set_sensitive(radio.is_none());
             fav_btn.set_tooltip_text(Some(if radio.is_some() {
                 "收藏 / 取消收藏电台"
             } else {
@@ -569,7 +602,8 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
                 "下一首"
             }));
             if let Some(station) = radio {
-                let loading = state.player.is_loading();
+                let loading = snapshot.is_loading;
+                let buffering = snapshot.is_buffering;
                 let active = playing || loading;
                 play_btn.set_icon_name(if active {
                     "media-playback-stop-symbolic"
@@ -581,25 +615,42 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
                 } else {
                     "收听电台"
                 }));
-                let key = format!("radio:{}", station.uuid);
+                let key = format!(
+                    "radio:{}:{}:{}",
+                    station.uuid, policy.lightweight, station.favicon
+                );
                 let track_changed = last_track_id.borrow().as_deref() != Some(key.as_str());
                 if track_changed {
-                    cover_gen.fetch_add(1, Ordering::Relaxed);
                     cover.set_pixbuf(None);
                     cover.set_seed(seed_of(&station.name));
                     *blurred_bg.borrow_mut() = None;
                     ambient_bg.queue_draw();
                     *last_track_id.borrow_mut() = Some(key);
+                    if !policy.lightweight && !station.favicon.trim().is_empty() {
+                        let http = state.sources.http().clone();
+                        let url = station.favicon.clone();
+                        if !load_detail_cover(
+                            &cover_gen,
+                            detail_generation,
+                            ui_generation,
+                            move || components::playbar::fetch_radio_icon(&http, &url),
+                        ) {
+                            *last_track_id.borrow_mut() = None;
+                        }
+                    } else {
+                        cover_gen.fetch_add(1, Ordering::Relaxed);
+                    }
                     *last_lines.borrow_mut() = Arc::from([]);
                     line_widgets.borrow_mut().clear();
                     last_active_idx.set(None);
                 }
                 title.set_text(&station.name);
-                subtitle.set_text(&station.subtitle());
+                subtitle.set_text(&snapshot.subtitle);
+                fav_btn.set_sensitive(true);
                 meta_badge.set_tooltip_text(None);
                 meta_badge.set_text(if loading {
                     "直播 · 正在连接"
-                } else if state.player.is_buffering() {
+                } else if buffering {
                     "直播 · 正在缓冲"
                 } else if playing {
                     "● 直播 · 正在收听"
@@ -613,7 +664,10 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
                     set_fav(&fav_btn, state.radio.is_favorite(&station.uuid));
                 }
                 let status = state.player.status();
-                let live_key = format!("live:{}:{status}", station.uuid);
+                let live_key = format!(
+                    "live:{}:{loading}:{buffering}:{playing}:{status}:{}",
+                    station.uuid, snapshot.subtitle
+                );
                 if *last_lyric_key.borrow() != live_key {
                     *last_lyric_key.borrow_mut() = live_key;
                     while let Some(child) = lyric_list.first_child() {
@@ -623,7 +677,7 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
                     live.show(
                         if loading {
                             "正在连接直播"
-                        } else if state.player.is_buffering() {
+                        } else if buffering {
                             "正在缓冲直播"
                         } else if playing {
                             "正在收听直播"
@@ -702,32 +756,10 @@ pub(in crate::ui) fn build_play_detail_page(state: &Arc<AppState>) -> GtkBox {
                     format!("{} · {}", music.singer, music.album)
                 };
                 subtitle.set_text(&sub_text);
-                let my_gen = cover_gen.fetch_add(1, Ordering::Relaxed) + 1;
                 let state_w = state.clone();
-                let music_w = (*music).clone();
-                let gen_w = cover_gen.clone();
-                if !crate::core::worker::spawn_work(move || {
-                    if DETAIL_GENERATION.load(Ordering::Relaxed) != detail_generation
-                        || gen_w.load(Ordering::Relaxed) != my_gen
-                    {
-                        return;
-                    }
-                    let bytes = fetch_track_cover_bytes(&state_w, &music_w);
-                    if gen_w.load(Ordering::Relaxed) != my_gen {
-                        return;
-                    }
-                    let _ = glib::idle_add_once(move || {
-                        if UI_GENERATION.load(Ordering::Relaxed) != ui_generation
-                            || DETAIL_GENERATION.load(Ordering::Relaxed) != detail_generation
-                        {
-                            return;
-                        }
-                        DETAIL_COVER_APPLY.with(|slot| {
-                            if let Some(apply) = slot.borrow().clone() {
-                                apply(my_gen, bytes);
-                            }
-                        });
-                    });
+                let music_w = music.clone();
+                if !load_detail_cover(&cover_gen, detail_generation, ui_generation, move || {
+                    fetch_track_cover_bytes(&state_w, &music_w)
                 }) {
                     // Pool busy: retry the cover on a later tick.
                     *last_track_id.borrow_mut() = None;

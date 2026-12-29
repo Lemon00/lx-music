@@ -3,6 +3,7 @@ mod builtin_lyric;
 mod builtin_search;
 mod builtin_songlist;
 mod custom;
+pub mod detail;
 pub mod health;
 mod js_crypto;
 mod js_engine;
@@ -23,6 +24,21 @@ use crate::source::custom::CustomSource;
 use crate::source::js_source::{JsSource, JsStatus};
 use std::fs;
 use std::sync::Arc;
+
+/// Only a real resource request may stop playback. Page hints are advisory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PlaybackBlock {
+    #[error("尚未启用在线播放源，请在设置中启用可信 JS 音源")]
+    Missing,
+    #[error("HTTP 音源仅用于发现歌曲，在线播放需启用 JS 音源")]
+    HttpOnly,
+    #[error("播放源正在加载，请稍后重试")]
+    Loading,
+    #[error("播放源加载失败，请检查脚本和网络设置")]
+    Failed,
+    #[error("部分平台连续失败，暂缓解析；可在音源状态中重试")]
+    Cooldown,
+}
 
 pub struct SourceHub {
     db: Arc<Db>,
@@ -73,8 +89,13 @@ impl SourceHub {
     /// Boots the selected `.js` user api. Blocking, call off the UI thread.
     pub fn init_user_api(&self) -> anyhow::Result<()> {
         let _selection = self.selection.lock();
-        let apis = self.user_apis()?;
-        self.js.ensure_active(&apis, &self.active_api_id()?)
+        let result = self
+            .user_apis()
+            .and_then(|apis| self.js.ensure_active(&apis, &self.active_api_id()?));
+        if result.is_err() && self.js.status().loading {
+            self.js.pending(false);
+        }
+        result
     }
 
     /// Load the JS source on first online resolve if it was deferred from startup.
@@ -125,6 +146,41 @@ impl SourceHub {
         self.js.status()
     }
 
+    pub(crate) fn startup_pending(&self, loading: bool) {
+        self.js.pending(loading);
+    }
+
+    pub fn subscribe_js_status(
+        &self,
+        listener: impl Fn(JsStatus) + Send + Sync + 'static,
+    ) -> crate::core::events::Subscription<JsStatus> {
+        self.js.events.subscribe(listener)
+    }
+
+    pub fn playback_hint(&self) -> Option<PlaybackBlock> {
+        let status = self.js_status();
+        if status.loading {
+            return Some(PlaybackBlock::Loading);
+        }
+        if !status.ready {
+            return Some(if !status.message.is_empty() {
+                PlaybackBlock::Failed
+            } else if self.custom.configured() {
+                PlaybackBlock::HttpOnly
+            } else {
+                PlaybackBlock::Missing
+            });
+        }
+        self.health
+            .cooldown_until(&status.api_id)
+            .map(|_| PlaybackBlock::Cooldown)
+    }
+
+    /// One-shot UI deadline, not a scheduled health probe.
+    pub fn playback_cooldown_until(&self) -> Option<std::time::Instant> {
+        self.health.cooldown_until(&self.js_status().api_id)
+    }
+
     pub fn js_logs(&self) -> Vec<String> {
         self.js.logs()
     }
@@ -147,17 +203,25 @@ impl SourceHub {
             // HTTP discovery and JS playback are independent selections.
             return self.set_endpoint(&api.endpoint);
         }
-        let prepared = self.js.prepare(
-            api,
-            &js_source::read_script(api.script_path.as_deref().unwrap())?,
-        )?;
-        self.db.try_set_kv("api_source", id)?;
+        self.js.pending(true);
+        let candidate = (|| -> anyhow::Result<_> {
+            let prepared = self.js.prepare(
+                api,
+                &js_source::read_script(api.script_path.as_deref().unwrap())?,
+            )?;
+            self.db.try_set_kv("api_source", id)?;
+            Ok(prepared)
+        })();
+        let prepared = candidate.inspect_err(|_| self.js.pending(false))?;
+        self.health.reset();
         self.js.install(prepared);
         Ok(())
     }
 
     pub fn set_endpoint(&self, endpoint: &str) -> anyhow::Result<()> {
-        self.custom.set_endpoint(endpoint)
+        self.custom.set_endpoint(endpoint)?;
+        self.js.notify();
+        Ok(())
     }
 
     pub fn endpoint(&self) -> String {
@@ -279,18 +343,32 @@ impl SourceHub {
         music: &MusicInfo,
         quality: crate::core::models::Quality,
     ) -> anyhow::Result<String> {
-        let key = format!("{} / {}", self.active_api_id()?, music.source.alias());
+        if self.js_status().loading {
+            return Err(PlaybackBlock::Loading.into());
+        }
+        self.ensure_js_loaded().map_err(|_| PlaybackBlock::Failed)?;
+        if !self.playback_ready() {
+            return Err(self
+                .playback_hint()
+                .unwrap_or(PlaybackBlock::Missing)
+                .into());
+        }
+        let key = format!("{} / {}", self.js_status().api_id, music.source.alias());
         let started = std::time::Instant::now();
-        self.health.check(&key, started)?;
-        let result = self
-            .ensure_js_loaded()
-            .and_then(|_| self.js.music_url(music, quality));
+        self.health
+            .check(&key, started)
+            .map_err(|_| PlaybackBlock::Cooldown)?;
+        let result = self.js.music_url(music, quality);
         self.health.record(
             &key,
             started,
             result.as_ref().err(),
             std::time::Instant::now(),
         );
+        if self.health.check(&key, std::time::Instant::now()).is_err() {
+            self.js.notify();
+            return Err(PlaybackBlock::Cooldown.into());
+        }
         result
     }
 
@@ -299,6 +377,7 @@ impl SourceHub {
     }
     pub fn reset_source_cooldown(&self) {
         self.health.reset();
+        self.js.notify();
     }
     pub fn find_music_cancellable(
         &self,
@@ -410,12 +489,20 @@ impl SourceHub {
         list: &OnlineSongList,
         page: u32,
     ) -> anyhow::Result<crate::core::models::MusicPage> {
+        self.detail_page(list, page, &detail::DetailCache::default())
+    }
+    pub fn detail_page(
+        &self,
+        list: &OnlineSongList,
+        page: u32,
+        cache: &detail::DetailCache,
+    ) -> anyhow::Result<crate::core::models::MusicPage> {
         require_capability(
             list.source,
             "歌单详情",
             builtin_songlist::supports(list.source),
         )?;
-        builtin_songlist::song_list_detail(&self.http, list, page)
+        builtin_songlist::song_list_detail(&self.http, list, page, cache)
     }
     pub fn boards(&self, source: Source) -> anyhow::Result<Vec<Board>> {
         require_capability(source, "榜单", builtin_board::supports(source))?;
@@ -440,15 +527,26 @@ impl SourceHub {
         filename: Option<&str>,
     ) -> anyhow::Result<UserApiInfo> {
         let _selection = self.selection.lock();
-        let (info, prepared) = self.registry.import_with(raw, filename, |info| {
-            if info.is_js() {
-                self.js.prepare(info, raw).map(Some)
-            } else {
-                Ok(None)
-            }
-        })?;
+        let (info, prepared) = self
+            .registry
+            .import_with(raw, filename, |info| {
+                if info.is_js() {
+                    self.js.pending(true);
+                    self.js.prepare(info, raw).map(Some)
+                } else {
+                    Ok(None)
+                }
+            })
+            .inspect_err(|_| {
+                if self.js_status().loading {
+                    self.js.pending(false);
+                }
+            })?;
         if let Some(prepared) = prepared {
-            self.db.try_set_kv("api_source", &info.id)?;
+            self.db
+                .try_set_kv("api_source", &info.id)
+                .inspect_err(|_| self.js.pending(false))?;
+            self.health.reset();
             self.js.install(prepared);
         }
         Ok(info)
@@ -554,6 +652,67 @@ send(EVENT_NAMES.inited, { status: true, sources: { kw: { type: 'music', actions
             Arc::new(RuntimeSettings::new(Default::default())),
             UserApiRegistry::new(fixture.dir.join("apis.json"), fixture.dir.join("scripts")),
         )
+    }
+
+    #[test]
+    fn playback_guidance_tracks_real_events_and_only_counts_track_attempts() {
+        use PlaybackBlock::*;
+        let fixture = crate::test_support::TestDb::new();
+        let hub = fixture_hub(&fixture);
+        let music = MusicInfo {
+            source: Source::Kw,
+            ..Default::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _sub =
+            hub.subscribe_js_status(move |status| tx.send((status.loading, status.ready)).unwrap());
+        assert_eq!(hub.playback_hint(), Some(Missing));
+        assert_eq!(
+            hub.music_url(&music)
+                .unwrap_err()
+                .downcast::<PlaybackBlock>()
+                .unwrap(),
+            Missing
+        );
+        hub.set_endpoint("https://example.invalid").unwrap();
+        assert_eq!(hub.playback_hint(), Some(HttpOnly));
+        hub.startup_pending(true);
+        assert_eq!(hub.playback_hint(), Some(Loading));
+        assert_eq!(
+            hub.music_url(&music)
+                .unwrap_err()
+                .downcast::<PlaybackBlock>()
+                .unwrap(),
+            Loading
+        );
+        hub.init_user_api().unwrap();
+        assert_eq!(hub.playback_hint(), Some(HttpOnly));
+        assert!(hub.source_health().is_empty());
+        let api = hub
+            .import_user_api(WORKING_SCRIPT, Some("fixture.js"))
+            .unwrap();
+        assert_eq!(hub.playback_hint(), None);
+        let unsupported = MusicInfo {
+            source: Source::Kg,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            assert!(hub.music_url(&unsupported).is_err());
+        }
+        assert_eq!(hub.playback_hint(), Some(Cooldown));
+        assert!(hub.playback_cooldown_until().is_some());
+        assert!(hub.music_url(&music).is_ok());
+        hub.reset_source_cooldown();
+        assert!(hub.playback_cooldown_until().is_none());
+        assert_eq!(hub.playback_hint(), None);
+        hub.activate_user_api("").unwrap();
+        fs::remove_file(api.script_path.unwrap()).unwrap();
+        hub.db.try_set_kv("api_source", &api.id).unwrap();
+        assert!(hub.init_user_api().is_err());
+        assert_eq!(hub.playback_hint(), Some(Failed));
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.contains(&(false, true)));
+        assert!(events.ends_with(&[(true, false), (false, false)]));
     }
 
     #[test]

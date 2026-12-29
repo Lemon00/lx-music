@@ -178,19 +178,35 @@ impl Player {
     }
 
     pub fn refresh_local_paths(&self, changes: &[(String, String, String)]) {
+        use crate::core::db::folders::path_key;
+        // Only normalize paths for affected IDs, even in a large queue.
+        let mut paths = HashMap::<_, HashMap<_, _>>::new();
+        for (id, old, new) in changes {
+            paths
+                .entry(id.as_str())
+                .or_default()
+                .insert(path_key(old), new);
+        }
+        let lookup = |song: &MusicInfo| {
+            paths
+                .get(song.id.as_str())?
+                .get(&path_key(song.file_path.as_deref()?))
+                .copied()
+        };
         let update = |song: &mut MusicInfo| {
-            if let Some((_, _, new)) = changes.iter().find(|(id, old, _)| {
-                song.id == *id && song.file_path.as_deref() == Some(old.as_str())
-            }) {
+            if let Some(new) = lookup(song) {
                 song.file_path = Some(new.clone());
             }
         };
         let _control = self.control.lock();
-        let mut songs = self.queue.lock().to_vec();
-        for song in &mut songs {
-            update(song);
+        {
+            let mut queue = self.queue.lock();
+            if queue.iter().any(|song| lookup(song).is_some()) {
+                for song in Arc::make_mut(&mut queue.base) {
+                    update(song);
+                }
+            }
         }
-        *self.queue.lock() = songs.into();
         for song in self.later.lock().iter_mut() {
             update(song);
         }
@@ -362,6 +378,47 @@ fn moved_index(index: usize, from: usize, to: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_updates_equivalent_queue_paths_only_for_the_matching_song() {
+        let fixture = crate::test_support::TestDb::new();
+        let player = super::super::tests::player(&fixture);
+        let song = |id: &str, path: &str| MusicInfo {
+            id: id.into(),
+            file_path: Some(path.into()),
+            ..Default::default()
+        };
+        let alias = song("one", r"\\?\D:\.\Music\\Song.wav");
+        *player.current.lock() = Some(Arc::new(alias.clone()));
+        player.later.lock().push_back(alias.clone());
+        *player.queue.lock() = vec![
+            alias,
+            song("other", "D:/music/song.wav"),
+            song("one", "D:/backup/song.wav"),
+        ]
+        .into();
+        player.refresh_local_paths(&[(
+            "one".into(),
+            "D:/music/song.wav".into(),
+            "E:/Song.wav".into(),
+        )]);
+        let queue = player.queue_snapshot();
+        assert_eq!(queue.songs[0].file_path.as_deref(), Some("E:/Song.wav"));
+        assert_eq!(queue.later[0].file_path.as_deref(), Some("E:/Song.wav"));
+        assert_eq!(
+            player.current().unwrap().file_path.as_deref(),
+            Some("E:/Song.wav")
+        );
+        assert_eq!(
+            queue.songs[1].file_path.as_deref(),
+            Some("D:/music/song.wav")
+        );
+        assert_eq!(
+            queue.songs[2].file_path.as_deref(),
+            Some("D:/backup/song.wav")
+        );
+    }
+
     #[test]
     fn non_structural_events_keep_queue_keys_and_edits_share_payloads() {
         let fixture = crate::test_support::TestDb::new();

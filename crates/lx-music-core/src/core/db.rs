@@ -4,6 +4,7 @@ use crate::core::models::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 pub mod backup;
+pub mod folders;
 mod migrations;
 mod productivity;
 pub mod smart;
@@ -565,8 +566,8 @@ impl Db {
     ) -> anyhow::Result<MusicWriteReport> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let mut report = MusicWriteReport::default();
-        Self::write_musics(&tx, list_id, musics, to_top, Some(&mut report))?;
+        let mut paths = folders::ImportPaths::default();
+        let report = Self::write_musics(&tx, list_id, musics, to_top, Some(&mut paths))?;
         tx.commit()?;
         drop(conn);
         self.bump();
@@ -579,7 +580,7 @@ impl Db {
         musics: &[MusicInfo],
         to_top: bool,
     ) -> anyhow::Result<()> {
-        Self::write_musics(tx, list_id, musics, to_top, None)
+        Self::write_musics(tx, list_id, musics, to_top, None).map(drop)
     }
 
     fn validate_list_tracks(list_id: &str, tracks: &[MusicInfo]) -> anyhow::Result<()> {
@@ -602,13 +603,14 @@ impl Db {
         list_id: &str,
         musics: &[MusicInfo],
         to_top: bool,
-        mut report: Option<&mut MusicWriteReport>,
-    ) -> anyhow::Result<()> {
+        mut paths: Option<&mut folders::ImportPaths>,
+    ) -> anyhow::Result<MusicWriteReport> {
+        let mut report = MusicWriteReport::default();
         // Append continues from the tail; only prepend needs the head. With a
         // unique (list_id, music_info_id) index the REPLACE below is an upsert,
         // so re-importing a song moves it instead of duplicating it.
         if musics.is_empty() {
-            return Ok(());
+            return Ok(report);
         }
         anyhow::ensure!(
             tx.query_row(
@@ -632,10 +634,19 @@ impl Db {
             start.checked_add(1)
         }
         .ok_or_else(|| anyhow::anyhow!("歌单排序值超出范围"))?;
+        let mut upsert = tx.prepare_cached(
+                "INSERT OR REPLACE INTO my_list_music_info
+                 (id, list_id, name, singer, album, source, interval, duration_ms, pic_url, file_path, song_id, qualitys, meta)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,
+                    COALESCE(?13, (SELECT meta FROM my_list_music_info WHERE id=?1 AND list_id=?2)))",
+        )?;
+        let mut order = tx.prepare_cached(
+                "INSERT OR REPLACE INTO my_list_music_info_order (list_id, music_info_id, ord) VALUES (?1,?2,?3)",
+        )?;
         for (i, music) in musics.iter().enumerate() {
             anyhow::ensure!(!music.id.trim().is_empty(), "歌曲 ID 为空");
-            let resolved = if let Some(report) = report.as_deref_mut() {
-                Self::resolve_local_import(tx, list_id, music, &mut report.local)?
+            let resolved = if let Some(paths) = paths.as_deref_mut() {
+                Self::resolve_local_import(tx, list_id, music, &mut report.local, paths)?
             } else {
                 None
             };
@@ -644,38 +655,29 @@ impl Db {
             let ord = first_ord
                 .checked_add(i64::try_from(i)?)
                 .ok_or_else(|| anyhow::anyhow!("歌单排序值超出范围"))?;
-            tx.execute(
-                "INSERT OR REPLACE INTO my_list_music_info
-                 (id, list_id, name, singer, album, source, interval, duration_ms, pic_url, file_path, song_id, qualitys, meta)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,
-                    COALESCE(?13, (SELECT meta FROM my_list_music_info WHERE id=?1 AND list_id=?2)))",
-                params![
-                    stored_id,
-                    list_id,
-                    music.name,
-                    music.singer,
-                    music.album,
-                    music.source.id(),
-                    music.interval,
-                    duration_ms,
-                    music.pic_url,
-                    music.file_path,
-                    music.song_id,
-                    serde_json::to_string(&music.qualitys)?,
-                    music.meta.as_ref().map(|m| m.to_string()),
-                ],
-            )?;
+            upsert.execute(params![
+                stored_id,
+                list_id,
+                music.name,
+                music.singer,
+                music.album,
+                music.source.id(),
+                music.interval,
+                duration_ms,
+                music.pic_url,
+                music.file_path,
+                music.song_id,
+                serde_json::to_string(&music.qualitys)?,
+                music.meta.as_ref().map(|m| m.to_string()),
+            ])?;
             // A prepended batch must keep its input order: the first item gets
             // the smallest ordinal, not the largest.
-            tx.execute(
-                "INSERT OR REPLACE INTO my_list_music_info_order (list_id, music_info_id, ord) VALUES (?1,?2,?3)",
-                params![list_id, stored_id, ord],
-            )?;
-            if let (Some(report), Some(id)) = (report.as_deref_mut(), resolved) {
+            order.execute(params![list_id, stored_id, ord])?;
+            if let Some(id) = resolved {
                 report.resolved_ids.push((i, id));
             }
         }
-        Ok(())
+        Ok(report)
     }
 
     fn resolve_local_import(
@@ -683,6 +685,7 @@ impl Db {
         list_id: &str,
         music: &MusicInfo,
         stats: &mut super::models::LocalImportStats,
+        paths: &mut folders::ImportPaths,
     ) -> anyhow::Result<Option<String>> {
         let (Some(path), Some(fingerprint)) =
             (music.file_path.as_deref(), music.local_fingerprint())
@@ -692,30 +695,41 @@ impl Db {
         if music.id != MusicInfo::local_import_id(path, fingerprint) {
             return Ok(None);
         }
-        let mut query = tx.prepare_cached(
-            "SELECT id, list_id, json_extract(meta,'$.lxLocalFingerprint')
-             FROM my_list_music_info WHERE source='local' AND file_path=?1
-             ORDER BY (list_id=?2) DESC, id",
-        )?;
-        let mut rows = query.query(params![path, list_id])?;
+        let mut spellings = paths.spellings(tx, path)?;
+        let arguments;
+        let (predicate, value) = if spellings.is_empty() {
+            ("file_path=?1", path)
+        } else {
+            spellings.push(path.to_owned());
+            arguments = serde_json::to_string(&spellings)?;
+            (
+                "file_path IN (SELECT value FROM json_each(?1))",
+                arguments.as_str(),
+            )
+        };
+        let mut query = tx.prepare_cached(&format!(
+            "SELECT id, list_id=?2 AS in_target, {}
+             FROM my_list_music_info WHERE source='local' AND {predicate}
+             ORDER BY in_target DESC, id",
+            folders::LOCAL_FINGERPRINT
+        ))?;
+        let mut rows = query.query(params![value, list_id])?;
         let mut matched = None;
-        let mut existing = false;
         let mut replaced = Vec::new();
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let previous: Option<String> = row.get(2)?;
-            let in_target = row.get::<_, String>(1)? == list_id;
+            let in_target: bool = row.get(1)?;
             if previous.as_deref() == Some(fingerprint) {
-                existing |= in_target;
-                matched.get_or_insert(id);
+                matched.get_or_insert((id, in_target));
             } else if in_target {
                 replaced.push(id);
             }
         }
         drop(rows);
-        // Count inside the write transaction so repeated entries in this batch
-        // and concurrent imports see the same membership as the upsert.
-        if existing {
+        // Target matches sort first. Count once per input, using the same
+        // transaction as the write so earlier entries in this batch count too.
+        if matches!(matched, Some((_, true))) {
             stats.existing += 1;
         } else if !replaced.is_empty() {
             stats.replaced += 1;
@@ -723,14 +737,15 @@ impl Db {
             stats.added += 1;
         }
         Self::remove_musics_on(tx, list_id, &replaced)?;
-        if matched.is_some() {
-            return Ok(matched.filter(|id| *id != music.id));
+        if let Some((id, _)) = matched {
+            return Ok((id != music.id).then_some(id));
         }
-        if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM my_list_music_info WHERE id=?1 AND file_path<>?2)",
-            params![music.id, path],
-            |row| row.get::<_, bool>(0),
-        )? {
+        if tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM my_list_music_info WHERE id=?1 AND file_path<>?2)",
+            )?
+            .query_row(params![music.id, path], |row| row.get::<_, bool>(0))?
+        {
             return Ok(Some(format!("local_{}", uuid::Uuid::new_v4())));
         }
         Ok(None)
@@ -1345,13 +1360,26 @@ impl Db {
 
     /// Restrict work to a small FIFO batch. Quarantine malformed rows in the
     /// same transaction so they cannot permanently occupy the front of it.
-    pub(crate) fn waiting_downloads(&self, limit: usize) -> anyhow::Result<Vec<DownloadTask>> {
+    pub(crate) fn waiting_downloads(
+        &self,
+        limit: usize,
+        local_only: bool,
+    ) -> anyhow::Result<Vec<DownloadTask>> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let mut tasks = Vec::new();
         let mut invalid = Vec::new();
         {
-            let mut stmt = tx.prepare_cached(&format!("SELECT {DOWNLOAD_COLUMNS}, rowid FROM download_list WHERE status='Waiting' ORDER BY rowid LIMIT ?1"))?;
+            // Filter before LIMIT so a waiting online batch cannot starve local
+            // copies. The ordinary queue does not need to parse JSON in SQLite.
+            let filter = if local_only {
+                "AND CASE WHEN json_valid(music_json) THEN
+                    json_extract(music_json,'$.source')='local' OR json_type(music_json,'$.file_path')='text'
+                 ELSE 1 END"
+            } else {
+                ""
+            };
+            let mut stmt = tx.prepare_cached(&format!("SELECT {DOWNLOAD_COLUMNS}, rowid FROM download_list WHERE status='Waiting' {filter} ORDER BY rowid LIMIT ?1"))?;
             let mut rows = stmt.query([limit])?;
             while let Some(row) = rows.next()? {
                 match Self::map_download(row) {
@@ -1489,6 +1517,13 @@ impl Db {
         self.mutate_downloads(
             "UPDATE download_list SET status = 'Waiting', status_text = '等待下载' WHERE status = 'Run'",
             [],
+        )
+    }
+
+    pub(crate) fn defer_download_for_source(&self, id: &str) -> anyhow::Result<()> {
+        self.mutate_downloads(
+            "UPDATE download_list SET status='Waiting', status_text='等待下载' WHERE id=?1 AND status='Run'",
+            [id],
         )
     }
 
@@ -2005,7 +2040,7 @@ mod tests {
         assert!(db.read_download_status("missing").is_err());
         assert!(db.try_downloads().is_err());
         assert!(db.download_list().is_err());
-        assert!(db.waiting_downloads(5).is_err());
+        assert!(db.waiting_downloads(5, false).is_err());
     }
 
     #[test]

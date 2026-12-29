@@ -1310,8 +1310,8 @@ fn local_import_target(state: &AppState) -> String {
 pub fn local_audio_filter() -> gtk::FileFilter {
     let filter = gtk::FileFilter::new();
     filter.set_name(Some("音频文件"));
-    for suffix in crate::player::LOCAL_AUDIO_EXTENSIONS {
-        filter.add_suffix(suffix);
+    for extension in crate::player::LOCAL_AUDIO_EXTENSIONS {
+        filter.add_suffix(extension);
     }
     filter
 }
@@ -1320,16 +1320,15 @@ fn pick_local_files(window: &ApplicationWindow, state: Arc<AppState>) {
     let target = local_import_target(&state);
     let dialog = FileDialog::new();
     dialog.set_title("导入本地音乐");
-    let filter = local_audio_filter();
     let filters = gio::ListStore::new::<gtk::FileFilter>();
-    filters.append(&filter);
+    filters.append(&local_audio_filter());
     dialog.set_filters(Some(&filters));
     dialog.open_multiple(
         Some(window),
         None::<&gio::Cancellable>,
         move |res| match res {
             Ok(files) => {
-                let selected_count = files.n_items() as usize;
+                let selected = files.n_items() as usize;
                 let paths: Vec<_> = (0..files.n_items())
                     .filter_map(|i| {
                         files
@@ -1340,7 +1339,7 @@ fn pick_local_files(window: &ApplicationWindow, state: Arc<AppState>) {
                     .collect();
                 let _ = crate::ui::spawn_action(state.clone(), false, move || {
                     let mut musics = Vec::new();
-                    let mut failed = selected_count - paths.len();
+                    let mut failed = selected - paths.len();
                     for path in paths {
                         match import_local_file(&path) {
                             Ok(m) => musics.push(m),
@@ -1409,10 +1408,10 @@ pub(crate) fn import_user_api_async(
                     state.toast(format!("已导入并启用 JS 源 {}", info.name));
                 }
                 Ok(info) => match state.set_custom_source(&info.endpoint) {
-                    Ok(v) => state.toast(format!("已导入源 {} → {v}", info.name)),
-                    Err(e) => state.toast(format!("导入后启用失败: {e}")),
+                    Ok(_) => state.toast("已导入 HTTP 音源"),
+                    Err(_) => state.toast("导入后启用失败，请检查配置"),
                 },
-                Err(e) => state.toast(format!("导入失败: {e}")),
+                Err(_) => state.toast("音源导入失败，请检查脚本或配置"),
             }
             state.bump_source_epoch();
             state.bump_settings_ui();
@@ -1432,7 +1431,7 @@ pub(crate) fn activate_user_api_async(state: &Arc<AppState>, id: String) {
         .spawn(move || {
             match state.sources.activate_user_api(&id) {
                 Ok(()) => state.toast("自定义源脚本已就绪"),
-                Err(e) => state.toast(format!("启动失败: {e}")),
+                Err(_) => state.toast("音源启动失败，请检查脚本和网络设置"),
             }
             state.bump_source_epoch();
             state.bump_settings_ui();

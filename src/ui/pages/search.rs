@@ -154,6 +154,9 @@ pub(in crate::ui) fn build_search_page(state: &Arc<AppState>) -> GtkBox {
     filters.append(&segmented);
     page.append(&head);
     page.append(&filters);
+    let hint = GtkBox::new(Orientation::Horizontal, 0);
+    hint.append(&super::playback_hint(state));
+    page.append(&hint);
 
     let (list_view, store, songs, list_id) = virtual_music_view(state);
     *list_id.borrow_mut() = LIST_DEFAULT.into();
@@ -209,6 +212,7 @@ pub(in crate::ui) fn build_search_page(state: &Arc<AppState>) -> GtkBox {
     pager.set_visible(false);
     let pager_c = pager.clone();
     let refresh: Rc<dyn Fn()> = Rc::new(move || {
+        hint.set_visible(*state_r.navigation.search_source.lock() != "local");
         let keyword = state_r.navigation.search_text.lock().clone();
         let noun = if *state_r.navigation.search_type.lock() == "songlist" {
             "歌单"

@@ -23,6 +23,7 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     page_title.set_hexpand(true);
     heading.append(&page_title);
     page.append(&heading);
+    page.append(&super::playback_hint(state));
     let source_bar = GtkBox::new(Orientation::Horizontal, 0);
     source_bar.add_css_class("lx-segmented");
     source_bar.add_css_class("lx-source-selector");
@@ -499,9 +500,6 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     let weak_flow = flow.downgrade();
     scroll.vadjustment().connect_page_size_notify(move |adj| {
         featured.adapt_to_height(adj.page_size());
-    });
-    // Recalculate after layout, including a newly loaded grid or a font change.
-    scroll.vadjustment().connect_changed(move |adj| {
         if let Some(flow) = weak_flow.upgrade() {
             size_songlist_covers(&flow, adj.page_size());
         }
@@ -528,12 +526,20 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
         FetchResult<crate::core::models::MusicPage>,
     )> = Arc::new(SyncMutex::new(None));
     let detail_pending_back = detail_pending.clone();
+    let cache = Rc::new(RefCell::new(Arc::new(
+        crate::source::detail::DetailCache::default(),
+    )));
+    let loaded = Rc::new(RefCell::new(crate::source::detail::LoadedPages::default()));
+    let cache_back = cache.clone();
+    let loaded_back = loaded.clone();
 
     back.connect_clicked(move |_| {
         // Cancel in-flight detail load and drop stale tracks so the next open is clean.
         let _ = detail_gen_back.fetch_add(1, Ordering::Relaxed);
         let _ = detail_pending_back.lock().take();
         *last_detail_back.borrow_mut() = None;
+        *cache_back.borrow_mut() = Default::default();
+        *loaded_back.borrow_mut() = Default::default();
         set_virtual_music_list(
             &state_back,
             &detail_store_back,
@@ -562,6 +568,22 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     );
     detail_play.set_label("播放当前页");
     detail_header.append(&detail_play);
+    let more = Button::with_label("继续加载");
+    more.add_css_class("lx-pill-white");
+    more.set_tooltip_text(Some("保留当前页，最多追加至 5 页 / 500 首，不预取音频"));
+    let play_loaded = Button::with_label("播放已加载");
+    play_loaded.add_css_class("lx-pill-white");
+    detail_header.append(&play_loaded);
+    {
+        let loaded = loaded.clone();
+        let state = state.clone();
+        play_loaded.connect_clicked(move |_| {
+            let songs = loaded.borrow().songs();
+            if !songs.is_empty() {
+                state.play_from_list("online_loaded", songs, 0);
+            }
+        });
+    }
     let detail_pager = GtkBox::new(Orientation::Horizontal, 8);
     detail_pager.set_halign(Align::Center);
     let previous = Button::with_label("上一页");
@@ -597,6 +619,46 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
     detail_pager.append(&page_label);
     detail_pager.append(&next_page);
     detail_pager.append(&retry);
+    detail_pager.append(&more);
+    let extra: crate::ui::FetchSlot<(u32, FetchResult<crate::core::models::MusicPage>)> =
+        Arc::new(SyncMutex::new(None));
+    {
+        let loaded = loaded.clone();
+        let state = state.clone();
+        let generation = detail_gen.clone();
+        let slot = extra.clone();
+        let cache = cache.clone();
+        let label = detail_status.clone();
+        more.connect_clicked(move |button| {
+            let Some(page) = loaded.borrow().next() else {
+                return;
+            };
+            let Some(list) = state.navigation.selected_songlist.lock().clone() else {
+                return;
+            };
+            button.set_sensitive(false);
+            label.set_text(&format!("正在追加第 {page} 页…"));
+            let sources = state.sources.clone();
+            let cache = cache.borrow().clone();
+            let id = generation.fetch_add(1, Ordering::Relaxed) + 1;
+            spawn_fetch(
+                "lx-songlist-append",
+                &generation,
+                id,
+                &slot,
+                UiWake::Data,
+                (page, Err("后台任务繁忙".into())),
+                move || {
+                    (
+                        page,
+                        sources
+                            .detail_page(&list, page, &cache)
+                            .map_err(|_| "追加失败，请重试".to_string()),
+                    )
+                },
+            );
+        });
+    }
 
     let detail_scroll = ScrolledWindow::builder()
         .vexpand(true)
@@ -682,6 +744,36 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
         if last_detail_c.borrow().as_ref() != Some(&current) {
             detail_gen.fetch_add(1, Ordering::Relaxed);
             detail_pending.lock().take();
+            extra.lock().take();
+            if !last_detail_c
+                .borrow()
+                .as_ref()
+                .is_some_and(|last| last.0 == current.0 && last.1 == current.1)
+            {
+                *cache.borrow_mut() = Default::default();
+            }
+        }
+        let sync_loaded = |pages: &crate::source::detail::LoadedPages| {
+            let count = pages.count();
+            more.set_sensitive(pages.next().is_some());
+            play_loaded.set_sensitive(count > 0);
+            play_loaded.set_label(&format!("播放已加载 ({count})"));
+        };
+        if let Some((number, result)) = take_if_current(&extra, &detail_gen) {
+            let mut pages = loaded.borrow_mut();
+            let result = result.and_then(|songs| {
+                pages.append(number, songs).map_err(|e| {
+                    // A cached duplicate/empty page cannot succeed on retry.
+                    *cache.borrow_mut() = Default::default();
+                    e.to_string()
+                })
+            });
+            match result {
+                Ok(()) => detail_status_c
+                    .set_text(&format!("已加载 {} 首 · 表格仍显示当前页", pages.count())),
+                Err(error) => detail_status_c.set_text(&error),
+            }
+            sync_loaded(&pages);
         }
         if let Some((_name, author, songs)) = take_if_current(&detail_pending, &detail_gen) {
             let songs = match songs {
@@ -699,7 +791,11 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
             next_page.set_sensitive(songs.has_more && current.2 < 100_000);
             retry.set_sensitive(true);
             page_label.set_text(&format!("第 {} 页 · 每页最多 100 首", current.2));
+            let has_more = songs.has_more;
             let songs: Arc<[MusicInfo]> = Arc::from(songs.songs);
+            *loaded.borrow_mut() =
+                crate::source::detail::LoadedPages::start(current.2, songs.clone(), has_more);
+            sync_loaded(&loaded.borrow());
             detail_play.set_sensitive(!songs.is_empty());
             if songs.is_empty() {
                 detail_state.show("本页没有可显示的歌曲", "试试上一页，或返回选择其他歌单。");
@@ -725,6 +821,9 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
         }
         let requested_page = current.2;
         *last_detail_c.borrow_mut() = Some(current);
+        *loaded.borrow_mut() = Default::default();
+        more.set_sensitive(false);
+        play_loaded.set_sensitive(false);
         previous.set_sensitive(false);
         next_page.set_sensitive(false);
         retry.set_sensitive(false);
@@ -749,6 +848,7 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
             detail_status_c.set_text(&format!("{} · 加载中…", list.source.short()));
             let my_gen = detail_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let state_w = state_d.clone();
+            let cache = cache.borrow().clone();
             spawn_fetch(
                 "lx-songlist-detail",
                 &detail_gen,
@@ -763,7 +863,7 @@ pub(in crate::ui) fn build_songlist_page(state: &Arc<AppState>) -> GtkBox {
                 move || {
                     let songs = state_w
                         .sources
-                        .song_list_detail_page(&list, requested_page)
+                        .detail_page(&list, requested_page, &cache)
                         .map_err(|error| error.to_string());
                     (list.name, list.author, songs)
                 },

@@ -5,6 +5,7 @@ use crate::application::{
     relink::Cancellation,
 };
 use crate::core::db::HistoryOrder;
+use commands::folders;
 
 thread_local! { static PANEL: RefCell<Option<Rc<ToolPanel>>> = const { RefCell::new(None) }; }
 static NEXT_PANEL: AtomicU64 = AtomicU64::new(1);
@@ -105,6 +106,7 @@ pub(in crate::ui) fn show(parent: &ApplicationWindow, state: &Arc<AppState>, req
         ),
         ("音源状态", ToolRequest::Health),
         ("失效文件", ToolRequest::Files(None)),
+        ("更新文件夹", folders::view(folders::Request::Manage)),
     ];
     let tabs: Vec<_> = requests
         .iter()
@@ -125,7 +127,13 @@ pub(in crate::ui) fn show(parent: &ApplicationWindow, state: &Arc<AppState>, req
         .placeholder_text("输入新目录，按 Enter 查找文件")
         .max_length(4096)
         .build();
+    folder.add_css_class("lx-folder-input");
     folder.set_icon_from_icon_name(gtk::EntryIconPosition::Primary, Some("folder-symbolic"));
+    folder.set_icon_from_icon_name(
+        gtk::EntryIconPosition::Secondary,
+        Some("document-open-symbolic"),
+    );
+    folder.set_icon_tooltip_text(gtk::EntryIconPosition::Secondary, Some("选择目录"));
     root.append(&nav_scroll);
     root.append(&folder);
     let title = Label::new(None);
@@ -259,10 +267,37 @@ pub(in crate::ui) fn show(parent: &ApplicationWindow, state: &Arc<AppState>, req
     panel.folder.connect_activate(move |entry| {
         if let Some(panel) = weak.upgrade() {
             let text = entry.text();
-            panel.load(ToolRequest::Files(
-                (!text.trim().is_empty()).then(|| std::path::PathBuf::from(text.trim())),
-            ));
+            if !text.trim().is_empty() {
+                let next = folders::with_path(&panel.request.borrow(), text.trim().into());
+                panel.load(next);
+            }
         }
+    });
+    let weak = Rc::downgrade(&panel);
+    panel.folder.connect_icon_release(move |_, position| {
+        if position != gtk::EntryIconPosition::Secondary {
+            return;
+        }
+        let Some(panel) = weak.upgrade() else {
+            return;
+        };
+        let weak = Rc::downgrade(&panel);
+        let generation = panel.generation.get();
+        gtk::FileDialog::new().select_folder(
+            Some(&panel.window),
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let (Some(panel), Ok(file)) = (weak.upgrade(), result) {
+                    if panel.generation.get() != generation {
+                        return;
+                    }
+                    if let Some(path) = file.path() {
+                        let next = folders::with_path(&panel.request.borrow(), path);
+                        panel.load(next);
+                    }
+                }
+            },
+        );
     });
     let weak = Rc::downgrade(&panel);
     panel.list.connect_row_selected(move |_, _| {
@@ -403,7 +438,8 @@ impl ToolPanel {
             ToolRequest::History(HistoryOrder::Recent, _) => (1, ""),
             ToolRequest::History(HistoryOrder::MostPlayed, _) => (2, ""),
             ToolRequest::Health | ToolRequest::Candidates(..) => (3, ""),
-            ToolRequest::Files(_) => (4, ""),
+            ToolRequest::QuickFiles | ToolRequest::Files(_) => (4, ""),
+            ToolRequest::Folders(_) => (5, ""),
             ToolRequest::Feature(_) => (0, ""),
         };
         self.syncing_search.set(true);
@@ -418,8 +454,10 @@ impl ToolPanel {
                 tab.remove_css_class("active");
             }
         }
-        self.folder
-            .set_visible(matches!(request, ToolRequest::Files(_)));
+        let prompt = folders::input_prompt(&request);
+        self.folder.set_text("");
+        self.folder.set_placeholder_text(prompt);
+        self.folder.set_visible(prompt.is_some());
         *self.result.borrow_mut() = ToolPage::default();
         self.render();
         self.title.set_text("正在加载…");
@@ -641,6 +679,9 @@ impl ToolPanel {
 
 fn presentation(command: Option<&Command>) -> (&'static str, &'static str, &'static str) {
     match command {
+        Some(Command::Folder(_) | Command::View(ToolRequest::Folders(_))) => {
+            ("folder-symbolic", "更新或迁移本地文件夹", "曲库")
+        }
         Some(Command::Feature(_)) => ("preferences-system-symbolic", "执行当前工具操作", "工具"),
         Some(Command::Toggle) => (
             "media-playback-start-symbolic",
@@ -693,6 +734,11 @@ fn presentation(command: Option<&Command>) -> (&'static str, &'static str, &'sta
             "view-sort-descending-symbolic",
             "查看常听歌曲和累计收听时间",
             "统计",
+        ),
+        Some(Command::View(ToolRequest::QuickFiles)) => (
+            "folder-symbolic",
+            "仅检查文件是否存在，不读取音频内容",
+            "曲库",
         ),
         Some(Command::View(ToolRequest::Files(_))) => {
             ("folder-symbolic", "检查本地文件并预览新的位置", "曲库")

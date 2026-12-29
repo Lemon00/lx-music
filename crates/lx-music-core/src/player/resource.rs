@@ -11,7 +11,36 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Debug, thiserror::Error)]
+pub enum PlaybackFailure {
+    #[error(transparent)]
+    Blocked(#[from] crate::source::PlaybackBlock),
+    #[error("本地文件内容已变化，请重新定位")]
+    RelinkRequired,
+    #[error("{0}")]
+    Track(String),
+}
+impl From<String> for PlaybackFailure {
+    fn from(value: String) -> Self {
+        Self::Track(value)
+    }
+}
+impl From<&str> for PlaybackFailure {
+    fn from(value: &str) -> Self {
+        Self::Track(value.to_owned())
+    }
+}
+
 pub trait MediaResources: Send + Sync {
+    fn resolve(
+        &self,
+        music: &MusicInfo,
+        quality: Quality,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<String, PlaybackFailure> {
+        self.playable(music, quality, cancelled)
+            .map_err(PlaybackFailure::Track)
+    }
     fn playable(
         &self,
         music: &MusicInfo,
@@ -32,6 +61,15 @@ impl MediaResources for SourceResources {
         quality: Quality,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<String, String> {
+        self.resolve(music, quality, cancelled)
+            .map_err(|error| error.to_string())
+    }
+    fn resolve(
+        &self,
+        music: &MusicInfo,
+        quality: Quality,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<String, PlaybackFailure> {
         resolve_playable(&self.db, &self.sources, quality, music, cancelled)
     }
     fn lyric(&self, music: &MusicInfo) -> anyhow::Result<LyricInfo> {
@@ -45,7 +83,7 @@ pub(super) fn resolve_playable(
     quality: Quality,
     music: &MusicInfo,
     cancelled: &dyn Fn() -> bool,
-) -> std::result::Result<String, String> {
+) -> Result<String, PlaybackFailure> {
     use sha2::{Digest, Sha256};
     if cancelled() {
         return Err("播放已取消".into());
@@ -53,15 +91,21 @@ pub(super) fn resolve_playable(
     // Downloaded tracks retain their platform identity for lyrics/metadata.
     // An explicit file path is the playback resource, regardless of that identity.
     if music.file_path.is_some() || music.source == MusicSource::Local {
-        return music
+        let path = music
             .file_path
-            .clone()
+            .as_deref()
             .filter(|path| Path::new(path).is_file())
-            .ok_or_else(|| "本地文件不存在".into());
+            .ok_or("本地文件不存在，请重新定位")?;
+        if !super::local::recording_matches(db, music, path)
+            .map_err(|_| PlaybackFailure::from("无法校验本地文件，请重新定位"))?
+        {
+            return Err(PlaybackFailure::RelinkRequired);
+        }
+        return Ok(path.to_owned());
     }
     let namespace = sources
         .playback_cache_namespace()
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| crate::source::PlaybackBlock::Failed)?;
     let cache_key = format!(
         "v2:{}",
         hex::encode(Sha256::digest(
@@ -77,14 +121,17 @@ pub(super) fn resolve_playable(
                 .map_err(|error| error.to_string())?,
         }
     }
-    let url = sources
-        .music_url_quality(music, quality)
-        .map_err(|error| error.to_string())?;
+    let url = sources.music_url_quality(music, quality).map_err(|error| {
+        match error.downcast::<crate::source::PlaybackBlock>() {
+            Ok(block) => PlaybackFailure::Blocked(block),
+            Err(_) => PlaybackFailure::from("此曲播放地址解析失败，可尝试换源"),
+        }
+    })?;
     if cancelled()
         || namespace
             != sources
                 .playback_cache_namespace()
-                .map_err(|error| error.to_string())?
+                .map_err(|_| crate::source::PlaybackBlock::Failed)?
     {
         return Err("播放或音源已变更".into());
     }
@@ -94,7 +141,8 @@ pub(super) fn resolve_playable(
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("源返回的地址无效".into());
     }
-    let path = cache_remote(sources.http(), &cache_key, &url, cancelled)?;
+    let path = cache_remote(sources.http(), &cache_key, &url, cancelled)
+        .map_err(|_| "获取音频失败，请检查网络或换源")?;
     if let Err(error) = db.save_url(&cache_key, &url) {
         eprintln!("保存播放地址缓存失败: {error}");
     }
@@ -337,6 +385,171 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn replacement_blocks_old_favorites_and_queue_until_verified_relink() {
+        use crate::{
+            application::relink,
+            core::models::{LIST_DEFAULT, LIST_LOCAL, LIST_LOVE},
+            player::{Player, PlayerEvent},
+        };
+        let fixture = TestDb::new();
+        let db = fixture.db();
+        let settings = Arc::new(RuntimeSettings::new(Settings::default()));
+        settings.update(|s| s.auto_skip_on_error = true);
+        let sources = Arc::new(SourceHub::with_registry(
+            db.clone(),
+            settings.clone(),
+            crate::source::registry::UserApiRegistry::new(
+                fixture.dir.join("apis.json"),
+                fixture.dir.join("scripts"),
+            ),
+        ));
+        let resolve =
+            |song: &MusicInfo| resolve_playable(&db, &sources, Quality::Flac, song, &|| false);
+        let root = fixture.dir.join("album");
+        let relocated = fixture.dir.join("copy");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&relocated).unwrap();
+        let path = root.join("track.wav");
+        let copy = relocated.join("track.wav");
+        std::fs::write(&path, wav()).unwrap();
+        std::fs::copy(&path, &copy).unwrap();
+        let cancel = relink::Cancellation::default();
+        let scan = || db.scan_folder(&root, true, &cancel).unwrap();
+        scan().apply(&db, &cancel).unwrap();
+        let queued = db.list_musics(LIST_LOCAL).unwrap();
+        let a = &queued[0];
+        db.toggle_favorite(a, false).unwrap();
+        db.add_musics(LIST_DEFAULT, std::slice::from_ref(a), false)
+            .unwrap();
+        db.set_lyric_offset(&a.id, 550).unwrap();
+        db.save_lyric(
+            &a.id,
+            &LyricInfo {
+                lyric: "original".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut replacement = wav();
+        replacement[46] = 5;
+        std::fs::write(&path, &replacement).unwrap();
+        let draft = scan();
+        draft.select(a.file_path.as_deref().unwrap(), true).unwrap();
+        assert_eq!(draft.apply(&db, &cancel).unwrap(), 1);
+        let b = db.list_musics(LIST_LOCAL).unwrap().remove(0);
+        assert_ne!(a.id, b.id);
+        assert_eq!(db.lyric_offset(&b.id).unwrap(), 0);
+        assert!(db.get_lyric(&b.id).is_none());
+        assert!(resolve(&b).is_ok());
+        let favorite = db.list_musics(LIST_LOVE).unwrap().remove(0);
+        for old in [a, &favorite] {
+            assert!(resolve(old).unwrap_err().to_string().contains("重新定位"));
+        }
+        let mut legacy = a.clone();
+        legacy.meta = None;
+        assert!(matches!(
+            resolve(&legacy),
+            Err(PlaybackFailure::RelinkRequired)
+        ));
+        let mut alias = legacy.clone();
+        alias.id = "old-backup".into();
+        alias.file_path = Some(format!("{}/./track.wav", root.display()));
+        db.add_musics(LIST_LOVE, std::slice::from_ref(&alias), false)
+            .unwrap();
+        let backup = db.export_data_backup().unwrap();
+        db.restore_data_backup_with(&backup, || Ok(())).unwrap();
+        let restored = db
+            .list_musics(LIST_LOVE)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == alias.id)
+            .unwrap();
+        assert!(matches!(
+            resolve(&restored),
+            Err(PlaybackFailure::RelinkRequired)
+        ));
+        assert!(relink::preview(&db, None, &cancel)
+            .unwrap()
+            .entries
+            .iter()
+            .any(|r| r.music.id == alias.id));
+        db.toggle_favorite(&restored, false).unwrap();
+        alias.file_path = Some(format!("{}/../album//track.wav", root.display()));
+        assert!(matches!(
+            resolve(&alias),
+            Err(PlaybackFailure::RelinkRequired)
+        ));
+        #[cfg(unix)]
+        {
+            let link = fixture.dir.join("redirect.wav");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            alias.file_path = Some(link.to_string_lossy().into_owned());
+            assert!(matches!(
+                resolve(&alias),
+                Err(PlaybackFailure::RelinkRequired)
+            ));
+        }
+        // An unclaimed legacy file must still work without a fingerprint.
+        alias.file_path = Some(copy.to_string_lossy().into_owned());
+        assert!(resolve(&alias).is_ok());
+        let player = Player::unstarted(
+            db.clone(),
+            Arc::new(SourceResources {
+                db: db.clone(),
+                sources: sources.clone(),
+            }),
+            settings,
+        );
+        let events = player.subscribe();
+        player.play_list(LIST_LOCAL, vec![a.clone(), b.clone()].into(), 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match events.recv_deadline(deadline).unwrap() {
+                PlayerEvent::RelinkRequired => break,
+                PlayerEvent::Play | PlayerEvent::LoadFailed => panic!("{}", player.status()),
+                _ => {}
+            }
+        }
+        player.advance_playback(None);
+        assert_eq!(player.index(), 0);
+        assert!(player.status().contains("重新定位"));
+        let report = relink::preview(&db, Some(&relocated), &cancel).unwrap();
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].music.id, a.id);
+        let selection = [(report.entries[0].clone(), copy.clone())];
+        std::fs::write(&path, wav()).unwrap();
+        assert!(relink::apply(&db, &selection, &cancel).is_err());
+        std::fs::write(&path, &replacement).unwrap();
+        let owner = crate::player::import_local_file(&copy).unwrap();
+        db.toggle_favorite(&owner, false).unwrap();
+        assert!(relink::apply(&db, &selection, &cancel).is_err());
+        db.toggle_favorite(&owner, false).unwrap();
+        let changes = relink::apply(&db, &selection, &cancel).unwrap();
+        player.refresh_local_paths(&changes);
+        assert_eq!(resolve(&player.queue()[0]).unwrap(), changes[0].2);
+        assert_eq!(
+            resolve(&player.queue()[1]).unwrap(),
+            b.file_path.as_deref().unwrap()
+        );
+        player.shutdown();
+        for list in [LIST_LOVE, LIST_DEFAULT] {
+            let fixed = db.list_musics(list).unwrap().remove(0);
+            assert_eq!(fixed.id, a.id);
+            assert_eq!(
+                Path::new(&resolve(&fixed).unwrap()),
+                copy.canonicalize().unwrap()
+            );
+        }
+        assert_eq!(db.get_lyric(&a.id).unwrap().lyric, "original");
+        assert_eq!(db.lyric_offset(&a.id).unwrap(), 550);
+        assert!(resolve(&b).is_ok());
+        assert!(relink::preview(&db, None, &cancel)
+            .unwrap()
+            .entries
+            .is_empty());
+    }
+
+    #[test]
     fn cross_module_downloaded_platform_track_uses_its_file_without_a_script() {
         let fixture = TestDb::new();
         let path = fixture.dir.join("download.wav");
@@ -362,7 +575,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         let error = resolve_playable(&fixture.db(), &sources, Quality::Flac, &music, &|| false)
             .unwrap_err();
-        assert!(error.contains("本地文件"), "{error}");
+        assert!(error.to_string().contains("本地文件"), "{error}");
     }
 
     fn wav() -> Vec<u8> {
@@ -531,5 +744,133 @@ mod tests {
         assert!(active.exists());
         assert!(!stale.exists());
         assert!(partial.exists());
+    }
+}
+
+#[cfg(test)]
+mod restored_paths {
+    use super::*;
+    use crate::{
+        application::relink::{self, Cancellation},
+        core::{
+            models::{LIST_LOCAL, LIST_LOVE},
+            runtime_settings::RuntimeSettings,
+            settings::Settings,
+        },
+        source::registry::UserApiRegistry,
+        test_support::{wav, TestDb},
+    };
+
+    fn restored_owner(dir_name: &str, dot: bool) -> TestDb {
+        let f = TestDb::new();
+        let db = f.db();
+        let dir = f.dir.join(dir_name);
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("track.wav");
+        std::fs::write(&file, wav()).unwrap();
+        let mut legacy = crate::player::local::import_local_file(&file).unwrap();
+        legacy.meta = None;
+        let mut changed = wav();
+        changed[46] = 5;
+        std::fs::write(&file, changed).unwrap();
+        let mut owner = crate::player::local::import_local_file(&file).unwrap();
+        assert_ne!(owner.id, legacy.id);
+        if dot {
+            owner.file_path = Some(dir.join(".").join("track.wav").to_str().unwrap().to_owned());
+        }
+        db.add_musics(LIST_LOCAL, &[owner], false).unwrap();
+        db.add_musics(LIST_LOVE, &[legacy], false).unwrap();
+        let backup = db.export_data_backup().unwrap();
+        db.restore_data_backup_with(&backup, || Ok(())).unwrap();
+        f
+    }
+
+    fn check_legacy_blocked(f: &TestDb, owner_list: &str) {
+        let db = f.db();
+        let sources = SourceHub::with_registry(
+            db.clone(),
+            Arc::new(RuntimeSettings::new(Settings::default())),
+            UserApiRegistry::new(f.dir.join("apis.json"), f.dir.join("scripts")),
+        );
+        let resolve =
+            |song: &MusicInfo| resolve_playable(&db, &sources, Quality::Flac, song, &|| false);
+        let owner = db.list_musics(owner_list).unwrap().remove(0);
+        let legacy = db.list_musics(LIST_LOVE).unwrap().remove(0);
+        assert!(resolve(&owner).is_ok());
+        assert!(
+            matches!(resolve(&legacy), Err(PlaybackFailure::RelinkRequired)),
+            "旧收藏不应接受另一首录音的路径"
+        );
+        let report = relink::preview(&db, None, &Cancellation::default()).unwrap();
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].music.id, legacy.id);
+        db.remove_musics(owner_list, &[owner.id]).unwrap();
+        assert!(resolve(&legacy).is_ok(), "未占用的旧文件应可播放");
+    }
+
+    #[test]
+    fn canonical_favorite_cannot_play_another_owner_with_dot_path() {
+        check_legacy_blocked(&restored_owner("album", true), LIST_LOCAL);
+    }
+
+    #[test]
+    fn legacy_favorite_cannot_play_a_replacement_owned_only_by_a_custom_playlist() {
+        for dot in [false, true] {
+            let fixture = restored_owner("album", dot);
+            let db = fixture.db();
+            let tracks = db.list_musics(LIST_LOCAL).unwrap();
+            let (list, _, _) = db.create_playlist_snapshot("custom", &tracks).unwrap();
+            db.remove_musics(LIST_LOCAL, &[tracks[0].id.clone()])
+                .unwrap();
+            check_legacy_blocked(&fixture, &list);
+        }
+    }
+
+    #[test]
+    fn restored_alias_legacy_favorite_checks_the_same_recordings_known_fingerprint() {
+        let fixture = TestDb::new();
+        let db = fixture.db();
+        let file = fixture.dir.join("track.wav");
+        let mut audio = wav();
+        std::fs::write(&file, &audio).unwrap();
+        let original = crate::player::import_local_file(&file).unwrap();
+        let mut legacy = original.clone();
+        legacy.meta = None;
+        legacy.file_path = Some(format!("{}/./track.wav", fixture.dir.display()));
+        db.add_musics(LIST_LOCAL, &[original], false).unwrap();
+        db.toggle_favorite(&legacy, false).unwrap();
+        let sources = SourceHub::with_registry(
+            db.clone(),
+            Arc::new(RuntimeSettings::new(Settings::default())),
+            UserApiRegistry::new(fixture.dir.join("apis.json"), fixture.dir.join("scripts")),
+        );
+        let resolve = || resolve_playable(&db, &sources, Quality::Flac, &legacy, &|| false);
+        assert!(resolve().is_ok());
+        audio[46] ^= 1;
+        std::fs::write(&file, audio).unwrap();
+        assert!(matches!(resolve(), Err(PlaybackFailure::RelinkRequired)));
+    }
+
+    #[test]
+    fn updating_a_restored_dot_path_must_not_duplicate_the_recording() {
+        let f = restored_owner("album", true);
+        let db = f.db();
+        let cancel = Cancellation::default();
+        let scan = db.scan_folder(&f.dir.join("album"), true, &cancel).unwrap();
+        let applied = scan.apply(&db, &cancel).unwrap();
+        assert_eq!(
+            (
+                scan.counts.added,
+                applied,
+                db.list_musics(LIST_LOCAL).unwrap().len()
+            ),
+            (0, 0, 1)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonical_favorite_cannot_play_another_owner_with_uppercase_accent() {
+        check_legacy_blocked(&restored_owner("ÉTÉ", false), LIST_LOCAL);
     }
 }

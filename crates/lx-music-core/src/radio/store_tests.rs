@@ -514,3 +514,118 @@ fn bundled_updates_refresh_addresses_preserve_manual_groups_and_snapshot_removed
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn catalog_io_scales_by_block_and_sync_keeps_classifications_not_old_urls() {
+    use super::super::binary::CATALOG_READS;
+    let (store, dir) = temp_db();
+    let mut stations: Vec<_> = (0..130u128)
+        .map(|n| {
+            let mut station = catalog_station(&uuid::Uuid::from_u128(n).to_string(), "test");
+            station.is_domestic = n % 2 == 0;
+            station
+        })
+        .collect();
+    store.replace_synced(&stations, 1).unwrap();
+    store
+        .set_catalog_entries(
+            &stations[64].uuid,
+            &[catalog_entry(RadioCategory::Recommended, "", 5)],
+        )
+        .unwrap();
+    drop(store);
+    let store = RadioStore::open_impl(&dir.join("radio.db"), false).unwrap();
+    let reads = || CATALOG_READS.replace(0);
+    reads();
+    assert_eq!(store.counts().unwrap(), (65, 65, 0));
+    let counts = reads();
+    {
+        let state = store.state.lock();
+        for (i, expected) in stations.iter().enumerate() {
+            assert_eq!(state.catalog.summary(i as u32).unwrap().uuid, expected.uuid);
+        }
+    }
+    let summaries = reads();
+    stations[64].url = "https://example.test/updated".into();
+    stations.reverse();
+    store.replace_synced(&stations, 2).unwrap();
+    let sync = reads();
+    let page = store
+        .stations_in_group(RadioCategory::Recommended, "", "", 1, 50)
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(
+        store.station(&page.stations[0].uuid).unwrap().unwrap().url,
+        "https://example.test/updated"
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+    eprintln!("catalog read_at calls: counts={counts}, summaries={summaries}, sync={sync}");
+    assert_eq!(counts, 0);
+    assert!(summaries <= 6 && sync <= 9);
+}
+
+#[test]
+fn cancelled_reclassification_during_walk_and_before_publication_preserves_generation() {
+    let (db, dir) = temp_db();
+    let stations = [catalog_station("a", "A"), catalog_station("b", "B")];
+    db.replace_synced(&stations, 1).unwrap();
+    let current = || std::fs::read(dir.join("radio/CURRENT")).unwrap();
+    let before = current();
+    // One initial check, then one per row, then before publishing and CURRENT.
+    for stop in [2, 3, 4, 5] {
+        let checks = std::cell::Cell::new(0);
+        let result = db.reclassify_cancellable(&|| {
+            checks.set(checks.get() + 1);
+            checks.get() >= stop
+        });
+        assert!(result.is_err());
+        assert_eq!(before, current());
+        assert!(db.station("b").unwrap().is_some());
+    }
+    db.reclassify_all().unwrap();
+    assert_ne!(before, current());
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cancelled_sync_discards_the_unpublished_generation_and_preserves_user_data() {
+    let (store, dir) = temp_db();
+    let root = dir.join("radio");
+    let old = catalog_station("old", "Old");
+    store.replace_synced(std::slice::from_ref(&old), 1).unwrap();
+    store.toggle_favorite(&old).unwrap();
+    let user = std::fs::read(root.join("user.bin")).unwrap();
+    let current = std::fs::read(root.join("CURRENT")).unwrap();
+    let generations = || {
+        std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|p| valid_generation(&p.file_name().to_string_lossy()))
+            .count()
+    };
+    for stop in 1..=5 {
+        let mut stage = store.begin_sync().unwrap();
+        stage.push(catalog_station("new", "New")).unwrap();
+        // Cancel during the write, inspection of disappearing favorites or just before commit.
+        let checks = std::cell::Cell::new(0);
+        assert!(store
+            .finish_sync(&mut stage, 2, false, &|| {
+                if generations() > 1 {
+                    checks.set(checks.get() + 1);
+                }
+                checks.get() >= stop
+            })
+            .is_err());
+        assert_eq!(generations(), 1);
+        assert_eq!(std::fs::read(root.join("user.bin")).unwrap(), user);
+        assert_eq!(std::fs::read(root.join("CURRENT")).unwrap(), current);
+    }
+    drop(store);
+    let reopened = RadioStore::open_impl(&dir.join("radio.db"), false).unwrap();
+    assert!(reopened.is_favorite("old"));
+    assert!(reopened.station("new").unwrap().is_none());
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}

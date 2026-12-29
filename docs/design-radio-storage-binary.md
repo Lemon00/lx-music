@@ -1,8 +1,16 @@
 # 电台目录紧凑二进制存储设计
 
-日期：2026-12-08。状态：已实现二进制目录、用户文件、旧库迁移及可重复转换流程。使用方法和实际边界见 [电台数据接入与更新](radio-data-pipeline.md)。下文保留实施前设计及模拟实验，预算、模拟体积与建议项不能当作当前实测结果。
+## 更新内置目录
 
-本方案依据约 8000 个电台、多维分类、优先降低内存和磁盘占用的需求制定。用户明确要求不使用 SQLite；电台存储改为不可变二进制目录和独立用户状态文件。现有 `design-radio-feature.md`、`design-radio-catalog.md` 中的 SQLite 存储约定在实施本方案时替换，分类与播放行为继续保留。
+1. 修改 `docs/stations_full.json`。保持已有电台的正整数 `id` 不变，保留 `urls` 数组；`primary_url` 指定首选线路。可用 `entries` 指定推荐、综合、国内、国外或流派分类。
+2. 在项目根目录运行 `cargo run --locked -p lx-music-core --example build_radio_catalog -- docs/stations_full.json`。默认标签映射 `docs/radio-source-labels.json` 不存在时按空映射处理。显式传入的映射文件必须可读。
+3. 检查 `crates/lx-music-core/assets/radio-catalog.report.json` 中的过滤和拒绝原因。转换不会联网验证线路。将源文件与 `.bin`、`.version`、`.report.json` 一起保存，重新构建应用。
+
+两端共用用户数据目录下的 `radio/`。`CURRENT` 指向当前目录，`user.bin` 保存收藏、历史和自建台等。旧 `radio.db` 仅在首次迁移时只读打开，不删除原文件。同步在切换目录前为下架引用保留快照；在提交前取消不会切换目录。
+
+## 历史设计（2026-12-08）
+
+下文的模拟数据和预算不是当前实测结果。
 
 建议采用：**资料单份存储 + 分组中的紧凑编号列表 + 摘要/详情独立分块压缩 + 按需读取 + 稳定身份引用**。这是兼顾体积、低内存和维护成本的工程方案，不宣称理论上的最小编码。
 

@@ -67,19 +67,42 @@ pub(in crate::ui) fn fetch_cover_bytes(
     http: &crate::core::http::HttpClient,
     url: &str,
 ) -> Option<Vec<u8>> {
-    const MAX: u64 = 2 * 1024 * 1024;
-    let client = http.client().ok()?;
-    let resp = client.get(url).send().ok()?;
+    fetch_image(http, url, 2 * 1024 * 1024, None)
+}
+
+pub(in crate::ui) fn fetch_radio_icon(
+    http: &crate::core::http::HttpClient,
+    url: &str,
+) -> Option<Vec<u8>> {
+    fetch_image(
+        http,
+        url,
+        512 * 1024,
+        Some(std::time::Duration::from_secs(4)),
+    )
+}
+
+fn fetch_image(
+    http: &crate::core::http::HttpClient,
+    url: &str,
+    limit: u64,
+    timeout: Option<std::time::Duration>,
+) -> Option<Vec<u8>> {
+    let mut request = http.client().ok()?.get(url);
+    if let Some(timeout) = timeout {
+        request = request.timeout(timeout);
+    }
+    let resp = request.send().ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    if resp.content_length().is_some_and(|n| n > MAX) {
+    if resp.content_length().is_some_and(|n| n > limit) {
         return None;
     }
     use std::io::Read;
     let mut bytes = Vec::new();
-    resp.take(MAX + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= MAX).then_some(bytes)
+    resp.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
 /// Fit `(width, height)` proportionally into a `max_px` square without upscaling
@@ -132,6 +155,47 @@ pub(in crate::ui) fn decode_cover_pixbuf_for(
 #[cfg(test)]
 mod tests {
     use super::fit_cover_size;
+
+    #[test]
+    fn radio_icon_drip_cannot_hold_a_cover_worker_indefinitely() {
+        use std::{io::Write, sync::Arc, time::Duration};
+        let http = crate::core::http::HttpClient::new(Arc::new(
+            crate::core::runtime_settings::RuntimeSettings::new(Default::default()),
+        ));
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/drip", server.server_addr());
+        let responder = std::thread::spawn(move || {
+            let next = || {
+                server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap()
+            };
+            next()
+                .respond(tiny_http::Response::from_data(vec![7; 20]))
+                .unwrap();
+            let mut socket = next().into_writer();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            for _ in 0..20 {
+                if socket.write_all(b"x").and_then(|_| socket.flush()).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+        assert_eq!(super::fetch_radio_icon(&http, &url), Some(vec![7; 20]));
+        let start = std::time::Instant::now();
+        let result = super::fetch_radio_icon(&http, &url);
+        let elapsed = start.elapsed();
+        eprintln!("radio drip response stopped after {elapsed:?}");
+        responder.join().unwrap();
+        assert!(
+            result.is_none(),
+            "small reads must not reset the download budget"
+        );
+    }
 
     #[test]
     fn cover_fit_preserves_aspect_ratio_and_never_upscales() {
@@ -1224,8 +1288,8 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
                         let url = station.favicon.clone();
                         let http = state_tick.sources.http().clone();
                         let gen_w = cover_gen.clone();
-                        if !crate::core::worker::spawn_work(move || {
-                            let bytes = fetch_cover_bytes(&http, &url);
+                        if !crate::core::worker::spawn_cover(move || {
+                            let bytes = fetch_radio_icon(&http, &url);
                             if gen_w.load(Ordering::Relaxed) != my_gen {
                                 return;
                             }
@@ -1257,7 +1321,7 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
                     let state_w = state_tick.clone();
                     let music = (**m).clone();
                     let gen_w = cover_gen.clone();
-                    if !crate::core::worker::spawn_work(move || {
+                    if !crate::core::worker::spawn_cover(move || {
                         let bytes = fetch_track_cover_bytes(&state_w, &music);
                         if gen_w.load(Ordering::Relaxed) != my_gen {
                             return;
@@ -1472,9 +1536,17 @@ pub(in crate::ui) fn build_playbar(state: &Arc<AppState>, window: &ApplicationWi
         });
     }
     let on_event = {
+        let state = state.clone();
         let paint = paint.clone();
         let sync_progress_timer = sync_progress_timer.clone();
         Rc::new(move |ev: PlayerEvent| {
+            match ev {
+                PlayerEvent::PlaybackBlocked(block) => state.toast(block.to_string()),
+                PlayerEvent::RelinkRequired => {
+                    state.toast("本地文件内容已变化，请在「失效文件」中重新定位")
+                }
+                _ => {}
+            }
             if matches!(ev, PlayerEvent::TrackChange(_)) {
                 // Auto-next, hotkeys, OpenAPI and MPRIS all emit TrackChange;
                 // rebind visible lists so the active-row highlight follows.

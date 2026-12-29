@@ -17,41 +17,87 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const PAGE_LIMIT: u32 = 50;
-const FAVICON_CACHE_CAP: usize = 200;
+const FAVICON_CACHE_CAP: usize = 128;
+const FAVICON_INFLIGHT_CAP: usize = 2;
 const FAVICON_RETRY_AFTER: Duration = Duration::from_secs(60);
 
-type PendingFavicons = SyncMutex<Vec<(String, Vec<u8>)>>;
-type InflightFavicons = SyncMutex<HashSet<String>>;
-type FailedFavicons = SyncMutex<HashMap<String, Instant>>;
+// Each page owns its inbox. Dropping it on navigation cancels queued work;
+// a late response cannot release a slot or overwrite data on another page.
+type IconResult = (String, Option<Vec<u8>>);
 
-fn favicon_pending() -> &'static PendingFavicons {
-    static PENDING: OnceLock<PendingFavicons> = OnceLock::new();
-    PENDING.get_or_init(|| SyncMutex::new(Vec::new()))
+#[derive(Default)]
+struct FaviconBatch {
+    pending: Arc<SyncMutex<Vec<IconResult>>>,
+    inflight: usize,
+    remaining: VecDeque<String>,
+    failed: HashMap<String, Instant>,
 }
 
-fn favicon_inflight() -> &'static InflightFavicons {
-    static INFLIGHT: OnceLock<InflightFavicons> = OnceLock::new();
-    INFLIGHT.get_or_init(|| SyncMutex::new(HashSet::new()))
-}
-
-fn favicon_failed() -> &'static FailedFavicons {
-    static FAILED: OnceLock<FailedFavicons> = OnceLock::new();
-    FAILED.get_or_init(|| SyncMutex::new(HashMap::new()))
-}
-
-fn remember_favicon_failure(failed: &mut HashMap<String, Instant>, url: String) {
-    if failed.len() >= 256 {
-        failed.clear();
+impl FaviconBatch {
+    fn reset(&mut self, stations: &[RadioStation]) {
+        self.pending = Arc::default();
+        self.inflight = 0;
+        let mut seen = HashSet::new();
+        self.remaining = stations
+            .iter()
+            .map(|s| s.favicon.trim())
+            .filter(|url| !url.is_empty() && seen.insert(*url))
+            .map(str::to_owned)
+            .collect();
     }
-    failed.insert(url, Instant::now());
-}
 
-fn mark_favicon_failed(url: String) {
-    remember_favicon_failure(&mut favicon_failed().lock(), url);
+    fn pump(&mut self, state: &AppState) -> HashSet<String> {
+        let mut updated = HashSet::new();
+        let pending = std::mem::take(&mut *self.pending.lock());
+        self.inflight -= pending.len();
+        RADIO_FAVICON_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            for (url, bytes) in pending {
+                if let Some(pb) = bytes.as_deref().and_then(decode_cover_pixbuf) {
+                    self.failed.remove(&url);
+                    updated.insert(url.clone());
+                    cache.insert(url, pb);
+                } else {
+                    if self.failed.len() >= 256 {
+                        self.failed.clear();
+                    }
+                    self.failed.insert(url, Instant::now());
+                }
+            }
+            while self.inflight < FAVICON_INFLIGHT_CAP {
+                let Some(url) = self.remaining.pop_front() else {
+                    break;
+                };
+                if cache.map.contains_key(&url)
+                    || self
+                        .failed
+                        .get(&url)
+                        .is_some_and(|t| t.elapsed() < FAVICON_RETRY_AFTER)
+                {
+                    continue;
+                }
+                let http = state.sources.http().clone();
+                let inbox = Arc::downgrade(&self.pending);
+                if crate::core::worker::spawn_cover(move || {
+                    if inbox.strong_count() == 0 {
+                        return;
+                    }
+                    let bytes = components::playbar::fetch_radio_icon(&http, &url);
+                    if let Some(inbox) = inbox.upgrade() {
+                        inbox.lock().push((url, bytes));
+                        bus::emit(UiWake::Data);
+                    }
+                }) {
+                    self.inflight += 1;
+                }
+            }
+        });
+        updated
+    }
 }
 
 struct FaviconCache {
@@ -91,9 +137,6 @@ thread_local! {
 }
 
 pub(in crate::ui) fn clear() {
-    favicon_pending().lock().clear();
-    favicon_inflight().lock().clear();
-    favicon_failed().lock().clear();
     RADIO_FAVICON_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         cache.order.clear();
@@ -101,31 +144,63 @@ pub(in crate::ui) fn clear() {
     });
 }
 
-fn drain_pending_favicons() -> bool {
-    let pending = {
-        let mut guard = favicon_pending().lock();
-        if guard.is_empty() {
-            return false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchScope {
+    Group,
+    Library,
+    Online,
+}
+
+impl SearchScope {
+    fn current(state: &AppState) -> Self {
+        if state.navigation.radio_online.load(Ordering::Relaxed) {
+            Self::Online
+        } else if state.navigation.radio_all_local.load(Ordering::Relaxed) {
+            Self::Library
+        } else {
+            Self::Group
         }
-        std::mem::take(&mut *guard)
-    };
-    let mut updated = false;
-    let mut inflight = favicon_inflight().lock();
-    let mut failed = favicon_failed().lock();
-    RADIO_FAVICON_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        for (url, bytes) in pending {
-            inflight.remove(&url);
-            if let Some(pb) = decode_cover_pixbuf(&bytes) {
-                failed.remove(&url);
-                cache.insert(url, pb);
-                updated = true;
+    }
+    fn apply(self, state: &AppState) {
+        state
+            .navigation
+            .radio_online
+            .store(self == Self::Online, Ordering::Relaxed);
+        state
+            .navigation
+            .radio_all_local
+            .store(self == Self::Library, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RadioRequest {
+    category: RadioCategory,
+    scope: SearchScope,
+    group: String,
+    query: String,
+    page: u32,
+    filter: String,
+    revision: u64,
+}
+
+impl RadioRequest {
+    fn current(state: &AppState, filter: &Entry) -> Self {
+        let scope = SearchScope::current(state);
+        Self {
+            scope,
+            category: *state.navigation.radio_category.lock(),
+            group: state.navigation.radio_group.lock().clone(),
+            query: state.navigation.radio_query.lock().clone(),
+            page: state.navigation.radio_page.load(Ordering::Relaxed).max(1),
+            filter: filter.text().to_string(),
+            revision: if scope == SearchScope::Online {
+                0
             } else {
-                remember_favicon_failure(&mut failed, url);
-            }
+                state.radio.revision()
+            },
         }
-    });
-    updated
+    }
 }
 
 fn show_add_station_dialog(window: &ApplicationWindow, state: &Arc<AppState>) {
@@ -379,6 +454,11 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
     search_btn.add_css_class("lx-pill-soft");
     let clear_btn = Button::with_label("清除");
     clear_btn.add_css_class("lx-pill-white");
+    let scope = gtk::DropDown::from_strings(&["当前分类", "本地全库", "全球在线"]);
+    scope.add_css_class("lx-radio-scope");
+    scope.set_selected(SearchScope::current(state) as u32);
+    scope.set_tooltip_text(Some("选择范围后按回车或点击搜索；在线搜索将发送关键词"));
+    search_row.append(&scope);
     search_row.append(&query_entry);
     search_row.append(&search_btn);
     search_row.append(&clear_btn);
@@ -417,16 +497,10 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
     {
         let state_setup = state.clone();
         let stations_setup = stations_data.clone();
-        let store_setup = store.clone();
         factory.connect_setup(move |_, obj| {
             let item = obj.downcast_ref::<ListItem>().expect("ListItem").clone();
             item.set_activatable(true);
-            let row = build_station_row(
-                &state_setup,
-                stations_setup.clone(),
-                store_setup.clone(),
-                item.clone(),
-            );
+            let row = build_station_row(&state_setup, stations_setup.clone(), item.clone());
             item.set_child(Some(&row));
         });
     }
@@ -451,13 +525,11 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
     {
         let state_act = state.clone();
         let stations_act = stations_data.clone();
-        let store_act = store.clone();
         list_view.connect_activate(move |_, pos| {
             let idx = pos as usize;
             let list = stations_act.borrow().to_vec();
             if idx < list.len() {
                 state_act.player.play_radio_index(list, idx);
-                refresh_music_list_store(&store_act);
             }
         });
     }
@@ -519,29 +591,42 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
             )>,
         >,
     > = Arc::new(SyncMutex::new(None));
-    let loading = Rc::new(Cell::new(false));
-    let last_rendered_sig = Rc::new(RefCell::new(String::new()));
+    let requested = Rc::new(RefCell::new(None));
+    let last_active_id = Rc::new(RefCell::new(String::new()));
+    let filter_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
 
     let trigger_fetch = {
         let state = state.clone();
         let fetch_gen = fetch_gen.clone();
         let pending = pending.clone();
-        let loading = loading.clone();
-        let group_filter = group_filter.clone();
+        let requested = requested.clone();
+        let filter_timer = filter_timer.clone();
+        let group_filter = group_filter.downgrade();
         let hint_label = hint_label.clone();
         Rc::new(move || {
-            let cat = *state.navigation.radio_category.lock();
-            let group = state.navigation.radio_group.lock().clone();
-            let query = state.navigation.radio_query.lock().clone();
-            let page_num = state.navigation.radio_page.load(Ordering::Relaxed).max(1);
-            let filter_text = group_filter.text().to_string();
-
-            loading.set(true);
+            let Some(filter) = group_filter.upgrade() else {
+                return;
+            };
+            if let Some(timer) = filter_timer.borrow_mut().take() {
+                timer.remove();
+            }
+            let request = RadioRequest::current(&state, &filter);
+            *requested.borrow_mut() = Some(request.clone());
+            let RadioRequest {
+                category: cat,
+                scope,
+                group,
+                query,
+                page: page_num,
+                filter: filter_text,
+                ..
+            } = request;
             hint_label.set_text("正在加载电台…");
             hint_label.set_visible(true);
 
             let my_gen = fetch_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let state_w = state.clone();
+            let generation = fetch_gen.clone();
             spawn_fetch(
                 "lx-radio-load",
                 &fetch_gen,
@@ -556,15 +641,24 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
                     Some("后台任务繁忙，请稍后重试".into()),
                 ),
                 move || {
-                    if !query.trim().is_empty() && !cat.has_groups() {
-                        match state_w
-                            .radio
-                            .stations_in_group(cat, "", &query, page_num, PAGE_LIMIT)
-                        {
-                            Ok(rpage) => (cat, String::new(), Vec::new(), rpage, None),
+                    if scope != SearchScope::Group {
+                        let cancelled = || generation.load(Ordering::Relaxed) != my_gen;
+                        let result = if query.trim().is_empty() {
+                            Ok(RadioPage::default())
+                        } else {
+                            state_w.radio.search(
+                                &query,
+                                scope == SearchScope::Online,
+                                page_num,
+                                PAGE_LIMIT,
+                                &cancelled,
+                            )
+                        };
+                        match result {
+                            Ok(rows) => (cat, group, Vec::new(), rows, None),
                             Err(e) => (
                                 cat,
-                                String::new(),
+                                group,
                                 Vec::new(),
                                 RadioPage::default(),
                                 Some(e.to_string()),
@@ -631,8 +725,11 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
         let state_c = state.clone();
         let group_filter_c = group_filter.clone();
         let trigger_c = trigger_fetch.clone();
+        let scope_c = scope.clone();
         button.connect_clicked(move |button| {
             button.set_active(true);
+            scope_c.set_selected(0);
+            SearchScope::Group.apply(&state_c);
             *state_c.navigation.radio_category.lock() = category;
             state_c.navigation.radio_group.lock().clear();
             state_c.navigation.radio_page.store(1, Ordering::Relaxed);
@@ -647,7 +744,14 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
             let state_s = state_s.clone();
             let query_c = query_c.clone();
             let trigger_s = trigger_fetch.clone();
+            let scope = scope.clone();
             Rc::new(move || {
+                let selected = match scope.selected() {
+                    1 => SearchScope::Library,
+                    2 => SearchScope::Online,
+                    _ => SearchScope::Group,
+                };
+                selected.apply(&state_s);
                 *state_s.navigation.radio_query.lock() = query_c.text().to_string();
                 state_s.navigation.radio_page.store(1, Ordering::Relaxed);
                 trigger_s();
@@ -661,6 +765,8 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
         let query_clr = query_entry.clone();
         let trigger_clr = trigger_fetch.clone();
         clear_btn.connect_clicked(move |_| {
+            scope.set_selected(0);
+            SearchScope::Group.apply(&state_clr);
             query_clr.set_text("");
             state_clr.navigation.radio_query.lock().clear();
             state_clr.navigation.radio_page.store(1, Ordering::Relaxed);
@@ -670,9 +776,21 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
     {
         let trigger_f = trigger_fetch.clone();
         let state_f = state.clone();
+        let filter_timer_f = filter_timer.clone();
         group_filter.connect_changed(move |_| {
             state_f.navigation.radio_page.store(1, Ordering::Relaxed);
-            trigger_f();
+            if let Some(timer) = filter_timer_f.borrow_mut().take() {
+                timer.remove();
+            }
+            let trigger = trigger_f.clone();
+            let timer_slot = filter_timer_f.clone();
+            *filter_timer_f.borrow_mut() = Some(glib::timeout_add_local_once(
+                Duration::from_millis(250),
+                move || {
+                    timer_slot.borrow_mut().take();
+                    trigger();
+                },
+            ));
         });
     }
     {
@@ -706,7 +824,9 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
         let trigger_r = trigger_fetch.clone();
         let pending_r = pending.clone();
         let gen_r = fetch_gen.clone();
-        let loading_r = loading.clone();
+        let icons = RefCell::new(FaviconBatch::default());
+        let icons_enabled = Cell::new(false);
+        let displayed_revision = Cell::new(0);
         let group_filter_r = group_filter.clone();
         let groups_scroll_r = groups_scroll.clone();
         let rail_title_r = rail_title.clone();
@@ -722,7 +842,20 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
         let page_lbl_r = page_label.clone();
         let sync_bar_r = sync_bar.clone();
         let sync_prog_r = sync_progress.clone();
-        let last_sig_r = last_rendered_sig.clone();
+        let icons = Rc::new(icons);
+        let icons_unmap = icons.clone();
+        let filter_unmap = filter_timer.clone();
+        let gen_unmap = gen_r.clone();
+        let requested_unmap = requested.clone();
+        page.connect_unmap(move |_| {
+            icons_unmap.borrow_mut().reset(&[]);
+            if let Some(timer) = filter_unmap.borrow_mut().take() {
+                timer.remove();
+            }
+            gen_unmap.fetch_add(1, Ordering::Relaxed);
+            requested_unmap.borrow_mut().take();
+        });
+        let last_active_id_r = last_active_id.clone();
 
         bind_page_refresh(&page, &[Page::Radio], move || {
             let active_category = *state_r.navigation.radio_category.lock();
@@ -731,7 +864,11 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
                     button.set_active(true);
                 }
             }
-            let fav_updated = drain_pending_favicons();
+            let active_id = state_r
+                .player
+                .current_radio()
+                .map(|s| s.uuid.clone())
+                .unwrap_or_default();
             let sp = state_r.radio.sync_progress();
             sync_bar_r.set_visible(sp.active);
             if sp.active {
@@ -743,11 +880,29 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
                 }
             }
 
+            // A wake during debounce must neither dispatch the partial text
+            // nor apply a previous query. Revision changes invalidate in-flight work.
+            if filter_timer.borrow().is_some() {
+                return;
+            }
+            let current = RadioRequest::current(&state_r, &group_filter_r);
+            if requested.borrow().as_ref() != Some(&current) {
+                trigger_r();
+                return;
+            }
+            let revision = state_r.radio.revision();
+            let online_favorites_changed = displayed_revision.replace(revision) != revision
+                && current.scope == SearchScope::Online;
+            let previous = last_active_id_r.replace(active_id.clone());
+            let enabled = !state_r.policy().lightweight;
+            let mode_changed = icons_enabled.replace(enabled) != enabled;
             if let Some((cat, active_group, groups, rpage, err)) =
                 take_if_current(&pending_r, &gen_r)
             {
-                loading_r.set(false);
-                let show_rail = cat.has_groups();
+                if let Some(request) = requested.borrow_mut().as_mut() {
+                    request.group.clone_from(&active_group);
+                }
+                let show_rail = cat.has_groups() && current.scope == SearchScope::Group;
                 card_r.set_visible(show_rail);
                 *state_r.navigation.radio_group.lock() = active_group.clone();
                 rail_title_r.set_visible(show_rail);
@@ -796,6 +951,14 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
                     hint_r.set_visible(true);
                 } else if rpage.stations.is_empty() {
                     hint_r.set_text(match cat {
+                        _ if current.scope != SearchScope::Group
+                            && current.query.trim().is_empty() =>
+                        {
+                            "请输入电台搜索关键词"
+                        }
+                        _ if current.scope != SearchScope::Group => {
+                            "没有找到匹配的电台，请更换关键词"
+                        }
                         RadioCategory::Recommended => {
                             "暂无推荐电台，可从国内电台、精选综合或我的收藏开始收听"
                         }
@@ -819,28 +982,35 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
                 *stations_r.borrow_mut() = Arc::from(rpage.stations);
                 let len = stations_r.borrow().len() as u32;
                 reset_index_store(&store_r, len);
+                icons.borrow_mut().reset(&stations_r.borrow());
+                if enabled {
+                    icons.borrow_mut().pump(&state_r);
+                }
             } else {
-                // Re-fetch when navigation/sync state changed or on first visit.
-                let cat = *state_r.navigation.radio_category.lock();
-                let group = state_r.navigation.radio_group.lock().clone();
-                let query = state_r.navigation.radio_query.lock().clone();
-                let page_num = state_r.navigation.radio_page.load(Ordering::Relaxed).max(1);
-                let active_id = state_r
-                    .player
-                    .current_radio()
-                    .map(|s| s.uuid.clone())
-                    .unwrap_or_default();
-                let rev = state_r.radio.revision();
-                let sig = format!(
-                    "{:?}|{}|{}|{}|{}|{}",
-                    cat, group, query, page_num, sp.active, rev
-                );
-                if *last_sig_r.borrow() != sig && !loading_r.get() {
-                    *last_sig_r.borrow_mut() = sig;
-                    trigger_r();
+                let stations = stations_r.borrow();
+                if mode_changed {
+                    icons.borrow_mut().reset(&stations);
+                }
+                let updated = if enabled {
+                    icons.borrow_mut().pump(&state_r)
                 } else {
-                    let _ = (active_id, fav_updated);
-                    refresh_music_list_store(&store_r);
+                    HashSet::new()
+                };
+                if online_favorites_changed
+                    || mode_changed
+                    || previous != active_id
+                    || !updated.is_empty()
+                {
+                    for (i, station) in stations.iter().enumerate() {
+                        if online_favorites_changed
+                            || mode_changed
+                            || updated.contains(station.favicon.trim())
+                            || (previous != active_id
+                                && (station.uuid == previous || station.uuid == active_id))
+                        {
+                            store_r.items_changed(i as u32, 1, 1);
+                        }
+                    }
                 }
             }
         });
@@ -852,7 +1022,6 @@ pub(in crate::ui) fn build_radio_page(state: &Arc<AppState>, window: &Applicatio
 fn build_station_row(
     state: &Arc<AppState>,
     stations: Rc<RefCell<Arc<[RadioStation]>>>,
-    store: gio::ListStore,
     list_item: ListItem,
 ) -> GtkBox {
     let row = GtkBox::new(Orientation::Horizontal, 12);
@@ -937,14 +1106,12 @@ fn build_station_row(
         let state_d = state.clone();
         let stations_d = stations.clone();
         let item_d = list_item;
-        let store_d = store;
         del.connect_clicked(move |_| {
             let idx = item_d.position() as usize;
             let uuid = stations_d.borrow().get(idx).map(|s| s.uuid.clone());
             if let Some(uuid) = uuid {
                 if state_d.radio.remove_custom_station(&uuid).is_ok() {
                     state_d.toast("已删除自定义电台");
-                    refresh_music_list_store(&store_d);
                 }
             }
         });
@@ -1002,7 +1169,6 @@ fn bind_station_row(row: &GtkBox, state: &Arc<AppState>, station: &RadioStation)
         } else {
             None
         };
-        let has_cached = cached.is_some();
         let seed = seed_of(&station.name);
         let radius = 8.0;
         area.set_draw_func(move |_, cr, w, h| {
@@ -1033,51 +1199,5 @@ fn bind_station_row(row: &GtkBox, state: &Arc<AppState>, station: &RadioStation)
             }
         });
         area.queue_draw();
-
-        if !has_cached && !state.policy().lightweight && !fav_url.is_empty() {
-            let recently_failed = favicon_failed()
-                .lock()
-                .get(&fav_url)
-                .is_some_and(|failed_at| failed_at.elapsed() < FAVICON_RETRY_AFTER);
-            let should_fetch = !recently_failed && {
-                let mut inflight = favicon_inflight().lock();
-                inflight.len() < 64 && inflight.insert(fav_url.clone())
-            };
-            if should_fetch {
-                let http = state.sources.http().clone();
-                let ui_gen = UI_GENERATION.load(Ordering::Relaxed);
-                let fav_worker = fav_url.clone();
-                let spawned = crate::core::worker::spawn_work(move || {
-                    let bytes = fetch_cover_bytes(&http, &fav_worker);
-                    if UI_GENERATION.load(Ordering::Relaxed) != ui_gen {
-                        favicon_inflight().lock().remove(&fav_worker);
-                        return;
-                    }
-                    let Some(bytes) = bytes else {
-                        favicon_inflight().lock().remove(&fav_worker);
-                        mark_favicon_failed(fav_worker);
-                        return;
-                    };
-                    let pushed = {
-                        let mut guard = favicon_pending().lock();
-                        if guard.len() < 64 {
-                            guard.push((fav_worker.clone(), bytes));
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if pushed {
-                        bus::emit(UiWake::Data);
-                    } else {
-                        favicon_inflight().lock().remove(&fav_worker);
-                    }
-                });
-                if !spawned {
-                    favicon_inflight().lock().remove(&fav_url);
-                    mark_favicon_failed(fav_url);
-                }
-            }
-        }
     }
 }

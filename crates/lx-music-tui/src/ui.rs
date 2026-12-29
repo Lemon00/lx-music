@@ -54,13 +54,16 @@ fn draw_tools<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
             ])
             .split(rect);
         let input = if view.folder_input {
-            format!("新目录: {}", view.input)
+            let prompt = lx_music_core::application::commands::folders::input_prompt(&view.request)
+                .unwrap_or("新目录");
+            format!("{prompt}: {}", view.input)
         } else {
             format!("Ctrl+K 命令 · {}", view.input)
         };
         frame.render_widget(
-            Paragraph::new(input)
-                .block(th.modal_block("F2最近 · F3次数 · F4音源 · F5巡检 · F6新目录")),
+            Paragraph::new(input).block(
+                th.modal_block("F2最近 · F3次数 · F4音源 · F5巡检 · F6新目录 · F7更新 · F8迁移"),
+            ),
             chunks[0],
         );
         let items = view
@@ -243,6 +246,19 @@ fn draw_header<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
 }
 
 fn draw_main<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
+    let online = app.tab == Tab::SongList
+        || (app.tab == Tab::Search
+            && SEARCH_SOURCES[app.search_source_idx]
+                != Some(lx_music_core::core::models::Source::Local));
+    let mut area = area;
+    if let Some(hint) = app.playback_hint.filter(|_| online && area.height > 1) {
+        frame.render_widget(
+            Paragraph::new(format!("Ctrl+K → F4 音源 · {hint}")),
+            Rect { height: 1, ..area },
+        );
+        area.y += 1;
+        area.height -= 1;
+    }
     match app.tab {
         Tab::Search => draw_search(frame, app, area),
         Tab::Playlists => draw_playlists(frame, app, area),
@@ -341,10 +357,18 @@ fn draw_radio<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
             .map(|g| ListItem::new(format!("{} ({})", g.name, g.count)))
             .collect();
         let list = List::new(items)
-            .block(th.panel_block(cat.label(), !app.radio.focus_right))
+            .block(th.panel_block(
+                if app.radio.focus_right {
+                    cat.label()
+                } else {
+                    "分组 · Enter 确认"
+                },
+                !app.radio.focus_right,
+            ))
             .highlight_style(th.selected_row_style(!app.radio.focus_right))
             .highlight_symbol("▸ ");
-        let mut st = ListState::default().with_selected(Some(app.radio.group_idx));
+        let mut st = ListState::default()
+            .with_selected(Some(app.radio.preview_group.unwrap_or(app.radio.group_idx)));
         frame.render_stateful_widget(list, cols[0], &mut st);
         cols[1]
     } else {
@@ -791,8 +815,11 @@ fn draw_songlists<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
             "末页".into()
         };
         let title = format!(
-            "第 {} 页 · {} · {} (Esc/Backspace 返回)",
-            app.songlist_page, status, active.name
+            "第 {} 页 · {} · c 继续加载 · g 播放已加载 {}/500 · {} (Esc 返回)",
+            app.songlist_page,
+            status,
+            app.loaded_pages.count(),
+            active.name
         );
         draw_song_table(
             frame,
@@ -1756,17 +1783,20 @@ fn draw_toast_pill<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
 
 fn draw_popup<B: Backend>(frame: &mut Frame<B>, app: &App, area: Rect) {
     let th = app.theme();
-    if app.input_mode == InputMode::RadioAddName || app.input_mode == InputMode::RadioAddUrl {
+    let radio_prompt = match app.input_mode {
+        InputMode::RadioAddName => Some("1/5 · 电台名称（必填）"),
+        InputMode::RadioAddUrl => Some("2/5 · 流媒体地址 http(s)://（必填）"),
+        InputMode::RadioAddCountry => Some("3/5 · 国家 / 地区（可留空）"),
+        InputMode::RadioAddTags => Some("4/5 · 标签，逗号分隔（可留空）"),
+        InputMode::RadioAddIcon => Some("5/5 · 图标地址（可留空，Enter 保存）"),
+        _ => None,
+    };
+    if let Some(prompt) = radio_prompt {
         let popup_area = centered_rect(58, 30, area);
         frame.render_widget(Clear, popup_area);
-        let block = th.modal_block("添加自定义电台");
+        let block = th.modal_block("添加电台 · Enter 确认 / Esc 取消");
         let inner = block.inner(popup_area);
         frame.render_widget(block, popup_area);
-        let prompt = if app.input_mode == InputMode::RadioAddName {
-            "步骤 1/2 · 请输入电台名称 (Enter 下一步 / Esc 取消):"
-        } else {
-            "步骤 2/2 · 请输入流媒体地址 http(s):// (Enter 保存 / Esc 取消):"
-        };
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from(prompt),
@@ -1925,16 +1955,8 @@ mod tests {
 
     #[test]
     fn lyric_modes_render_in_the_lyric_panel_even_in_narrow_terminals() {
-        let dir = std::env::temp_dir().join(format!(
-            "lx-tui-lyrics-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = Arc::new(Db::open(dir.join("test.sqlite")).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(dir.path().join("test.sqlite")).unwrap());
         let settings = Arc::new(RuntimeSettings::new(Settings::default()));
         let sources = Arc::new(SourceHub::new(db.clone(), settings.clone()));
         let player = Player::new(db.clone(), sources.clone(), settings.clone()).unwrap();
@@ -1943,7 +1965,7 @@ mod tests {
             settings,
             sources,
             player,
-            SettingsFile::new(dir.join("config.json")),
+            SettingsFile::new(dir.path().join("config.json")),
         );
         let (tx, _) = crossbeam_channel::unbounded();
         let mut app = App::new(state.clone(), tx, false);
@@ -1992,6 +2014,6 @@ mod tests {
         state.player.shutdown();
         drop(app);
         drop(state);
-        std::fs::remove_dir_all(dir).unwrap();
+        dir.close().unwrap();
     }
 }

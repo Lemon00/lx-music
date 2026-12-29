@@ -238,9 +238,9 @@ impl AppState {
         );
         let mut report = M3uExchangePlugin.import_playlist(&raw, src.parent())?;
         if !report.tracks.is_empty() {
-            let written = self.library.import_tracks(list_id, &report.tracks)?;
-            report.stats = written.local;
-            for (index, id) in written.resolved_ids {
+            let result = self.library.import_tracks(list_id, &report.tracks)?;
+            report.stats = result.local;
+            for (index, id) in result.resolved_ids {
                 report.tracks[index].id = id;
             }
         }
@@ -543,12 +543,11 @@ impl AppState {
                 .map(|list| list.name)
                 .unwrap_or_else(|| "目标歌单".into())
         };
-        let skipped = if failed == 0 {
-            String::new()
-        } else {
-            format!("，跳过 {failed} 项")
-        };
-        self.toast(format!("「{name}」{stats}{skipped}"));
+        let mut message = format!("「{name}」{stats}");
+        if failed > 0 {
+            message.push_str(&format!("，跳过 {failed} 项"));
+        }
+        self.toast(message);
     }
 
     pub fn add_to_list(&self, list_id: &str, music: &MusicInfo) {
@@ -729,21 +728,79 @@ mod tests {
         assert_eq!(state.db.list_musics(LIST_LOCAL).unwrap().len(), 1);
         assert!(state.db.list_musics(LIST_LOVE).unwrap().is_empty());
         assert_eq!(*state.toast.lock(), "「本地歌曲」新增 1 首，跳过 1 项");
-        state.finish_local_import(LIST_LOCAL, &tracks, 0);
-        assert_eq!(*state.toast.lock(), "「本地歌曲」新增 0 首，已存在 1 首");
-        assert_eq!(state.db.list_musics(LIST_LOCAL).unwrap().len(), 1);
-        state.finish_local_import(LIST_LOVE, &tracks, 0);
-        assert_eq!(*state.toast.lock(), "「我喜欢的音乐」新增 1 首");
-        let mut mixed = tracks.clone();
-        std::fs::write(fixture.dir.join("second.wave"), crate::test_support::wav()).unwrap();
-        let second = crate::player::import_local_file(&fixture.dir.join("second.wave")).unwrap();
-        mixed.extend([second.clone(), second]);
-        state.finish_local_import(LIST_LOCAL, &mixed, 1);
+    }
+
+    #[test]
+    fn local_import_counts_target_membership_after_id_resolution() {
+        use crate::core::models::{LIST_LOCAL, LIST_LOVE};
+        let fixture = crate::test_support::TestDb::new();
+        let state = app(&fixture);
+        let root = fixture.dir.join("music");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("first.wav");
+        std::fs::write(&path, crate::test_support::wav()).unwrap();
+        let mut existing = crate::player::import_local_file(&path).unwrap();
+        // A previously relocated recording keeps its original ID.
+        existing.id = "before-move".into();
+        state.db.toggle_favorite(&existing, false).unwrap();
+        let import = || {
+            let (tracks, failed) = crate::player::import_local_dir_report(&root);
+            state.finish_local_import(LIST_LOCAL, &tracks, failed);
+            state.toast.lock().clone()
+        };
+        assert_eq!(import(), "「本地歌曲」新增 1 首");
+        assert_eq!(import(), "「本地歌曲」新增 0 首，已存在 1 首");
+        std::fs::write(root.join("second.wav"), crate::test_support::wav()).unwrap();
+        std::fs::write(root.join("broken.wav"), b"bad").unwrap();
+        assert_eq!(import(), "「本地歌曲」新增 1 首，已存在 1 首，跳过 1 项");
+        assert_eq!(state.db.list_musics(LIST_LOCAL).unwrap().len(), 2);
+        let mut changed = crate::test_support::wav();
+        changed[46] ^= 1;
+        std::fs::write(&path, changed).unwrap();
+        let replacement = crate::player::import_local_file(&path).unwrap();
+        state.finish_local_import(LIST_LOCAL, &[replacement.clone(), replacement], 0);
         assert_eq!(
             *state.toast.lock(),
-            "「本地歌曲」新增 1 首，已存在 2 首，跳过 1 项"
+            "「本地歌曲」新增 0 首，已存在 1 首，替换 1 首"
         );
         assert_eq!(state.db.list_musics(LIST_LOCAL).unwrap().len(), 2);
+        assert_eq!(state.db.list_musics(LIST_LOVE).unwrap()[0].id, existing.id);
+    }
+
+    #[test]
+    fn restored_alias_reimport_counts_one_recording_and_preserves_its_id() {
+        use crate::core::models::{LIST_LOCAL, LIST_LOVE};
+        let fixture = crate::test_support::TestDb::new();
+        let state = app(&fixture);
+        let root = fixture.dir.join("album");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("Song.WaVe");
+        let mut audio = crate::test_support::wav();
+        std::fs::write(&file, &audio).unwrap();
+        let mut original = crate::player::import_local_file(&file).unwrap();
+        original.id = "before-restore".into();
+        original.file_path = Some(format!("{}/./album//Song.WaVe", fixture.dir.display()));
+        state
+            .db
+            .add_musics(LIST_LOCAL, std::slice::from_ref(&original), false)
+            .unwrap();
+        state.db.toggle_favorite(&original, false).unwrap();
+        let import = || {
+            let (tracks, failed) = crate::player::import_local_dir_report(&root);
+            state.finish_local_import(LIST_LOCAL, &tracks, failed);
+            state.toast.lock().clone()
+        };
+        assert_eq!(import(), "「本地歌曲」新增 0 首，已存在 1 首");
+        let songs = state.db.list_musics(LIST_LOCAL).unwrap();
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].id, original.id);
+        audio[46] ^= 1;
+        std::fs::write(&file, audio).unwrap();
+        assert_eq!(import(), "「本地歌曲」新增 0 首，替换 1 首");
+        let songs = state.db.list_musics(LIST_LOCAL).unwrap();
+        assert_eq!(songs.len(), 1);
+        assert_ne!(songs[0].id, original.id);
+        assert_eq!(state.db.list_musics(LIST_LOVE).unwrap()[0].id, original.id);
     }
 
     #[test]
@@ -794,6 +851,7 @@ mod tests {
         let report = state.import_playlist_m3u(LIST_DEFAULT, &playlist).unwrap();
         assert_eq!(report.tracks[0].id, id);
         assert_eq!(report.stats.existing, 1);
+        assert_eq!(report.stats.added, 0);
         *audio.last_mut().unwrap() = 1;
         std::fs::write(&path, audio).unwrap();
         let report = state.import_playlist_m3u(LIST_DEFAULT, &playlist).unwrap();
@@ -923,6 +981,59 @@ mod tests {
             Some(DownloadStatus::Completed)
         );
         state.player.shutdown();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "offline local list and session RSS/PSS measurement"]
+    fn local_memory_benchmark() {
+        use crate::core::{db::backup::PLAYBACK_SESSION_KEY, models::LIST_LOCAL};
+        fn measure(label: &str, n: usize) {
+            let stats = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap();
+            for line in stats
+                .lines()
+                .filter(|line| line.starts_with("Rss:") || line.starts_with("Pss:"))
+            {
+                eprintln!("n={n} {label} {line}");
+            }
+        }
+        for n in [10_000, 50_000] {
+            let fixture = crate::test_support::TestDb::new();
+            let state = app(&fixture);
+            state.settings.update(|s| s.is_save_play_time = true);
+            let make = |i| MusicInfo {
+                id: format!("local-{i}"),
+                name: format!("title {i}"),
+                file_path: Some(format!("/fixture/{i}.wav")),
+                meta: Some(
+                    serde_json::json!({"lxLocalFingerprint":"a".repeat(64),"lxLocalQuality":"WAV","album_artist":"fixture","disc_number":1,"track_number":i}),
+                ),
+                ..Default::default()
+            };
+            for start in (0..n).step_by(500) {
+                state
+                    .db
+                    .add_musics(
+                        LIST_LOCAL,
+                        &(start..start + 500).map(make).collect::<Vec<_>>(),
+                        false,
+                    )
+                    .unwrap();
+            }
+            state.db.try_set_kv(PLAYBACK_SESSION_KEY,&serde_json::json!({"music":make(0),"list_id":LIST_LOCAL,"temporary":false,"position_ms":0,"playing":false}).to_string()).unwrap();
+            crate::core::mem::trim_rss_now();
+            measure("baseline", n);
+            let songs = state.db.list_musics(LIST_LOCAL).unwrap();
+            measure("open", n);
+            assert_eq!(songs.len(), n);
+            drop(songs);
+            crate::core::mem::trim_rss_now();
+            measure("before_restore", n);
+            assert!(state.player.restore_session(false).unwrap());
+            measure("restored", n);
+            assert_eq!(state.player.queue_len(), n);
+            state.player.shutdown();
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use anyhow::{ensure, Context};
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -283,9 +283,27 @@ struct Block {
     summary: Chunk,
     details: Chunk,
 }
+const BLOCK_CACHE_SLOTS: usize = 4;
+
 struct Reader {
     file: File,
-    cache: Option<(u64, Vec<u8>)>,
+    // Summary and detail chunks for adjacent records are different blocks.
+    // Keep a tiny MRU rather than evicting the previous chunk on every
+    // `Catalog::record` call.
+    cache: VecDeque<(u64, Vec<u8>)>,
+    index_pages: VecDeque<(usize, Vec<u8>)>,
+}
+
+#[cfg(test)]
+thread_local! { pub(super) static CATALOG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+impl Reader {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        #[cfg(test)]
+        CATALOG_READS.set(CATALOG_READS.get() + 1);
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(buf)
+    }
 }
 
 pub struct Catalog {
@@ -293,6 +311,7 @@ pub struct Catalog {
     pub count: u32,
     width: u32,
     ids_offset: u64,
+    domestic: once_cell::sync::OnceCell<usize>,
     pub(crate) groups: Vec<Group>,
     blocks: Vec<Block>,
     pub meta: BTreeMap<String, String>,
@@ -429,10 +448,15 @@ impl Catalog {
         }
         input.end()?;
         Ok(Self {
-            reader: Mutex::new(Reader { file, cache: None }),
+            reader: Mutex::new(Reader {
+                file,
+                cache: VecDeque::new(),
+                index_pages: VecDeque::new(),
+            }),
             count,
             width,
             ids_offset,
+            domestic: Default::default(),
             groups,
             blocks,
             meta,
@@ -451,10 +475,10 @@ impl Catalog {
         }
         let mut raw = vec![0; n * self.width as usize];
         let mut reader = self.reader.lock();
-        reader.file.seek(SeekFrom::Start(
+        reader.read_at(
             group.offset + offset as u64 * u64::from(self.width),
-        ))?;
-        reader.file.read_exact(&mut raw)?;
+            &mut raw,
+        )?;
         let mut input = Decoder(&raw);
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
@@ -469,28 +493,86 @@ impl Catalog {
         Ok(out)
     }
 
+    // The index contains 16-byte keys followed by aligned 2/4-byte ordinals.
+    // Cache pages separately from compressed data, not the entire directory.
+    fn read_index(
+        &self,
+        reader: &mut Reader,
+        offset: usize,
+        dest: &mut [u8],
+    ) -> anyhow::Result<()> {
+        const PAGE: usize = 4096;
+        let limit = self.count as usize * (16 + self.width as usize);
+        let base = offset / PAGE * PAGE;
+        let pos = offset - base;
+        ensure!(
+            offset + dest.len() <= limit && pos + dest.len() <= PAGE,
+            "电台 ID 索引越界"
+        );
+        if let Some(index) = reader
+            .index_pages
+            .iter()
+            .position(|(start, _)| *start == base)
+        {
+            if index != 0 {
+                let page = reader.index_pages.remove(index).expect("known index page");
+                reader.index_pages.push_front(page);
+            }
+        } else {
+            let mut bytes = vec![0; PAGE.min(limit - base)];
+            reader.read_at(self.ids_offset + base as u64, &mut bytes)?;
+            reader.index_pages.push_front((base, bytes));
+            reader.index_pages.truncate(4);
+        }
+        dest.copy_from_slice(&reader.index_pages[0].1[pos..pos + dest.len()]);
+        Ok(())
+    }
+
+    fn fill_uuid(&self, ordinal: u32, station: &mut RadioStation) -> anyhow::Result<()> {
+        if station.uuid.is_empty() {
+            let mut id = [0; 16];
+            self.read_index(&mut self.reader.lock(), ordinal as usize * 16, &mut id)?;
+            station.uuid = uuid::Uuid::from_bytes(id).to_string();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn domestic_count(&self) -> anyhow::Result<usize> {
+        self.domestic
+            .get_or_try_init(|| {
+                if let Some(count) = self.meta.get("domestic_count") {
+                    let count = count.parse::<usize>().context("电台地区统计无效")?;
+                    ensure!(count <= self.count as usize, "电台地区统计越界");
+                    return Ok(count);
+                }
+                // A legacy generation has no count. Scan summaries once without
+                // looking up UUIDs. Group postings can overlap or be overridden.
+                let mut total = 0;
+                for ordinal in 0..self.count {
+                    total +=
+                        usize::from(self.with_row(ordinal, false, decode_summary)?.is_domestic);
+                }
+                Ok(total)
+            })
+            .copied()
+    }
+
     pub fn find(&self, id: &str) -> anyhow::Result<Option<u32>> {
         let key = id_key(id);
         let mut reader = self.reader.lock();
         let (mut low, mut high) = (0, self.count);
         while low < high {
             let mid = low + (high - low) / 2;
-            reader.file.seek(SeekFrom::Start(
-                self.ids_offset
-                    + u64::from(self.count) * 16
-                    + u64::from(mid) * u64::from(self.width),
-            ))?;
             let mut encoded = [0u8; 4];
-            reader
-                .file
-                .read_exact(&mut encoded[..self.width as usize])?;
+            self.read_index(
+                &mut reader,
+                self.count as usize * 16 + mid as usize * self.width as usize,
+                &mut encoded[..self.width as usize],
+            )?;
             let ordinal = u32::from_le_bytes(encoded);
             ensure!(ordinal < self.count, "电台 ID 序号越界");
-            reader
-                .file
-                .seek(SeekFrom::Start(self.ids_offset + u64::from(ordinal) * 16))?;
             let mut row = [0; 16];
-            reader.file.read_exact(&mut row)?;
+            self.read_index(&mut reader, ordinal as usize * 16, &mut row)?;
             match row.cmp(&key) {
                 std::cmp::Ordering::Less => low = mid + 1,
                 std::cmp::Ordering::Greater => high = mid,
@@ -519,14 +601,26 @@ impl Catalog {
             block.summary
         };
         let mut reader = self.reader.lock();
-        if reader.cache.as_ref().map(|c| c.0) != Some(chunk.offset) {
+        if let Some(position) = reader
+            .cache
+            .iter()
+            .position(|(offset, _)| *offset == chunk.offset)
+        {
+            if position > 0 {
+                let entry = reader
+                    .cache
+                    .remove(position)
+                    .expect("cache position exists");
+                reader.cache.push_front(entry);
+            }
+        } else {
             let mut packed = vec![0; chunk.packed as usize];
-            reader.file.seek(SeekFrom::Start(chunk.offset))?;
-            reader.file.read_exact(&mut packed)?;
+            reader.read_at(chunk.offset, &mut packed)?;
             let raw = decompress(&packed, chunk.raw as usize, BLOCK_BYTES)?;
-            reader.cache = Some((chunk.offset, raw));
+            reader.cache.push_front((chunk.offset, raw));
+            reader.cache.truncate(BLOCK_CACHE_SLOTS);
         }
-        let mut input = Decoder(&reader.cache.as_ref().unwrap().1);
+        let mut input = Decoder(&reader.cache.front().expect("chunk cache is populated").1);
         for _ in block.start..ordinal {
             let n = input.u32()? as usize;
             input.take(n)?;
@@ -540,15 +634,7 @@ impl Catalog {
 
     pub fn summary(&self, ordinal: u32) -> anyhow::Result<RadioStation> {
         let mut station = self.with_row(ordinal, false, decode_summary)?;
-        if station.uuid.is_empty() {
-            let mut reader = self.reader.lock();
-            reader
-                .file
-                .seek(SeekFrom::Start(self.ids_offset + u64::from(ordinal) * 16))?;
-            let mut id = [0; 16];
-            reader.file.read_exact(&mut id)?;
-            station.uuid = uuid::Uuid::from_bytes(id).to_string();
-        }
+        self.fill_uuid(ordinal, &mut station)?;
         Ok(station)
     }
 
@@ -576,8 +662,7 @@ impl Catalog {
         let mut reader = self.reader.lock();
         let mut read = |chunk: Chunk| -> anyhow::Result<Vec<u8>> {
             let mut packed = vec![0; chunk.packed as usize];
-            reader.file.seek(SeekFrom::Start(chunk.offset))?;
-            reader.file.read_exact(&mut packed)?;
+            reader.read_at(chunk.offset, &mut packed)?;
             decompress(&packed, chunk.raw as usize, BLOCK_BYTES)
         };
         let summaries = read(block.summary)?;
@@ -591,15 +676,7 @@ impl Catalog {
             let mut summary = Decoder(s.take(n)?);
             let mut station = decode_summary(&mut summary)?;
             summary.end()?;
-            if station.uuid.is_empty() {
-                let mut reader = self.reader.lock();
-                reader
-                    .file
-                    .seek(SeekFrom::Start(self.ids_offset + u64::from(ordinal) * 16))?;
-                let mut id = [0; 16];
-                reader.file.read_exact(&mut id)?;
-                station.uuid = uuid::Uuid::from_bytes(id).to_string();
-            }
+            self.fill_uuid(ordinal, &mut station)?;
             let n = d.u32()? as usize;
             let mut detail = Decoder(d.take(n)?);
             let (curated, user_curated) = decode_details(&mut detail, &mut station)?;
@@ -632,6 +709,7 @@ impl Catalog {
         let mut details = Vec::new();
         let mut chunk_count = 0;
         let mut count = 0u32;
+        let mut domestic = 0u32;
         let mut ids = Vec::new();
         let mut keys = Vec::new();
         let mut postings: BTreeMap<(u8, String), BTreeMap<u32, u64>> = BTreeMap::new();
@@ -692,6 +770,7 @@ impl Catalog {
                         .or_insert(position);
                 }
             }
+            domestic += u32::from(record.station.is_domestic);
             count += 1;
             chunk_count += 1;
         }
@@ -763,8 +842,10 @@ impl Catalog {
             put_u64(&mut metadata, group.offset);
             put_u32(&mut metadata, group.count);
         }
+        let mut meta = meta.clone();
+        meta.insert("domestic_count".into(), domestic.to_string());
         put_u32(&mut metadata, meta.len() as u32);
-        for (key, value) in meta {
+        for (key, value) in &meta {
             put_str(&mut metadata, key)?;
             put_str(&mut metadata, value)?;
         }
@@ -886,6 +967,46 @@ mod tests {
             .find(|g| g.category == RadioCategory::Recommended)
             .unwrap();
         assert_eq!(catalog.ordinals(group, 63, 3).unwrap(), [63, 64, 65]);
+        drop(catalog);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn catalog_index_eviction_and_legacy_counts_preserve_exact_identity() {
+        let path = path();
+        let rows = (0..1100u128).rev().map(|n| {
+            Ok(Record {
+                station: RadioStation {
+                    uuid: uuid::Uuid::from_u128(n).to_string(),
+                    is_domestic: n % 3 == 0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        });
+        let mut catalog = Catalog::write(
+            &path,
+            rows,
+            &BTreeMap::from([("domestic_count".into(), "100".into())]),
+        )
+        .unwrap();
+        assert_eq!(
+            catalog.meta.remove("domestic_count").as_deref(),
+            Some("367")
+        );
+        // Simulate a pre-count generation. Metadata may be absent, and a
+        // station's flag need not agree with manually assigned groups.
+        CATALOG_READS.set(0);
+        assert_eq!(catalog.domestic_count().unwrap(), 367);
+        assert_eq!(CATALOG_READS.replace(0), catalog.blocks.len());
+        assert_eq!(catalog.domestic_count().unwrap(), 367);
+        assert_eq!(CATALOG_READS.get(), 0);
+        for i in [0, 255, 256, 511, 512, 768, 1024, 1099, 0] {
+            let expected = uuid::Uuid::from_u128(1099 - i as u128).to_string();
+            assert_eq!(catalog.find(&expected).unwrap(), Some(i));
+            assert_eq!(catalog.summary(i).unwrap().uuid, expected);
+        }
+        assert!(catalog.reader.lock().index_pages.len() <= 4);
         drop(catalog);
         std::fs::remove_file(path).unwrap();
     }

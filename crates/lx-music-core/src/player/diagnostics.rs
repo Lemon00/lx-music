@@ -17,6 +17,8 @@ pub struct RadioRoutes {
     pub generation: u64,
     #[serde(skip)]
     pub candidates: Vec<ResolvedStream>,
+    #[serde(skip)]
+    pub persist_urls: Vec<Option<String>>,
     pub active: Option<usize>,
     pub preferred: Option<usize>,
     pub phase: String,
@@ -100,21 +102,37 @@ impl Player {
         if routes.generation != generation {
             return;
         }
-        let Some(candidate) = routes.candidates.get(index) else {
+        if index >= routes.candidates.len() {
             return;
-        };
-        if phase == "已连接" {
-            if self
-                .db
-                .try_set_kv(
-                    &format!("radio_route:{}", routes.station_id),
-                    &candidate.url,
-                )
-                .is_err()
+        }
+        // A fallback may not provide ICY at all; don't keep the failed
+        // attempt's title in the dock, desktop lyrics or MPRIS metadata.
+        if phase == "连接中" && self.radio_live_title.lock().take().is_some() {
+            self.emit(super::PlayerEvent::LiveMeta(String::new()));
+        }
+        // Neither reaching prebuffer nor accepting the sink proves ongoing
+        // playback. Only the decoder's consumption milestone can promote a route.
+        if phase == "播放稳定" {
+            if routes.active != Some(index) || routes.attempt != attempt || routes.phase != "已连接"
             {
-                self.diagnose("电台线路", "成功线路未能保存");
+                return;
             }
-            routes.preferred = Some(index);
+            if routes.preferred != Some(index) {
+                let url = routes
+                    .persist_urls
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .unwrap_or(&routes.candidates[index].url);
+                if self
+                    .db
+                    .try_set_kv(&format!("radio_route:{}", routes.station_id), url)
+                    .is_ok()
+                {
+                    routes.preferred = Some(index);
+                } else {
+                    self.diagnose("电台线路", "成功线路未能保存");
+                }
+            }
         }
         routes.active = Some(index);
         routes.attempt = attempt;
@@ -123,6 +141,34 @@ impl Player {
             "电台线路",
             format!("线路 {} · 第 {} 次 · {}", index + 1, attempt, phase),
         );
+    }
+
+    pub(super) fn add_radio_route(
+        &self,
+        generation: u64,
+        parent: usize,
+        candidate: ResolvedStream,
+    ) -> usize {
+        let _control = self.control.lock();
+        let mut routes = self.radio_routes.lock();
+        if routes.generation != generation {
+            return parent;
+        }
+        if let Some(index) = routes
+            .candidates
+            .iter()
+            .position(|existing| existing.url == candidate.url)
+        {
+            return index;
+        }
+        let persist_url = routes
+            .persist_urls
+            .get(parent)
+            .and_then(Clone::clone)
+            .or_else(|| routes.candidates.get(parent).map(|route| route.url.clone()));
+        routes.candidates.push(candidate);
+        routes.persist_urls.push(persist_url);
+        routes.candidates.len() - 1
     }
 
     pub fn radio_routes(&self) -> RadioRoutes {
@@ -150,9 +196,16 @@ impl Player {
         let candidate = routes
             .candidates
             .get(index)
+            .cloned()
             .ok_or_else(|| anyhow::anyhow!("线路不存在"))?;
+        let persist_url = routes
+            .persist_urls
+            .get(index)
+            .and_then(Clone::clone)
+            .unwrap_or_else(|| candidate.url.clone());
         self.db
-            .try_set_kv(&format!("radio_route:{station_id}"), &candidate.url)?;
+            .try_set_kv(&format!("radio_route:{station_id}"), &persist_url)?;
+        *self.radio_route_override.lock() = Some((candidate, persist_url));
         self.radio_routes.lock().preferred = Some(index);
         self.diagnose("电台线路", format!("手动选择线路 {}", index + 1));
         if self.desired_playing.load(Ordering::Relaxed) {
@@ -165,6 +218,51 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn playlist_child_route_keeps_parent_preference_and_supports_manual_selection() {
+        let db = crate::test_support::TestDb::new();
+        let player = super::super::tests::player(&db);
+        let parent = ResolvedStream {
+            url: "https://radio.test/list.pls".into(),
+            kind: StreamKind::Progressive,
+        };
+        let child = ResolvedStream {
+            url: "https://cdn.test/live-aac".into(),
+            kind: StreamKind::Progressive,
+        };
+        player.load_gen.store(7, Ordering::Relaxed);
+        *player.radio_routes.lock() = RadioRoutes {
+            station_id: "station".into(),
+            generation: 7,
+            candidates: vec![parent.clone()],
+            persist_urls: vec![None],
+            ..Default::default()
+        };
+        let child_index = player.add_radio_route(7, 0, child.clone());
+        player.update_radio_route(7, child_index, 1, "已连接");
+        assert!(db.db().get_kv("radio_route:station").is_none());
+        player.update_radio_route(7, child_index, 1, "连接中断");
+        player.update_radio_route(7, child_index, 1, "播放稳定");
+        player.update_radio_route(7, child_index, 2, "已连接");
+        player.update_radio_route(7, child_index, 1, "播放稳定");
+        assert!(db.db().get_kv("radio_route:station").is_none());
+        player.update_radio_route(7, child_index, 2, "播放稳定");
+        assert_eq!(db.db().get_kv("radio_route:station").unwrap(), parent.url);
+
+        *player.active_radio.lock() = Some(Arc::new(RadioStation {
+            uuid: "station".into(),
+            ..Default::default()
+        }));
+        player
+            .select_radio_route("station", 7, child_index)
+            .unwrap();
+        assert_eq!(db.db().get_kv("radio_route:station").unwrap(), parent.url);
+        assert_eq!(
+            player.radio_route_override.lock().as_ref().unwrap().0,
+            child
+        );
+    }
+
     #[test]
     fn diagnostic_labels_never_expose_credentials_or_signed_urls() {
         assert_eq!(

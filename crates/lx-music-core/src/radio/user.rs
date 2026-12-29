@@ -5,19 +5,24 @@ use anyhow::{ensure, Context};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"LXRUSER1";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Default)]
 pub(crate) struct UserData {
-    pub favorites: BTreeMap<String, u64>,
+    pub favorites: Arc<BTreeMap<String, u64>>,
     pub recent: BTreeMap<String, (u64, u64)>,
     pub snapshots: BTreeMap<String, Record>,
     pub sequence: u64,
 }
 
 impl UserData {
+    pub fn favorites_mut(&mut self) -> &mut BTreeMap<String, u64> {
+        Arc::make_mut(&mut self.favorites)
+    }
+
     pub fn tick(&mut self) -> u64 {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -84,7 +89,7 @@ impl UserData {
         for _ in 0..n {
             let id = input.string()?;
             ensure!(
-                user.favorites.insert(id, input.u64()?).is_none(),
+                user.favorites_mut().insert(id, input.u64()?).is_none(),
                 "重复的电台收藏"
             );
         }
@@ -127,7 +132,7 @@ impl UserData {
         let mut raw = Vec::new();
         binary::put_u64(&mut raw, self.sequence);
         binary::put_u32(&mut raw, self.favorites.len() as u32);
-        for (id, time) in &self.favorites {
+        for (id, time) in self.favorites.iter() {
             binary::put_str(&mut raw, id)?;
             binary::put_u64(&mut raw, *time);
         }

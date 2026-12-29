@@ -27,7 +27,8 @@ pub struct RadioState {
     pub loading: bool,
     pub syncing: bool,
     pub last_revision: u64,
-    pub add_name: String,
+    pub draft: CustomStationInput,
+    pub preview_group: Option<usize>,
 }
 
 impl Default for RadioState {
@@ -52,7 +53,8 @@ impl Default for RadioState {
             loading: false,
             syncing: false,
             last_revision: 0,
-            add_name: String::new(),
+            draft: CustomStationInput::default(),
+            preview_group: None,
         }
     }
 }
@@ -76,6 +78,9 @@ impl App {
     }
 
     fn load_radio_page(&mut self, page: u32, paging: bool) {
+        if self.radio.online || self.radio.groups.is_empty() {
+            self.radio.preview_group = None;
+        }
         let gen = self
             .radio_gen
             .fetch_add(1, Ordering::Relaxed)
@@ -202,7 +207,14 @@ impl App {
                 return;
             }
         };
-        if cat == self.radio.category() && !online {
+        if !online {
+            // The user can move the rail while a refresh is in flight. Its
+            // returned order is not necessarily the order they navigated.
+            self.radio.preview_group = self
+                .radio
+                .preview_group
+                .and_then(|idx| self.radio.groups.get(idx))
+                .and_then(|preview| groups.iter().position(|g| g.name == preview.name));
             self.radio.groups = groups;
             self.radio.group_idx = self
                 .radio
@@ -227,23 +239,42 @@ impl App {
             .min(self.radio.stations.len().saturating_sub(1));
     }
 
+    fn commit_radio_group(&mut self) {
+        self.radio.focus_right = true;
+        if let Some(idx) = self
+            .radio
+            .preview_group
+            .take()
+            .filter(|&i| i != self.radio.group_idx)
+        {
+            self.radio.group_idx = idx;
+            self.radio.page = 1;
+            self.radio.station_idx = 0;
+            self.refresh_radio();
+        }
+    }
+
     pub fn handle_radio_key(&mut self, key: KeyEvent) {
         let cat = self.radio.category();
         let has_rail = cat.has_groups() && !self.radio.online;
         match key.code {
-            KeyCode::Esc if !self.radio.query.is_empty() => {
+            KeyCode::Esc if self.radio.preview_group.is_none() && !self.radio.query.is_empty() => {
                 self.radio.query.clear();
                 self.radio.page = 1;
                 self.radio.station_idx = 0;
                 self.refresh_radio();
             }
             KeyCode::Tab | KeyCode::Char('h') if has_rail && !self.radio.groups.is_empty() => {
-                self.radio.focus_right = !self.radio.focus_right;
+                if self.radio.focus_right {
+                    self.radio.focus_right = false;
+                } else {
+                    self.commit_radio_group();
+                }
             }
             KeyCode::Char('l')
                 if has_rail && !self.radio.focus_right && !self.radio.groups.is_empty() =>
             {
-                self.radio.focus_right = true;
+                self.commit_radio_group();
             }
             KeyCode::Char('c') => {
                 self.radio.cat_idx = (self.radio.cat_idx + 1) % RadioCategory::ALL.len();
@@ -270,7 +301,7 @@ impl App {
             KeyCode::Char('R') => self.start_radio_sync(SyncKind::Reclassify),
             KeyCode::Char('a') => {
                 self.input_buf.clear();
-                self.radio.add_name.clear();
+                self.radio.draft = CustomStationInput::default();
                 self.input_mode = InputMode::RadioAddName;
             }
             KeyCode::Char(']') | KeyCode::PageDown
@@ -281,38 +312,26 @@ impl App {
             KeyCode::Char('[') | KeyCode::PageUp if !self.radio.loading && self.radio.page > 1 => {
                 self.load_radio_page(self.radio.page - 1, true);
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
+                let down = matches!(key.code, KeyCode::Down | KeyCode::Char('j'));
+                let move_index = |idx: usize, len: usize| {
+                    if down {
+                        (idx + 1) % len
+                    } else {
+                        (idx + len - 1) % len
+                    }
+                };
                 if !has_rail || self.radio.focus_right {
-                    let len = self.radio.stations.len();
-                    if len > 0 {
-                        self.radio.station_idx = (self.radio.station_idx + 1) % len;
+                    if !self.radio.stations.is_empty() {
+                        self.radio.station_idx =
+                            move_index(self.radio.station_idx, self.radio.stations.len());
                     }
-                } else {
-                    let len = self.radio.groups.len();
-                    if len > 0 {
-                        self.radio.group_idx = (self.radio.group_idx + 1) % len;
-                        self.radio.page = 1;
-                        self.radio.station_idx = 0;
-                        self.refresh_radio();
-                    }
+                } else if !self.radio.groups.is_empty() {
+                    let idx = self.radio.preview_group.unwrap_or(self.radio.group_idx);
+                    self.radio.preview_group = Some(move_index(idx, self.radio.groups.len()));
                 }
             }
-            KeyCode::Up | KeyCode::Char('k') => {
-                if !has_rail || self.radio.focus_right {
-                    let len = self.radio.stations.len();
-                    if len > 0 {
-                        self.radio.station_idx = (self.radio.station_idx + len - 1) % len;
-                    }
-                } else {
-                    let len = self.radio.groups.len();
-                    if len > 0 {
-                        self.radio.group_idx = (self.radio.group_idx + len - 1) % len;
-                        self.radio.page = 1;
-                        self.radio.station_idx = 0;
-                        self.refresh_radio();
-                    }
-                }
-            }
+            KeyCode::Esc if self.radio.preview_group.is_some() => self.radio.preview_group = None,
             KeyCode::Enter => {
                 if !has_rail || self.radio.focus_right {
                     if !self.radio.stations.is_empty() {
@@ -321,7 +340,7 @@ impl App {
                             .play_radio_index(self.radio.stations.clone(), self.radio.station_idx);
                     }
                 } else {
-                    self.radio.focus_right = true;
+                    self.commit_radio_group();
                 }
             }
             KeyCode::Char('f') => {
@@ -355,14 +374,8 @@ impl App {
         }
     }
 
-    pub fn submit_custom_radio(&mut self, url: String) {
-        let input = CustomStationInput {
-            name: self.radio.add_name.clone(),
-            url,
-            country: "China".into(),
-            tags: String::new(),
-            favicon: String::new(),
-        };
+    pub fn submit_custom_radio(&mut self) {
+        let input = std::mem::take(&mut self.radio.draft);
         match self.state.radio.add_custom_station(&input) {
             Ok(station) => {
                 self.show_toast(format!("已添加自定义电台: {}", station.name));

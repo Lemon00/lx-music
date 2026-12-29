@@ -16,10 +16,13 @@ pub(super) fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
     // Also install these optional indexes on existing v2 databases.
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_download_status ON download_list(status);
+        CREATE INDEX IF NOT EXISTS idx_music_list_ord ON my_list_music_info_order(list_id, ord);
         CREATE INDEX IF NOT EXISTS idx_music_search ON my_list_music_info(list_id, id, name, singer, album);
         CREATE INDEX IF NOT EXISTS idx_local_song_path ON my_list_music_info(id, file_path)
         WHERE source='local' AND file_path IS NOT NULL;",
     )?;
+    // Additive, rebuildable extension: existing v2 clients can still open the library.
+    folders::install(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -141,6 +144,15 @@ mod tests {
             migrate(&mut conn).unwrap();
             let count: usize = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_download_status','idx_local_song_path')", [], |row| row.get(0)).unwrap();
             assert_eq!(count, 2);
+            for end in ["MIN", "MAX"] {
+                let plan: String = conn.query_row(&format!(
+                    "EXPLAIN QUERY PLAN SELECT COALESCE({end}(ord),0) FROM my_list_music_info_order WHERE list_id=?"
+                ), [LIST_LOCAL], |row| row.get(3)).unwrap();
+                assert!(
+                    plan.contains("SEARCH") && plan.contains("idx_music_list_ord"),
+                    "{plan}"
+                );
+            }
         }
     }
 

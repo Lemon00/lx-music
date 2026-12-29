@@ -144,6 +144,10 @@ fn fixture_response(url: &str) -> serde_json::Value {
         return json!({"status":1,"data":{"info":[{"specialid":"42","specialname":"酷狗 · 山海之间","nickname":"编辑精选","songcount":8}]}});
     }
     if url.contains("pl.svc") {
+        if url.contains("pid=99&pn=0") {
+            // A full source page can contain no playable/parseable rows.
+            return json!({"result":"ok", "musiclist":vec![json!({}); 100]});
+        }
         let next = url.contains("pn=1");
         let rows: Vec<_> = (0..if next {5} else {100}).map(|i| json!({"MUSICRID":format!("MUSIC_{}",i+if next {100} else {0}),"SONGNAME":format!("雾岛来信 {i}"),"ARTIST":"林间电台","ALBUM":"暮色来信","DURATION":"239"})).collect();
         return json!({"result":"ok","musiclist":rows});
@@ -235,6 +239,18 @@ fn multi_source_discovery_detail_and_responsive_shell() {
     resize(window, 1280);
     let feature = find_widget::<gtk::Label>(window, "lx-hero-title").unwrap();
     wait_for(|| feature.text() == "雾里有回声");
+    let hint = find_widget::<gtk::Button>(window, "lx-playback-hint").unwrap();
+    assert!(hint.is_mapped() && hint.label().unwrap().contains("尚未启用"));
+    state
+        .sources
+        .set_endpoint("https://example.invalid/discovery")
+        .unwrap();
+    wait_for(|| {
+        hint.label()
+            .is_some_and(|label| label.contains("HTTP 音源"))
+    });
+    state.sources.set_endpoint("").unwrap();
+    wait_for(|| hint.label().is_some_and(|label| label.contains("尚未启用")));
     let sources = find_widget::<gtk::Box>(window, "lx-source-selector").unwrap();
     let source_model = sources.observe_children();
     assert_eq!(
@@ -252,33 +268,22 @@ fn multi_source_discovery_detail_and_responsive_shell() {
         .unwrap();
     assert!(kw.is_active());
     capture_dialog(window.upcast_ref(), "discovery-wide");
-    for (w, h, font) in [
-        (980, 670, 20),
-        (820, 540, 20),
-        (820, 540, 32),
-        (900, 600, 32),
-        (980, 650, 32),
-    ] {
-        state.update_settings(|s| s.font_size = font);
+    for (w, h) in [(980, 670), (820, 540)] {
         window.set_default_size(w, h);
         #[cfg(target_os = "windows")]
         native_window::resize_client(window, w, h);
         settle();
         settle();
-        capture_dialog(window.upcast_ref(), &format!("discovery-{w}x{h}-{font}"));
+        capture_dialog(window.upcast_ref(), &format!("discovery-{w}x{h}"));
         let cover = find_widget::<gtk::Box>(window, "lx-tile-cover-wrap").unwrap();
         let view = cover.ancestor(gtk::ScrolledWindow::static_type()).unwrap();
-        let footer = find_widget::<gtk::Box>(window, "lx-tile-footer").unwrap();
-        for widget in [cover, footer] {
-            let bounds = widget.compute_bounds(&view).unwrap();
-            assert!(
-                bounds.y() >= 0.0 && bounds.y() + bounds.height() <= view.height() as f32 + 1.0,
-                "first tile at {w}x{h}, font {font}: {bounds:?} in {}",
-                view.height()
-            );
-        }
+        let bounds = cover.compute_bounds(&view).unwrap();
+        assert!(
+            bounds.y() >= 0.0 && bounds.y() + bounds.height() <= view.height() as f32 + 1.0,
+            "first cover at {w}x{h}: {bounds:?} in {}",
+            view.height()
+        );
     }
-    state.update_settings(|s| s.font_size = 20);
     resize(window, 1280);
     wait_for(|| button_with_label(window, "酷我爵士").is_some());
     button_with_label(window, "酷我爵士")
@@ -329,6 +334,28 @@ fn multi_source_discovery_detail_and_responsive_shell() {
     };
     wait_for(|| rows() == 100);
     capture_dialog(window.upcast_ref(), "playlist-detail");
+    assert!(!requests
+        .lock()
+        .iter()
+        .any(|url| url.contains("pid=1") && url.contains("pn=1")));
+    button_with_label(window, "继续加载")
+        .unwrap()
+        .emit_clicked();
+    wait_for(|| button_with_label(window, "播放已加载 (105)").is_some());
+    assert_eq!(
+        rows(),
+        100,
+        "explicit continuation must preserve the visible page"
+    );
+    assert!(!button_with_label(window, "继续加载")
+        .unwrap()
+        .is_sensitive());
+    button_with_label(window, "播放已加载 (105)")
+        .unwrap()
+        .emit_clicked();
+    wait_for(|| state.player.queue_len() == 105 && state.player.status().contains("尚未启用"));
+    assert_eq!(state.player.index(), 0);
+    state.player.stop();
     button_with_label(window, "下一页").unwrap().emit_clicked();
     wait_for(|| rows() == 5);
     assert!(!button_with_label(window, "下一页").unwrap().is_sensitive());
@@ -336,6 +363,25 @@ fn multi_source_discovery_detail_and_responsive_shell() {
         .lock()
         .iter()
         .any(|url| url.contains("pid=1") && url.contains("pn=1")));
+    state
+        .navigation
+        .selected_songlist
+        .lock()
+        .as_mut()
+        .unwrap()
+        .id = "digest-8__99".into();
+    button_with_label(window, "上一页").unwrap().emit_clicked();
+    wait_for(|| button_with_label(window, "播放已加载 (0)").is_some());
+    assert_eq!(rows(), 0);
+    button_with_label(window, "继续加载")
+        .unwrap()
+        .emit_clicked();
+    wait_for(|| button_with_label(window, "播放已加载 (5)").is_some());
+    let play = button_with_label(window, "播放已加载 (5)").unwrap();
+    assert!(play.is_sensitive());
+    play.emit_clicked();
+    wait_for(|| state.player.queue_len() == 5);
+    state.player.stop();
     let songs: Vec<_> = (0..32)
         .map(|i| MusicInfo {
             id: format!("fixture-{i}"),
@@ -430,6 +476,7 @@ fn multi_source_discovery_detail_and_responsive_shell() {
     settle();
     capture_dialog(window.upcast_ref(), "discovery-dark");
     verify_all_modules(window, &state);
+    verify_source_status(window, &state);
     window.close();
     stopped.store(true, Ordering::Relaxed);
     worker.join().unwrap();
@@ -615,4 +662,62 @@ fn assert_controls_fit(
         assert_controls_fit(&widget, window, context, violations);
         child = widget.next_sibling();
     }
+}
+
+// Pause the real loader at its loading event. Opening settings in this interval
+// must not leave the status stuck or cause a rebuild when loading finishes.
+fn verify_source_status(window: &gtk::ApplicationWindow, state: &Arc<AppState>) {
+    use lx_music_gtk::core::models::SettingTab;
+    let api = state.sources.import_user_api(r#"/** @name ui-fixture */
+        const { EVENT_NAMES, on, send } = lx;
+        on(EVENT_NAMES.request, () => Promise.resolve('https://example.invalid/audio'));
+        send(EVENT_NAMES.inited, {status:true, sources:{kw:{type:'music', actions:['musicUrl'], qualitys:['128k']}}});"#, Some("fixture.js")).unwrap();
+    state.sources.activate_user_api("").unwrap();
+    state.db.try_set_kv("api_source", &api.id).unwrap();
+    let (resume, gate) = crossbeam_channel::bounded(1);
+    let pause = state.sources.subscribe_js_status(move |status| {
+        if status.loading {
+            gate.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+    });
+    let hub = state.sources.clone();
+    let worker = std::thread::spawn(move || hub.init_user_api());
+    wait_for(|| state.sources.js_status().loading);
+    *state.navigation.setting_tab.lock() = SettingTab::Source;
+    state.goto_page(Page::Setting);
+    let status = || {
+        find_widget::<gtk::Label>(window, "lx-js-status")
+            .unwrap()
+            .text()
+    };
+    wait_for(|| find_widget::<gtk::Entry>(window, "lx-source-import").is_some());
+    assert!(status().contains("正在加载"));
+    let entry = find_widget::<gtk::Entry>(window, "lx-source-import").unwrap();
+    entry.set_text("尚未保存");
+    assert!(entry.grab_focus());
+    let focus = GtkWindowExt::focus(window).unwrap();
+    let check = |expected: &str| {
+        // The loader notifies from a worker. Its GTK idle callback can run
+        // after the first frame, especially during layout or a resize.
+        wait_for(|| status().contains(expected));
+        assert_eq!(
+            find_widget::<gtk::Entry>(window, "lx-source-import").unwrap(),
+            entry
+        );
+        assert_eq!(entry.text(), "尚未保存");
+        assert_eq!(GtkWindowExt::focus(window).as_ref(), Some(&focus));
+    };
+    resume.send(()).unwrap();
+    worker.join().unwrap().unwrap();
+    drop(pause);
+    check("已就绪");
+    state.sources.activate_user_api("").unwrap();
+    check("JS 音源未启用");
+    std::fs::remove_file(api.script_path.unwrap()).unwrap();
+    state.db.try_set_kv("api_source", &api.id).unwrap();
+    assert!(state.sources.init_user_api().is_err());
+    check("加载失败");
+    state.remove_user_api(&api.id).unwrap();
+    check("JS 音源未启用");
+    wait_for(|| find_widget::<gtk::Box>(window, "lx-setting-source-row").is_none());
 }

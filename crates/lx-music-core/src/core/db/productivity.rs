@@ -260,30 +260,86 @@ impl Db {
         &self,
         changes: &[(String, String, String)],
     ) -> anyhow::Result<usize> {
+        self.relink_verified(changes, None, None, None)
+            .map(|_| changes.len())
+    }
+    pub(crate) fn relink_verified(
+        &self,
+        changes: &[(String, String, String)],
+        fingerprints: Option<&[&str]>,
+        mapping: Option<(i64, &[Vec<String>])>,
+        moved_root: Option<(&str, &str)>,
+    ) -> anyhow::Result<i64> {
         anyhow::ensure!(changes.len() <= 500, "一次最多重新定位 500 首");
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        let mut count = 0;
-        for (id, old, new) in changes {
-            let occupied: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM my_list_music_info WHERE source='local' AND file_path=?1 AND id<>?2)",
-                params![new, id], |row| row.get(0),
-            )?;
-            anyhow::ensure!(!occupied, "候选文件已关联其他歌曲，请重新预览");
-            let changed = tx.execute(
-                "UPDATE my_list_music_info SET file_path=?1 WHERE id=?2 AND file_path=?3 AND source='local'",
-                params![new, id, old],
-            )?;
-            anyhow::ensure!(changed > 0, "曲库已变化，请重新预览");
-            tx.execute("UPDATE listening_history SET music_json=json_set(music_json,'$.file_path',?1) WHERE music_id=?2 AND json_extract(music_json,'$.file_path')=?3",params![new,id,old])?;
-            count += 1;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some((expected, aliases)) = mapping {
+            anyhow::ensure!(
+                folders::revision(&tx)? == expected && aliases.len() == changes.len(),
+                "目录或曲库已更新，请重新预览"
+            );
         }
+        for (index, (id, old, new)) in changes.iter().enumerate() {
+            // Root previews check normalized destination ownership at this epoch.
+            // Manual selections must check the live transaction, including
+            // destinations just claimed earlier in this batch.
+            anyhow::ensure!(
+                !Self::occupied(&tx, new, id, mapping.is_none())?,
+                "候选文件已关联其他歌曲，请重新预览"
+            );
+            let aliases = mapping.map_or(&[][..], |(_, paths)| paths[index].as_slice());
+            for old in std::iter::once(old).chain(aliases) {
+                if let Some(fps) = fingerprints {
+                    let mismatch = tx
+                        .prepare_cached(
+                            "SELECT 1 FROM my_list_music_info WHERE id=? AND file_path=?
+                         AND source='local' AND json_extract(meta,'$.lxLocalFingerprint') IS NOT ?",
+                        )?
+                        .exists(params![id, old, fps[index]])?;
+                    anyhow::ensure!(!mismatch, "曲库指纹已变化，请重新预览");
+                }
+                let changed = tx
+                    .prepare_cached(
+                        "UPDATE my_list_music_info SET file_path=?1
+                     WHERE id=?2 AND file_path=?3 AND source='local'",
+                    )?
+                    .execute(params![new, id, old])?;
+                anyhow::ensure!(changed > 0, "曲库已变化，请重新预览");
+                tx.prepare_cached(
+                    "UPDATE listening_history SET music_json=json_set(music_json,'$.file_path',?1)
+                     WHERE music_id=?2 AND json_extract(music_json,'$.file_path')=?3",
+                )?
+                .execute(params![new, id, old])?;
+                tx.prepare_cached(
+                    "UPDATE kv SET v=json_set(v,'$.music.file_path',?1) WHERE k=?2 AND CASE WHEN json_valid(v)
+                     THEN json_extract(v,'$.music.id')=?3 AND json_extract(v,'$.music.file_path')=?4 END"
+                )?.execute(params![new, backup::PLAYBACK_SESSION_KEY, id, old])?;
+            }
+        }
+        if let Some((old, new)) = moved_root {
+            // Only switch a remembered root after a clean final batch. Do not
+            // register paths from an old backup without the user's opt-in.
+            if tx.execute(
+                "DELETE FROM music_folders WHERE key=?",
+                [super::folders::path_key(old)],
+            )? > 0
+            {
+                tx.execute(
+                    "INSERT OR IGNORE INTO music_folders(key,path) VALUES(?,?)",
+                    params![super::folders::path_key(new), new],
+                )?;
+                tx.execute("UPDATE folder_epoch SET revision=revision+1", [])?;
+            }
+        }
+        // Read our own epoch before releasing the writer: a peer can commit
+        // immediately afterwards and must invalidate the next batch.
+        let revision = folders::revision(&tx)?;
         tx.commit()?;
         drop(conn);
-        if count > 0 {
+        if !changes.is_empty() {
             self.bump();
         }
-        Ok(count)
+        Ok(revision)
     }
 }
 
@@ -439,6 +495,32 @@ mod tests {
             .0
             .is_empty());
     }
+    #[test]
+    fn changed_fingerprint_in_one_copy_rolls_back_earlier_updates() {
+        let fixture = crate::test_support::TestDb::new();
+        let db = fixture.db();
+        let songs = ["one", "two"].map(|id| MusicInfo {
+            id: id.into(),
+            source: Source::Local,
+            file_path: Some(format!("old/{id}")),
+            meta: Some(serde_json::json!({"lxLocalFingerprint": "original"})),
+            ..Default::default()
+        });
+        db.add_musics(LIST_LOCAL, &songs, false).unwrap();
+        let mut changed = songs[1].clone();
+        changed.meta = None;
+        db.add_musics(LIST_LOVE, &[changed], false).unwrap();
+        let changes =
+            ["one", "two"].map(|id| (id.to_owned(), format!("old/{id}"), format!("new/{id}")));
+        let error = db
+            .relink_verified(&changes, Some(&["original"; 2]), None, None)
+            .unwrap_err();
+        assert!(error.to_string().contains("指纹已变化"));
+        for (before, after) in songs.iter().zip(db.list_musics(LIST_LOCAL).unwrap()) {
+            assert_eq!(before.file_path, after.file_path);
+        }
+    }
+
     #[test]
     fn failed_snapshot_and_stale_relink_roll_back_whole_transaction() {
         let fixture = crate::test_support::TestDb::new();
